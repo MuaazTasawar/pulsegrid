@@ -3,8 +3,8 @@
 # Every ignored advisory below is one we have looked at and cannot or need
 # not fix right now. Anything new, or anything in code that is shipped and
 # actually used, still fails the audit. Review this list whenever
-# jsonwebtoken or testcontainers is upgraded and drop entries that no longer
-# apply.
+# jsonwebtoken, async-nats or testcontainers is upgraded and drop entries that
+# no longer apply.
 
 [advisories]
 ignore = [
@@ -30,4 +30,19 @@ ignore = [
     # tokio-tar (RUSTSEC-2025-0111): a dev-dependency of testcontainers
     # only, used by the test suite and not shipped. No fixed release exists.
     "RUSTSEC-2025-0111",
+
+    # curve25519-dalek 4.1.3 (RUSTSEC-2026-0620, issued 2026-11-29): the bug
+    # is in the AVX-512 backend, which in versions 4.0.0 to 4.1.3 exists only
+    # when the crate is compiled with a NIGHTLY compiler (and then only runs
+    # on a CPU with avx512ifma and avx512vl). PulseGrid builds on stable 1.97
+    # (CI and the Docker image) with no RUSTFLAGS and no backend cfg, so the
+    # affected code is not compiled in. The crate comes in through
+    # ed25519-dalek 2.2.0, used by jsonwebtoken 11 (EdDSA tokens) and by
+    # nkeys 0.4 (NATS authentication in async-nats). The fix (curve25519-dalek
+    # 5.1.0 or newer) needs ed25519-dalek 3: jsonwebtoken 12 has it, but
+    # async-nats up to 0.53 still requires nkeys 0.4, which needs
+    # ed25519-dalek 2. Remove this entry as soon as nothing needs
+    # ed25519-dalek 2 any more, and at once if the build ever uses nightly,
+    # `-C target-cpu=native` or a curve25519_dalek_backend cfg.
+    "RUSTSEC-2026-0620",
 ]
