@@ -25,7 +25,17 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
  && cp target/release/api-coordinator target/release/fanout-worker /out/
 
 FROM debian:bookworm-slim
-RUN apt-get update \
+# The base image is rebuilt only now and then, so Debian security fixes that
+# were published after that are missing from it, and a cached copy of the
+# layer below would keep serving the old packages. The RUN therefore upgrades
+# everything, and CI passes a new value for PACKAGES_REFRESH on every run: a
+# changed ARG value is part of the layer's cache key, so the layer is rebuilt.
+# (Locally the default value is used, so local builds stay cached.)
+ARG DEBIAN_FRONTEND=noninteractive
+ARG PACKAGES_REFRESH=manual
+RUN echo "package refresh: ${PACKAGES_REFRESH}" \
+ && apt-get update \
+ && apt-get upgrade -y --no-install-recommends \
  && apt-get install -y --no-install-recommends ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin pulsegrid
