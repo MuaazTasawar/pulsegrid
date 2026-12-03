@@ -249,6 +249,7 @@ $COMPOSE exec alertmanager amtool alert add TestAlert severity=warning \
 | BackupServiceDown | critical | The backup container cannot be reached, so nothing is being backed up. |
 | HostDiskSpaceLow, HostDiskFillingUp | warning | Under 15% of the server's disk is free, or at the current rate it will be full within a day. |
 | HostDiskSpaceCritical | critical | Under 5% free: Postgres, the backups and the logs are about to fail. Free space now. |
+| HostDiskMetricsMissing | warning | node-exporter answers but reports no filesystem at `/` or `/var/lib`, so the disk space alerts have no data. Look at the mountpoints it reports and adjust the selector in `alerts.yml`. |
 | HostMemoryLow | warning | Under 10% of the server's memory has been available for 10 minutes. |
 | PostgresDown, RedisDown | critical | The exporter cannot reach the database or Redis. |
 | PostgresConnectionsHigh | warning | More than 80 connections are open (Postgres allows 100 by default). |
@@ -269,15 +270,18 @@ for m in node_filesystem_avail_bytes node_filesystem_size_bytes \
   $COMPOSE exec -T prometheus wget -qO- "http://localhost:9090/api/v1/query?query=count($m)" |
     grep -q '"result":\[\]' && echo MISSING || echo ok
 done
-# the disk rules also need the root filesystem under its own label:
+# the disk rules look at the filesystem mounted at / (a server) or at
+# /var/lib (Docker Desktop); at least one of them must exist:
 $COMPOSE exec -T prometheus wget -qO- \
-  'http://localhost:9090/api/v1/query?query=count(node_filesystem_avail_bytes%7Bmountpoint%3D%22%2F%22%7D)'
+  'http://localhost:9090/api/v1/query?query=count(node_filesystem_avail_bytes%7Bmountpoint%3D~%22%2F%7C%2Fvar%2Flib%22%7D)'
 ```
 
 Every line should say `ok`, and the last command should show a `"value"`, not
 an empty `"result":[]`. If one says `MISSING`, that exporter's metric is named
 differently in your version: look at its list with the exporter's own
-`/metrics` page and correct the rule.
+`/metrics` page and correct the rule. If the disk metrics exist but on
+other mountpoints, `HostDiskMetricsMissing` fires after ten minutes:
+adjust the `mountpoint` selector of the three disk rules in `alerts.yml`.
 
 **Changing the rules:** edit `deploy/prometheus/alerts.yml`, add or adjust a
 case in `alerts_test.yml` next to it, and run the tests before deploying
@@ -465,7 +469,10 @@ rules and their tests, and the Alertmanager config.
   to the internet and protected by the operator key and rate limits. Add a
   `remote_ip` matcher in `deploy/Caddyfile` if operators have fixed
   addresses.
-- **Image scanning.** CI audits the Rust dependencies (`cargo audit`) but
-  does not scan the base image for known vulnerabilities.
+- **Rescanning of published images.** CI audits the Rust dependencies
+  (`cargo audit`, on every change to `Cargo.lock` and weekly) and scans each
+  image with Trivy before publishing it: a fixable HIGH or CRITICAL finding
+  stops the publish. An image that is already published is not scanned
+  again, so a new advisory reaches it only when a newer build is deployed.
 - **Host hardening:** SSH keys only, automatic security updates and the
   firewall are the server's job, not this repository's.
