@@ -49,7 +49,13 @@ services:
     restart: unless-stopped
     ports: !reset []
     environment:
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env.docker}
+      # The password is a Docker secret (see "Secrets" in deploy/PRODUCTION.md).
+      # The image refuses to start when the value and the file are both set, so
+      # the plain value (the development one from docker-compose.yml) is blanked.
+      POSTGRES_PASSWORD: ""
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets:
+      - postgres_password
     logging: *default-logging
 
   redis:
@@ -80,7 +86,12 @@ services:
       PULSEGRID_ENV: production
       TRUST_PROXY_HEADERS: "true"
       RATE_LIMIT_DISABLED: "false"
-      DATABASE_URL: postgres://pulsegrid:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env.docker}@postgres:5432/pulsegrid
+      # The database URL, which contains the password, is a Docker secret too.
+      # POSTGRES_PASSWORD is blanked so that a leftover value in .env.docker
+      # (which env_file hands to this container) is not passed on.
+      DATABASE_URL: ""
+      DATABASE_URL_FILE: /run/secrets/database_url
+      POSTGRES_PASSWORD: ""
       # The signing key and the operator keys are Docker secrets (files in
       # deploy/secrets/), not environment values. The plain names are blanked
       # so a leftover value in .env.docker is not passed on as well: the app
@@ -92,6 +103,7 @@ services:
     secrets:
       - jwt_secret
       - operator_api_keys
+      - database_url
     logging: *default-logging
 
   fanout-worker:
@@ -102,7 +114,10 @@ services:
       PULSEGRID_ENV: production
       TRUST_PROXY_HEADERS: "true"
       RATE_LIMIT_DISABLED: "false"
-      DATABASE_URL: postgres://pulsegrid:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env.docker}@postgres:5432/pulsegrid
+      # The worker does not use Postgres. These are blanked so that nothing
+      # from .env.docker (which env_file hands to this container) reaches it.
+      DATABASE_URL: ""
+      POSTGRES_PASSWORD: ""
       # The address the coordinator hands to devices: it must be the public
       # TLS name served by Caddy, not localhost.
       WORKER_PUBLIC_URL: wss://${WS_DOMAIN:?set WS_DOMAIN in .env.docker}
@@ -126,11 +141,15 @@ services:
       PGHOST: postgres
       PGUSER: pulsegrid
       PGDATABASE: pulsegrid
-      PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env.docker}
+      # backup.sh and restore.sh read the password from this file (libpq has
+      # no such setting of its own).
+      PGPASSWORD_FILE: /run/secrets/postgres_password
       BACKUP_INTERVAL_HOURS: ${BACKUP_INTERVAL_HOURS:-24}
       BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-14}
       OFFSITE_REMOTE: ${BACKUP_OFFSITE_REMOTE:-}
       OFFSITE_KEEP_DAYS: ${OFFSITE_KEEP_DAYS:-60}
+    secrets:
+      - postgres_password
     volumes:
       - ./deploy/backup:/backup:ro
       - ./deploy/rclone:/rclone:ro
@@ -200,7 +219,13 @@ services:
     image: quay.io/prometheuscommunity/postgres-exporter:v0.20.1
     restart: unless-stopped
     environment:
-      DATA_SOURCE_NAME: postgresql://pulsegrid:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env.docker}@postgres:5432/pulsegrid?sslmode=disable
+      # The exporter reads the password from a file itself (it runs as
+      # `nobody`, hence the 444 permissions on the secret files).
+      DATA_SOURCE_URI: postgres:5432/pulsegrid?sslmode=disable
+      DATA_SOURCE_USER: pulsegrid
+      DATA_SOURCE_PASS_FILE: /run/secrets/postgres_password
+    secrets:
+      - postgres_password
     depends_on:
       postgres:
         condition: service_healthy
@@ -227,6 +252,10 @@ secrets:
     file: ./deploy/secrets/jwt_secret
   operator_api_keys:
     file: ./deploy/secrets/operator_api_keys
+  postgres_password:
+    file: ./deploy/secrets/postgres_password
+  database_url:
+    file: ./deploy/secrets/database_url
 
 volumes:
   caddy_data:

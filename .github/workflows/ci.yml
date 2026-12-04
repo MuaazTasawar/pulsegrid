@@ -78,15 +78,18 @@ jobs:
       - name: Shell scripts pass shellcheck
         run: |
           shellcheck -s sh deploy/backup/backup.sh deploy/backup/restore.sh
-          shellcheck -s bash deploy/deploy.sh deploy/tests/deploy_test.sh
+          shellcheck -s bash deploy/deploy.sh deploy/tests/deploy_test.sh deploy/tests/backup_test.sh
       - name: Deploy script tests (against a fake docker)
         run: bash deploy/tests/deploy_test.sh
+      - name: Backup and restore script tests (against fake Postgres tools)
+        run: bash deploy/tests/backup_test.sh
       - name: Compose files validate
         env:
           API_DOMAIN: api.example.com
           WS_DOMAIN: ws.example.com
           ACME_EMAIL: ops@example.com
-          POSTGRES_PASSWORD: ci-only
+          # No database password is set here on purpose: the production overlay
+          # must validate without one (it is a Docker secret now).
         run: |
           cp .env.docker.example .env.docker
           mkdir -p deploy/secrets

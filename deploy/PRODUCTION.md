@@ -57,19 +57,13 @@ echo "<token>" | docker login ghcr.io -u <github-user> --password-stdin
 
    In `.env.docker`:
 
-   - `JWT_SECRET` and `OPERATOR_API_KEYS` are **not** set here any more. They
-     are secret files in `deploy/secrets/`: create them before the first
-     start (see "Secrets" below). A leftover value in this file is ignored.
-   - `POSTGRES_PASSWORD`: letters and digits only, e.g. `openssl rand -hex 24`.
+   - `JWT_SECRET`, `OPERATOR_API_KEYS` and the database password are **not**
+     set here. They are secret files in `deploy/secrets/`: create them before
+     the first start (see "Secrets" below). A leftover value in this file is
+     ignored (`deploy/deploy.sh` warns about a leftover `POSTGRES_PASSWORD`).
    - Uncomment and set `API_DOMAIN`, `WS_DOMAIN` and `ACME_EMAIL`.
    - Optionally `PULSEGRID_VERSION=sha-<short commit>` to run an exact build
      (the default is `latest`). Pinning is the better habit for production.
-
-   `POSTGRES_PASSWORD` is only read when the `pgdata` volume is first created.
-   Changing it afterwards does not change the database's password, and the
-   services can no longer log in. To rotate it later, run
-   `ALTER USER pulsegrid PASSWORD '...'` inside Postgres, then update
-   `.env.docker` and restart.
 
    The overlay runs the services with `PULSEGRID_ENV=production`, which makes
    them refuse weak or placeholder secrets at start-up. That refusal is the
@@ -92,7 +86,7 @@ echo "<token>" | docker login ghcr.io -u <github-user> --password-stdin
 
 ## Secrets
 
-Three secrets are files in `deploy/secrets/` (git-ignored). Docker mounts
+Five secrets are files in `deploy/secrets/` (git-ignored). Docker mounts
 them into the containers under `/run/secrets/`, so they are not environment
 values: they do not show up in `docker inspect`, in `$COMPOSE config` or in a
 container's environment.
@@ -102,15 +96,22 @@ container's environment.
 | `jwt_secret` | coordinator | Signs and verifies the device tokens. |
 | `operator_api_keys` | coordinator, worker | The operator key (or several, comma separated): sends alerts, opens the dashboard and the worker's `/admin`. |
 | `telegram_bot_token` | Alertmanager | The Telegram bot token (see "Monitoring and alerts"). |
+| `postgres_password` | Postgres, backup service, Postgres exporter | The database password on its own: letters and digits only. |
+| `database_url` | coordinator | The same password inside the connection URL. The two files must agree (`deploy/deploy.sh` checks). |
 
-Create them once, on the server, in the repository directory. Both values
-must be strong random ones: production refuses weak or placeholder secrets.
+Create them once, on the server, in the repository directory. The signing
+key and the operator key must be strong random values: production refuses
+weak or placeholder secrets.
 
 ```sh
 umask 077
 mkdir -p deploy/secrets
 openssl rand -hex 32 > deploy/secrets/jwt_secret
 openssl rand -hex 32 > deploy/secrets/operator_api_keys
+db=$(openssl rand -hex 24)
+printf '%s\n' "$db" > deploy/secrets/postgres_password
+printf 'postgres://pulsegrid:%s@postgres:5432/pulsegrid\n' "$db" > deploy/secrets/database_url
+unset db
 chmod 700 deploy/secrets
 chmod 444 deploy/secrets/*
 ```
@@ -123,9 +124,10 @@ closed to other users of the server, so they cannot reach the files, while
 the mount itself still works. If a service logs `cannot read
 '/run/secrets/...': Permission denied`, this is the cause.
 
-Do not put `JWT_SECRET` or `OPERATOR_API_KEYS` in `.env.docker`. If an old
-value is still there it is ignored (the overlay blanks it), but delete it so
-that no copy of the secret lies around.
+Do not put `JWT_SECRET`, `OPERATOR_API_KEYS`, `POSTGRES_PASSWORD` or
+`DATABASE_URL` in `.env.docker`. If an old value is still there it is
+ignored (the overlay blanks it), but delete it so that no copy of the
+secret lies around.
 
 **Rotating a secret.** Write a new file and move it into place, then recreate
 the services: a running container keeps seeing the old file until it is
@@ -150,13 +152,45 @@ device token stops working after a restore.
 not exist when the stack starts, Compose only prints a warning, Docker creates
 an empty *directory* at that path (as root on a Linux server), and the service
 then fails with `cannot read '/run/secrets/...': Is a directory`.
-`deploy/deploy.sh` refuses to start when any of the three files is missing,
+`deploy/deploy.sh` refuses to start when any of the five files is missing,
 empty or a directory. If you find a directory there, remove it
 (`sudo rm -r deploy/secrets/jwt_secret`) and create the file.
 
-Not covered yet: the database password still lives in `.env.docker` as
-`POSTGRES_PASSWORD`, and Compose places it in the environment of the
-database, the coordinator, the backup service and the Postgres exporter.
+**The database password** is two files that must agree: `postgres_password`
+(the password alone; Postgres, the backup service and the Postgres exporter
+read it) and `database_url` (the same password inside the connection URL
+`postgres://pulsegrid:PASSWORD@postgres:5432/pulsegrid`; the coordinator
+reads it). The password may contain letters and digits only, on one line: a
+space, a Windows line ending or a byte-order mark would silently become part
+of it. `deploy/deploy.sh` refuses to start when the two files disagree or the
+password has other characters. The worker does not use Postgres.
+
+One exception to "not in the environment": `backup.sh` and `restore.sh` read
+the password file and hand the value to `pg_dump` and `psql` as `PGPASSWORD`,
+because libpq has no password-file setting that a Docker secret can satisfy
+(its `.pgpass` file must be mode 0600 and owned by the user). So the value
+exists in those short-lived processes, but not in the container's
+configuration.
+
+Postgres reads `postgres_password` only when the `pgdata` volume is first
+created. Changing the file afterwards does not change the database's
+password: to rotate it, change it in Postgres first, then in both files, then
+recreate the services that use it. Do the steps without a long pause: from the
+`ALTER USER` until the recreate, the coordinator and the backup service still
+try the old password.
+
+```sh
+new=$(openssl rand -hex 24)
+printf "ALTER USER pulsegrid PASSWORD '%s';\n" "$new" |
+  $COMPOSE exec -T postgres psql -U pulsegrid -d postgres
+printf '%s\n' "$new" > deploy/secrets/postgres_password.new
+printf 'postgres://pulsegrid:%s@postgres:5432/pulsegrid\n' "$new" > deploy/secrets/database_url.new
+chmod 444 deploy/secrets/postgres_password.new deploy/secrets/database_url.new
+mv -f deploy/secrets/postgres_password.new deploy/secrets/postgres_password
+mv -f deploy/secrets/database_url.new deploy/secrets/database_url
+unset new
+$COMPOSE up -d --force-recreate api-coordinator backup postgres-exporter
+```
 
 ## Check that it is closed and working
 
@@ -310,9 +344,10 @@ start, backups carry on and `BackupServiceDown` fires.
 
 - In: the Postgres database, i.e. registered devices with their locations and
   the alert history.
-- Not in it: **`.env.docker`**, which holds the secrets. Keep a copy in a
-  password manager. Without the original `JWT_SECRET`, every device token
-  stops working and devices have to register again.
+- Not in it: **`.env.docker`** and **`deploy/secrets/`**, which hold the
+  settings and the secrets. Keep a copy in a password manager. Without the
+  original `jwt_secret`, every device token stops working and devices have
+  to register again.
 - Not backed up on purpose: Redis (tickets, shard leases, presence,
   acknowledgement cursors) rebuilds itself, and a lost cursor can only make a
   reconnecting device see a few alerts again. The NATS alert stream holds one
@@ -357,8 +392,10 @@ the dump was made.
 
 **Disaster recovery** (a new server, or the live database is damaged):
 
-1. On a new server, follow "First start" with the **same** `.env.docker`, but
-   only start the database: `$COMPOSE up -d postgres`.
+1. On a new server, follow "First start" with the **same** `.env.docker` and
+   the **same** `deploy/secrets/jwt_secret` (a new database password is
+   fine: the dump does not contain it), but only start the database:
+   `$COMPOSE up -d postgres`.
 2. Put the dump in `./backups` (from the off-server copy: `rclone copy
    <remote>:pulsegrid ./backups --include 'pulsegrid-*.dump'`, using the
    crypt remote).
@@ -389,11 +426,12 @@ lower `BACKUP_INTERVAL_HOURS` to shorten that).
 
 ## Trying it on your own machine first
 
-Set `API_DOMAIN=localhost`, `WS_DOMAIN=ws.localhost`, any `ACME_EMAIL` and
-`POSTGRES_PASSWORD` (use the password your existing `pgdata` volume was
-created with: `pulsegrid` for the development volume) in your shell, and
-create a dummy `deploy/secrets/telegram_bot_token` (any text; no alert is
-sent unless one fires) and the two secret files (see "Secrets"). Then
+Set `API_DOMAIN=localhost`, `WS_DOMAIN=ws.localhost` and any `ACME_EMAIL` in
+your shell, and create a dummy `deploy/secrets/telegram_bot_token` (any
+text; no alert is sent unless one fires) and the four other secret files
+(see "Secrets"). For `postgres_password`, and the password inside
+`database_url`, use the password your existing `pgdata` volume was created
+with: `pulsegrid` for the development volume. Then
 either log in and `pull` as above, or build the image on your machine with
 `$COMPOSE up -d --build` (slow the first time). Wait about 20 seconds before
 testing. Caddy signs `localhost` with its own certificate authority, so

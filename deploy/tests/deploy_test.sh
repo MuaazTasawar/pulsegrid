@@ -16,6 +16,15 @@ touch "$T/repo/docker-compose.yml" "$T/repo/docker-compose.prod.yml"
 # deploy.sh wants non-empty secret files; the content is distinctive so that T17
 # can check it is never printed
 for s in telegram_bot_token jwt_secret operator_api_keys; do echo "file-content-of-$s" > "$T/repo/deploy/secrets/$s"; done
+# The two database password files must agree and be letters and digits only
+# (deploy.sh checks that), so they get a real-looking value. T22 and T24 check
+# that it is never printed.
+DBPW=s3cretdbpw9
+good_db() {
+  echo "$DBPW" > "$T/repo/deploy/secrets/postgres_password"
+  echo "postgres://pulsegrid:$DBPW@postgres:5432/pulsegrid" > "$T/repo/deploy/secrets/database_url"
+}
+good_db
 
 cat > "$T/bin/docker" <<'SHIM'
 #!/usr/bin/env bash
@@ -58,7 +67,7 @@ export DEPLOY_HEALTH_TIMEOUT=2 DEPLOY_HEALTH_INTERVAL=1 DEPLOY_PUBLIC_TIMEOUT=3 
 export FAKE_CURL_COUNT=$T/curl_count
 reset() {  # fresh settings file and state for each test
   cd $T/repo
-  printf '# comment\nAPI_DOMAIN=api.example.com\nWS_DOMAIN=ws.example.com\nACME_EMAIL=ops@example.com\nPOSTGRES_PASSWORD=s3cret-pw\nJWT_SECRET=very-secret-jwt\n# PULSEGRID_VERSION=latest\nPULSEGRID_VERSION=sha-1111111\nOTHER=keep-me\n' > .env.docker
+  printf '# comment\nAPI_DOMAIN=api.example.com\nWS_DOMAIN=ws.example.com\nACME_EMAIL=ops@example.com\nJWT_SECRET=very-secret-jwt\n# PULSEGRID_VERSION=latest\nPULSEGRID_VERSION=sha-1111111\nOTHER=keep-me\n' > .env.docker
   chmod 600 .env.docker; rm -f .deploy-state $T/calls.log $T/curl_count; touch $T/calls.log
   unset FAKE_RUNNING FAKE_BACKUP_FAIL FAKE_BAD_TAG FAKE_UNHEALTHY FAKE_CURL_HEALTH FAKE_CURL_METRICS FAKE_CURL_HEALTH_FAILS
 }
@@ -143,9 +152,9 @@ D --bogus
 check '[ $RC -eq 1 ] && echo "$OUT" | grep -q "unknown option"' "unknown option is an error"
 
 echo "--- T10 a missing setting is named, values are never printed"
-reset; sed -i '/^POSTGRES_PASSWORD=/d' $T/repo/.env.docker
+reset; sed -i '/^ACME_EMAIL=/d' $T/repo/.env.docker
 D
-check '[ $RC -eq 1 ] && echo "$OUT" | grep -q "POSTGRES_PASSWORD is not set"' "names the missing setting"
+check '[ $RC -eq 1 ] && echo "$OUT" | grep -q "ACME_EMAIL is not set"' "names the missing setting"
 check '[ ! -s $T/calls.log ]' "stopped before calling docker"
 
 echo "--- T11 dry run changes nothing and calls nothing"
@@ -174,7 +183,7 @@ D
 check '[ $RC -eq 1 ] && [ "$(count "^UP")" = 1 ] && echo "$OUT" | grep -q "no earlier version"' "exit 1, single start, explained"
 
 echo "--- T15 env file with no trailing newline and no version line"
-reset; printf 'API_DOMAIN=a.example.com\nWS_DOMAIN=w.example.com\nACME_EMAIL=o@example.com\nPOSTGRES_PASSWORD=pw\nOTHER=keep-me' > $T/repo/.env.docker
+reset; printf 'API_DOMAIN=a.example.com\nWS_DOMAIN=w.example.com\nACME_EMAIL=o@example.com\nOTHER=keep-me' > $T/repo/.env.docker
 D --version latest
 check '[ $RC -eq 0 ] && tail -2 $T/repo/.env.docker | head -1 | grep -q "^OTHER=keep-me$" && [ "$(ver)" = latest ]' "appended on its own line, other lines intact"
 check 'grep -q "^previous=latest$" $T/repo/.deploy-state' "an unset version counts as latest"
@@ -188,13 +197,13 @@ check '[ $RC -eq 1 ] && echo "$OUT" | grep -q "telegram_bot_token is missing"' "
 mv $T/tok $T/repo/deploy/secrets/telegram_bot_token
 
 echo "--- T17 no secret value ever appears in any output"
-check '! grep -Eq "s3cret-pw|very-secret-jwt|file-content-of-" $T/all-output.txt' "passwords and secrets were never printed"
+check '! grep -Eq "$DBPW|very-secret-jwt|file-content-of-" $T/all-output.txt' "passwords and secrets were never printed"
 
 echo "--- T18 required values may come from the environment (Compose allows it)"
-reset; sed -i '/^POSTGRES_PASSWORD=/d; /^API_DOMAIN=/d' $T/repo/.env.docker; export FAKE_RUNNING=postgres
+reset; sed -i '/^API_DOMAIN=/d' $T/repo/.env.docker; export FAKE_RUNNING=postgres
 D --version sha-2222222
 check '[ $RC -eq 1 ] && echo "$OUT" | grep -q "API_DOMAIN is not set"' "missing everywhere: refused"
-API_DOMAIN=api.example.com POSTGRES_PASSWORD=from-env D --version sha-2222222
+API_DOMAIN=api.example.com D --version sha-2222222
 check '[ $RC -eq 0 ] && [ "$(ver)" = sha-2222222 ]' "values from the environment are accepted"
 check 'echo "$OUT" | grep -q "public check ok: /health 200"' "the public check used the domain from the environment"
 
@@ -213,7 +222,7 @@ check 'echo "$OUT" | grep -q "answered .000. for [1-9][0-9]*s"' "the warning say
 check 'echo "$OUT" | grep -q "DNS, ports 80/443"' "and where to look"
 
 echo "--- T21 every secret file is checked: missing, empty, or a directory made by Docker"
-for s in telegram_bot_token jwt_secret operator_api_keys; do
+for s in telegram_bot_token jwt_secret operator_api_keys postgres_password database_url; do
   f=$T/repo/deploy/secrets/$s
   reset; export FAKE_RUNNING=postgres
   mv $f $T/saved-secret
@@ -231,7 +240,45 @@ for s in telegram_bot_token jwt_secret operator_api_keys; do
 done
 reset; export FAKE_RUNNING=postgres
 D --version sha-2222222
-check '[ $RC -eq 0 ]' "with all three secret files back, the deploy goes through"
+check '[ $RC -eq 0 ]' "with all five secret files back, the deploy goes through"
+
+echo "--- T22 the database password files: agreement and shape are checked before anything runs"
+reset; export FAKE_RUNNING=postgres
+echo "postgres://pulsegrid:differentpw1@postgres:5432/pulsegrid" > $T/repo/deploy/secrets/database_url
+D --version sha-2222222
+check '[ $RC -eq 1 ] && echo "$OUT" | grep -q "password inside deploy/secrets/database_url differs from deploy/secrets/postgres_password"' "two different passwords: refused"
+check '[ ! -s $T/calls.log ] && [ "$(ver)" = sha-1111111 ]' "stopped before any docker call, env untouched"
+check '! echo "$OUT" | grep -Eq "differentpw1|$DBPW"' "neither password is printed"
+good_db; printf '%s\r\n' "$DBPW" > $T/repo/deploy/secrets/postgres_password
+D --version sha-2222222
+check '[ $RC -eq 1 ] && echo "$OUT" | grep -q "postgres_password must contain only letters and digits"' "a Windows line ending in postgres_password: refused"
+good_db; echo "s3cret-pw" > $T/repo/deploy/secrets/postgres_password
+echo "postgres://pulsegrid:s3cret-pw@postgres:5432/pulsegrid" > $T/repo/deploy/secrets/database_url
+D --version sha-2222222
+check '[ $RC -eq 1 ] && echo "$OUT" | grep -q "postgres_password must contain only letters and digits"' "a hyphen in the password: refused"
+good_db; printf 'postgres://pulsegrid:%s@postgres:5432/pulsegrid\r\n' "$DBPW" > $T/repo/deploy/secrets/database_url
+D --version sha-2222222
+check '[ $RC -eq 1 ] && echo "$OUT" | grep -q "database_url must look like postgres://pulsegrid:PASSWORD@"' "a Windows line ending in database_url: refused"
+good_db; echo "mysql://pulsegrid:$DBPW@postgres/pulsegrid" > $T/repo/deploy/secrets/database_url
+D --version sha-2222222
+check '[ $RC -eq 1 ] && echo "$OUT" | grep -q "database_url must look like"' "the wrong kind of URL: refused"
+check '[ ! -s $T/calls.log ]' "none of these reached docker"
+good_db
+D --version sha-2222222
+check '[ $RC -eq 0 ] && [ "$(ver)" = sha-2222222 ]' "with both files in order the deploy goes through"
+
+echo "--- T23 a leftover POSTGRES_PASSWORD is only a warning, and its value is never printed"
+reset; export FAKE_RUNNING=postgres; echo 'POSTGRES_PASSWORD=leftover-pw-value' >> $T/repo/.env.docker
+D --version sha-2222222
+check '[ $RC -eq 0 ] && echo "$OUT" | grep -q "WARNING: POSTGRES_PASSWORD is set"' "warned, and the deploy went through"
+reset; export FAKE_RUNNING=postgres
+D --version sha-2222222
+check '[ $RC -eq 0 ] && ! echo "$OUT" | grep -q "POSTGRES_PASSWORD"' "no warning when it is not set"
+POSTGRES_PASSWORD=from-env D --version sha-2222222
+check '[ $RC -eq 0 ] && echo "$OUT" | grep -q "WARNING: POSTGRES_PASSWORD is set"' "a value in the environment warns too"
+
+echo "--- T24 no database password or leftover value appears in any output"
+check '! grep -Eq "$DBPW|differentpw1|leftover-pw-value|from-env|very-secret-jwt|file-content-of-" $T/all-output.txt' "none of them was ever printed"
 
 echo; echo "RESULT: $PASS passed, $FAILN failed"
 [ "$FAILN" -eq 0 ]

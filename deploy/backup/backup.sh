@@ -22,6 +22,7 @@
 #
 # Settings (all optional except the connection, which Compose provides):
 #   PGHOST PGUSER PGPASSWORD PGDATABASE   how to reach Postgres
+#   PGPASSWORD_FILE         a file holding the password (a Docker secret), instead of PGPASSWORD
 #   BACKUP_INTERVAL_HOURS   hours between dumps               (24)
 #   BACKUP_KEEP_DAYS        local retention in days           (14)
 #   BACKUP_RETRY_SECONDS    wait after a failure              (900)
@@ -54,6 +55,18 @@ is_number "$KEEP_DAYS" || die "BACKUP_KEEP_DAYS must be a whole number (got '$KE
 is_number "$OFFSITE_KEEP_DAYS" || die "OFFSITE_KEEP_DAYS must be a whole number (got '$OFFSITE_KEEP_DAYS')"
 is_number "$RETRY_SECONDS" && [ "$RETRY_SECONDS" -ge 1 ] ||
   die "BACKUP_RETRY_SECONDS must be a whole number, 1 or more (got '$RETRY_SECONDS')"
+
+# The database password can come from a file (a Docker secret) instead of the
+# PGPASSWORD value. libpq has no such setting of its own, so it is read here;
+# as with Postgres's own POSTGRES_PASSWORD_FILE, only the trailing newline is
+# removed. The value is never logged.
+if [ -n "${PGPASSWORD_FILE:-}" ]; then
+  [ -z "${PGPASSWORD:-}" ] || die "set either PGPASSWORD or PGPASSWORD_FILE, not both"
+  [ -f "$PGPASSWORD_FILE" ] && [ -r "$PGPASSWORD_FILE" ] || die "cannot read PGPASSWORD_FILE '$PGPASSWORD_FILE'"
+  PGPASSWORD=$(cat "$PGPASSWORD_FILE")
+  [ -n "$PGPASSWORD" ] || die "PGPASSWORD_FILE '$PGPASSWORD_FILE' is empty"
+  export PGPASSWORD
+fi
 
 INTERVAL_SECONDS=$((INTERVAL_HOURS * 3600))
 LAST_OK=1

@@ -155,18 +155,35 @@ deploy_failed() {
 # --- 1. checks ---------------------------------------------------------------
 [ -f "$ENV_FILE" ] || die "$ENV_FILE not found (create it from .env.docker.example)"
 # Compose reads these from the environment as well as from the file, so both count.
-for name in API_DOMAIN WS_DOMAIN ACME_EMAIL POSTGRES_PASSWORD; do
+for name in API_DOMAIN WS_DOMAIN ACME_EMAIL; do
   [ -n "$(get_var "$name")" ] || [ -n "${!name:-}" ] || die "$name is not set in $ENV_FILE or the environment"
 done
 # The secret files must be real, non-empty files. If one is missing when the
 # stack starts, Docker only warns and creates an empty DIRECTORY at that path
 # (as root); the service then dies with "Is a directory". So check first.
-for secret in telegram_bot_token jwt_secret operator_api_keys; do
+for secret in telegram_bot_token jwt_secret operator_api_keys postgres_password database_url; do
   path="deploy/secrets/$secret"
   [ ! -d "$path" ] ||
     die "$path is a directory (Docker creates one when the file is missing at start-up): remove it (sudo rm -r $path), create the file, see deploy/PRODUCTION.md, Secrets"
   [ -s "$path" ] || die "$path is missing or empty (see deploy/PRODUCTION.md, Secrets)"
 done
+# The database password is in two files: alone (postgres_password: Postgres,
+# the backup service and the exporter read it) and inside database_url (the
+# coordinator reads it). They must agree, and the password must be letters and
+# digits only: it is placed in a URL, and a stray CR, space or BOM would
+# silently become part of it. Only names are printed, never values.
+db_password=$(< deploy/secrets/postgres_password) || die "cannot read deploy/secrets/postgres_password"
+db_url=$(< deploy/secrets/database_url) || die "cannot read deploy/secrets/database_url"
+[[ $db_password =~ ^[A-Za-z0-9]+$ ]] ||
+  die "deploy/secrets/postgres_password must contain only letters and digits, on one line (see deploy/PRODUCTION.md, Secrets)"
+[[ $db_url =~ ^postgres://pulsegrid:([A-Za-z0-9]+)@[^[:space:]]+$ ]] ||
+  die "deploy/secrets/database_url must look like postgres://pulsegrid:PASSWORD@postgres:5432/pulsegrid, on one line (see deploy/PRODUCTION.md, Secrets)"
+[ "${BASH_REMATCH[1]}" = "$db_password" ] ||
+  die "the password inside deploy/secrets/database_url differs from deploy/secrets/postgres_password: they must be the same (see deploy/PRODUCTION.md, Secrets)"
+unset db_password db_url
+if [ -n "$(get_var POSTGRES_PASSWORD)" ] || [ -n "${POSTGRES_PASSWORD:-}" ]; then
+  log "WARNING: POSTGRES_PASSWORD is set in $ENV_FILE or the environment, but nothing reads it any more: the database password comes from deploy/secrets/postgres_password. Delete it so that no stray copy remains."
+fi
 
 CURRENT=$(get_var PULSEGRID_VERSION)
 [ -n "$CURRENT" ] || CURRENT=latest

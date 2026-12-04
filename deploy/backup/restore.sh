@@ -9,6 +9,7 @@
 # dropped and recreated. Restoring into the live database is refused unless
 # RESTORE_CONFIRM=yes is set, and it replaces everything in it: stop the
 # coordinator and the worker first (see deploy/PRODUCTION.md).
+# The password comes from PGPASSWORD or from the file named by PGPASSWORD_FILE.
 
 set -eu
 
@@ -23,6 +24,16 @@ LIVE="${PGDATABASE:-pulsegrid}"
 if [ "$TARGET" = "$LIVE" ] && [ "${RESTORE_CONFIRM:-}" != "yes" ]; then
   echo "refusing to overwrite the live database '$LIVE' without RESTORE_CONFIRM=yes" >&2
   exit 3
+fi
+
+# The password may come from a file (a Docker secret) instead of PGPASSWORD.
+# libpq has no such setting of its own, so it is read here (see backup.sh).
+if [ -n "${PGPASSWORD_FILE:-}" ]; then
+  [ -z "${PGPASSWORD:-}" ] || { echo "set either PGPASSWORD or PGPASSWORD_FILE, not both" >&2; exit 5; }
+  [ -f "$PGPASSWORD_FILE" ] && [ -r "$PGPASSWORD_FILE" ] || { echo "cannot read PGPASSWORD_FILE '$PGPASSWORD_FILE'" >&2; exit 5; }
+  PGPASSWORD=$(cat "$PGPASSWORD_FILE")
+  [ -n "$PGPASSWORD" ] || { echo "PGPASSWORD_FILE '$PGPASSWORD_FILE' is empty" >&2; exit 5; }
+  export PGPASSWORD
 fi
 
 pg_restore --list "$DUMP" >/dev/null || { echo "'$DUMP' is not a readable dump" >&2; exit 4; }
