@@ -396,12 +396,22 @@ pulsegrid/
 ├── .env.example                  # host-side (cargo run) configuration template
 ├── .env.docker.example           # container-side configuration template
 ├── migrations/                   # SQL migrations, embedded into the coordinator binary
-├── .github/workflows/ci.yml      # lint, unit tests, integration tests, Docker build
+├── docker-compose.prod.yml       # overlay: single-server production (Caddy TLS, Prometheus, Alertmanager, backups)
+├── .github/workflows/ci.yml      # lint, unit tests, integration tests, deployment files, Docker build
+├── .github/workflows/audit.yml   # dependency advisories (cargo audit)
+├── deploy/
+│   ├── PRODUCTION.md            # step-by-step single-server production guide
+│   ├── Caddyfile                # TLS edge proxy
+│   ├── deploy.sh                # back up, pull, restart, health-check, roll back
+│   ├── prometheus/, alertmanager/   # metrics scraping, alert rules and their tests, notifications
+│   ├── backup/                  # Postgres backup and restore scripts
+│   └── tests/                   # tests for the deploy and backup scripts
 ├── scripts/
 │   ├── gen-secrets.ps1          # creates or updates .env with real secrets
 │   ├── smoke.ps1                # register -> ticket -> socket -> alert -> delivery
 │   ├── replay-smoke.ps1         # acknowledge, go offline, miss an alert, get only that one
-│   └── bench.ps1                # two-worker benchmark harness
+│   ├── bench.ps1                # two-worker benchmark harness
+│   └── fixtures/                # example request bodies for manual curl calls
 ├── bench-results/                # saved benchmark results (JSON, with machine details)
 ├── tests/                        # integration-tests crate (testcontainers)
 │   ├── common/mod.rs            # harness: containers + in-process coordinator and worker
@@ -489,7 +499,7 @@ Given `center` and `radius_meters` (valid range `(0, 500000]`):
 1. **Encode** the center to its 4-char geohash cell.
 2. **Compute how many rings of cells the circle can reach.** The circle's angular extent is `radius / Earth radius` in latitude and `asin(sin(extent) / cos(latitude))` in longitude (wider at high latitude; the whole globe if the circle reaches a pole). Measured in whole cells, `rings = max(floor(lat_extent / cell_height) + 1, floor(lon_extent / cell_width) + 1, 1)`. If `rings` exceeds `MAX_RING_EXPANSION` (100, only possible very near the poles) the request is rejected rather than silently under-covering the circle.
 3. **BFS ring expansion**: starting from the center cell, repeat `rings` times: for every cell in the current frontier, add its 8 neighbors (N, NE, E, SE, S, SW, W, NW) that have not been visited. Newly discovered cells become the next frontier.
-4. **Haversine prune**: grid expansion over-covers (cells are rectangles, alerts are circles). Keep a cell only if the great-circle distance from the alert center to the **cell's center** is `<= radius + slack`, where `slack = max(shortest cell side × √2, half the cell diagonal)`, measured at the latitude where cells are widest within the circle. The slack keeps cells that merely clip the circle.
+4. **Exact prune**: grid expansion over-covers (cells are rectangles, alerts are circles). Keep a cell only if the great-circle distance from the alert center to the **nearest point of the cell** is `<= radius` (plus a 1 m margin for floating-point error). The nearest point is worked out on the sphere, not on a flat map: when the center's longitude falls inside the cell it lies on the nearest parallel, otherwise on the nearer meridian at the foot of the perpendicular (`distance_to_bounds_meters` in `geo.rs`).
 5. **Return** the surviving prefixes. The coordinator publishes once to `alerts.geo.<prefix>` for each.
 
 ```mermaid
@@ -507,29 +517,33 @@ flowchart TD
     J -- yes --> K
     J -- no --> L["frontier = next_frontier"]
     L --> H
-    H -- no --> K["Haversine prune: keep a cell if dist(center, cell_center) <= radius + slack"]
+    H -- no --> K["Exact prune: keep a cell if dist(center, nearest point of cell) <= radius"]
     K --> M["Target shard prefixes"]
     M --> N["Publish alerts.geo.PREFIX per prefix"]
 ```
 
 ### 7.3 Visualizing the grid
 
-A 5 km alert at the benchmark's default center (24.8607, 67.0011) is far smaller than one 39 km × 19.5 km cell, so `rings = 1` and the BFS yields the 3×3 neighborhood (9 cells). The haversine prune then drops the cells whose centers are too far away:
+A 5 km alert is far smaller than one 39 km × 19.5 km cell, so `rings = 1` and the BFS yields the 3×3 neighborhood (9 cells). The prune then keeps only the cells the circle really reaches. Two centers show the difference:
 
 ```
-        before prune (9 cells)              after prune (this center)
+        before prune (9 cells)       (24.8607, 67.0011)        (24.7852, 67.0011)
+                                     central Karachi           benchmark default
 
-      +-----+-----+-----+                 +-----+-----+-----+
-      | nw  |  n  | ne  |                 |     | tkrw|     |
-      +-----+-----+-----+                 +-----+-----+-----+
-      |  w  |  C  |  e  |      ----->     |     | tkrt| tkrv|
-      +-----+-----+-----+                 +-----+-----+-----+
-      | sw  |  s  | se  |                 |     | tkrs|     |
-      +-----+-----+-----+                 +-----+-----+-----+
+      +-----+-----+-----+         +-----+-----+-----+       +-----+-----+-----+
+      | nw  |  n  | ne  |         |     |     |     |       |     |     |     |
+      +-----+-----+-----+         +-----+-----+-----+       +-----+-----+-----+
+      |  w  |  C  |  e  |  --->   |     | tkrt|     |       |     | tkrt|     |
+      +-----+-----+-----+         +-----+-----+-----+       +-----+-----+-----+
+      | sw  |  s  | se  |         |     |     |     |       |     | tkrs|     |
+      +-----+-----+-----+         +-----+-----+-----+       +-----+-----+-----+
                       C = cell containing the alert center (tkrt)
 ```
 
-Four shards survive: the center cell and its north, east and south neighbors. The slack at this size is about 28 km, so the threshold is roughly 33 km. The centers of the north and south cells are about 21 km and 18 km away, the east cell's center is just inside the threshold (about 32.6 km by hand calculation), and the west cell's center is about 38 km away and is pruned. These distances are approximate; the benchmark logs confirm the outcome (`tkrt`, `tkrw`, `tkrs` and `tkrv` receive every alert, `tkrm`, the west neighbor, does not).
+- **Central Karachi (24.8607, 67.0011):** the nearest edge of `tkrt` is its southern one, about 8.4 km away, so the whole 5 km circle lies inside one cell and only `tkrt` is targeted.
+- **Benchmark default (24.7852, 67.0011):** the center sits about 5 m north of the border between `tkrt` and `tkrs`, so the circle crosses it and both shards are targeted. This is deliberate: `scripts/bench.ps1` puts one worker on each side of that border.
+
+The unit tests in `geo.rs` check both directions over a grid of centers and radii: every point inside a circle lands in a targeted shard, and every targeted shard really touches the circle.
 
 ### 7.4 Complexity
 
@@ -537,9 +551,10 @@ Routing cost depends on **rings**, which depends on **radius / cell size**, not 
 
 ### 7.5 What this does and does not guarantee
 
-- ✅ **Coverage**: every cell the circle touches has its center within `radius + half a cell diagonal` of the alert center, and the slack is at least that, so a device inside the circle always lands in a targeted shard. The integration tests assert that a device's own shard is among its alert's targets, and `db_lifecycle_test` checks that the SQL circle queries agree with the Rust geometry.
+- ✅ **Coverage**: a cell is kept whenever its nearest point is within the radius, so a device inside the circle always lands in a targeted shard. The unit tests check this for points sampled inside circles at many centers and radii, the integration tests assert that a device's own shard is among its alert's targets, and `db_lifecycle_test` checks that the SQL circle queries agree with the Rust geometry.
 - ✅ **Circle-accurate delivery**: routing only decides which workers get the message. Each worker then delivers only to sockets whose position is inside the circle (`filtered_out` in the telemetry counts the others). The end-to-end test sends an alert to a device 0 m from the center and checks that a device 6.7 km away, in the same shard, gets nothing.
-- ⚠️ **Routing is loose.** The slack is deliberately generous, so for small circles the coordinator publishes to neighboring shards that hold no one inside the circle (three of the four, for the 5 km example above). It costs a few extra NATS publishes per alert and no extra deliveries. Measuring the distance from the center to the nearest point of each cell, instead of to its center, would be exact. This is a known improvement ([§22](#22-roadmap)).
+- ✅ **No needless shards**: every targeted shard really touches the circle (to within the 1 m margin), so an alert is never published to a neighbor it does not reach.
+- ⚠️ **A shard is all or nothing.** A targeted shard receives the alert even if none of its devices are inside the circle; the worker's per-device filter then delivers to nobody there.
 
 ---
 
@@ -1126,7 +1141,7 @@ Operator only. Returns the `instance_id` of the worker holding that device's soc
 
 These are real and worth knowing before any production use:
 
-1. **No TLS in the repository.** Defaults are plain `http://` and `ws://`. Terminate TLS in front of both services (and set `WORKER_PUBLIC_URL` to a `wss://` address).
+1. **TLS only with the production overlay.** Local defaults are plain `http://` and `ws://`. `docker-compose.prod.yml` puts Caddy in front of both services with automatic Let's Encrypt certificates and sets `WORKER_PUBLIC_URL` to a `wss://` address; see [`deploy/PRODUCTION.md`](deploy/PRODUCTION.md). A deployment without that overlay must terminate TLS some other way.
 2. **Operator keys are shared static secrets.** There is no per-person identity, no audit of who sent which alert, and no rotation tooling beyond editing the environment and restarting.
 3. **Registration is open** (rate limited only). Anyone who can reach the coordinator can register devices.
 4. **HS256 is the default** and its secret is shared by whatever signs and verifies. Only the coordinator uses it today, but compromise of that secret allows forging tokens. Ed25519 is available.
@@ -1362,13 +1377,13 @@ These are listed so no one mistakes the system for something it isn't.
 
 **Behavior and design**
 
-4. **Routing publishes to extra shards for small circles** ([§7.5](#75-what-this-does-and-does-not-guarantee)). It is safe, never misses a shard the circle touches, and costs a few extra NATS publishes per alert.
+4. **A targeted shard is all or nothing** ([§7.5](#75-what-this-does-and-does-not-guarantee)). Routing is exact at the level of cells, but a shard the circle only clips still receives the alert, and its worker filters every socket.
 5. **Live delivery is best effort.** A full per-device queue drops that alert for that device; recovery needs a reconnect and a replay inside the retention window (`ALERT_STREAM_MAX_AGE_SECS`, default one hour) and the replay limit (`REPLAY_MAX_ALERTS`, default 50, newest kept).
 6. **No exactly-once guarantee** ([§15](#15-reliability--failure-behavior)).
 7. **`total_devices_notified` in the dispatch response is a Postgres count** of registered devices, not a count of live deliveries ([§13.5](#135-post-alerts)). Use the telemetry or `GET /alerts/{id}` for live numbers.
 8. **After a worker crash, tickets name the dead worker until its lease expires** (default 30 s).
 9. **Operator keys are shared static secrets**, with no per-person identity or audit trail, and registration is open (rate limited only).
-10. **No TLS in the repository**, and Postgres, Redis and NATS are single instances in Compose.
+10. **TLS comes only from the production overlay** (Caddy, [`deploy/PRODUCTION.md`](deploy/PRODUCTION.md)), and Postgres, Redis and NATS are single instances in Compose, including in production.
 11. **The dashboard shows real device positions** to anyone with an operator key (capped at 500 per request) and needs internet access for Leaflet and map tiles.
 
 **Operations**
@@ -1395,11 +1410,12 @@ These are listed so no one mistakes the system for something it isn't.
 - [x] Redis and NATS testcontainers; automated end-to-end tests in CI
 - [x] Multi-worker benchmark harness (on one host)
 - [x] Live map dashboard with per-shard delivery reports
+- [x] Exact shard routing (distance from the center to the nearest point of each cell)
+- [x] TLS termination for a single-server deployment (Caddy with automatic certificates), with Prometheus, Alertmanager and backups
 
 **Next**
-- [ ] Exact shard routing (distance from the center to the nearest point of each cell) so small circles publish to fewer shards
 - [ ] Per-operator identities, key rotation and an audit trail of who sent which alert
-- [ ] TLS termination and deployment manifests (Kubernetes / Helm); worker autoscaling by connection count
+- [ ] Kubernetes / Helm manifests; worker autoscaling by connection count
 - [ ] Benchmarks at higher device counts with repeated runs, and on separate hosts
 - [ ] Failure tests for Postgres, Redis and NATS outages; high-availability setups for all three
 - [ ] Richer metrics and alerting rules (per-shard delivered and dropped, dispatch latency histograms)
@@ -1437,7 +1453,7 @@ These are listed so no one mistakes the system for something it isn't.
 | **Geohash prefix as shard key** | Deterministic, no lookup table; neighbors are computable; maps 1:1 onto NATS subjects | Cells are rectangles with latitude-dependent widths; hot cities create hot shards |
 | **4-char shard prefix** | ~39 × 19.5 km is large enough to avoid thousands of tiny shards, small enough to keep one worker from owning a country | Coarse routing, made exact by the worker's per-device circle test |
 | **Pub/sub per shard, not per device** | Coordinator publishes O(shards) messages regardless of audience size | Fan-in to workers must then be efficient (it is, in memory) |
-| **Generous routing slack** | Never misses a cell the circle touches | Extra, empty shard publishes for small circles |
+| **Exact cell routing (nearest point of each cell)** | Never misses a cell the circle touches, never targets one it does not | Spherical geometry per candidate cell instead of one center distance |
 | **Worker filters sockets by the exact circle** | Precision does not depend on shard size | One distance check per socket in the shard |
 | **`try_send` into bounded queues** | One slow client can never stall the fanout loop | Lossy under backpressure by design; replay covers reconnects |
 | **JetStream for alerts, plain subscription for live delivery** | A single publish both reaches live subscribers at core-NATS speed and is stored for replay | One more moving part (JetStream storage) |
