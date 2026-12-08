@@ -73,9 +73,7 @@ impl Alert {
         title: String,
         message: String,
     ) -> Result<Self, AppError> {
-        if radius_meters <= 0.0 || radius_meters > 500_000.0 {
-            return Err(AppError::InvalidRadius(radius_meters));
-        }
+        crate::geo::check_radius(radius_meters)?;
         if title.trim().is_empty() {
             return Err(AppError::Validation("alert title cannot be empty".into()));
         }

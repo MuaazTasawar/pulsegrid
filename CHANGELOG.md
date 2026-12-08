@@ -4,6 +4,7 @@ What changed, grouped by milestone. There are no numbered releases: `main` is al
 
 ## Unreleased
 
+- **Fix found by fuzzing:** a radius of NaN passed the radius checks (every comparison with NaN is false) and routed an alert to no shard at all. Routing, the SQL pre-filter and `Alert::new` now share one check that accepts only a finite radius above zero and up to 500 km. The input is kept as a fuzz seed.
 - **Phase 48, metrics and dashboards:** HTTP metrics by route, end-to-end delivery lag, connections by shard, replay time, shard publish failures by shard, shards per alert, process and build-info metrics. New alert rules (delivery lag, slow replays, hot shard, crash loop; slow responses named by route), and a promtool test for every rule. A Grafana dashboard in the production overlay. A test that fails when a rule or a panel uses a metric the services do not export.
 - **Phase 47, repository hygiene:** MIT licence, a security policy ([`SECURITY.md`](SECURITY.md)) and this changelog.
 

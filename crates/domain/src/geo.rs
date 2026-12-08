@@ -25,6 +25,21 @@ const EDGE_MARGIN_M: f64 = 1.0;
 /// request is rejected instead of silently under-covering the circle.
 const MAX_RING_EXPANSION: usize = 100;
 
+/// The largest alert radius accepted anywhere, in meters.
+pub const MAX_RADIUS_METERS: f64 = 500_000.0;
+
+/// A radius is valid when it is a finite number above zero and at most
+/// [`MAX_RADIUS_METERS`]. Written as one positive test on purpose: every
+/// comparison with NaN is false, so `r <= 0.0 || r > MAX` would let NaN
+/// through (the routing fuzz target found exactly that).
+pub fn check_radius(radius_meters: f64) -> Result<(), AppError> {
+    if radius_meters > 0.0 && radius_meters <= MAX_RADIUS_METERS {
+        Ok(())
+    } else {
+        Err(AppError::InvalidRadius(radius_meters))
+    }
+}
+
 /// Encodes a location into a full-precision geohash string.
 pub fn encode_location(location: &Location) -> Result<String, AppError> {
     let coord = Coord {
@@ -58,9 +73,7 @@ pub fn shard_prefixes_for_radius(
     center: &Location,
     radius_meters: f64,
 ) -> Result<Vec<String>, AppError> {
-    if radius_meters <= 0.0 || radius_meters > 500_000.0 {
-        return Err(AppError::InvalidRadius(radius_meters));
-    }
+    check_radius(radius_meters)?;
 
     let center_hash = {
         let coord = Coord {
@@ -217,9 +230,7 @@ pub fn distance_meters(a: &Location, b: &Location) -> f64 {
 /// the antimeridian. Intended as a cheap SQL pre-filter before an exact
 /// haversine check; it deliberately over-covers by ~0.1%.
 pub fn bounding_boxes(center: &Location, radius_meters: f64) -> Result<Vec<BoundingBox>, AppError> {
-    if radius_meters <= 0.0 || radius_meters > 500_000.0 {
-        return Err(AppError::InvalidRadius(radius_meters));
-    }
+    check_radius(radius_meters)?;
     let ang = radius_meters / EARTH_RADIUS_M; // radians
     let dlat = ang.to_degrees() * 1.001;
     let min_lat = center.lat - dlat;
@@ -446,6 +457,44 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn radius_that_is_not_a_finite_positive_number_is_rejected_everywhere() {
+        // NaN compares false with everything; the routing fuzz target found
+        // that a NaN radius produced an empty target list instead of an error.
+        let center = Location::new(0.0, 0.0).unwrap();
+        for bad in [
+            f64::NAN,
+            -f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            0.0,
+            -0.0,
+            -1.0,
+            MAX_RADIUS_METERS + 1.0,
+        ] {
+            assert!(check_radius(bad).is_err(), "{bad} accepted");
+            assert!(
+                shard_prefixes_for_radius(&center, bad).is_err(),
+                "{bad} routed"
+            );
+            assert!(bounding_boxes(&center, bad).is_err(), "{bad} boxed");
+            assert!(
+                crate::Alert::new(
+                    center,
+                    bad,
+                    crate::AlertSeverity::Critical,
+                    "t".into(),
+                    "m".into()
+                )
+                .is_err(),
+                "{bad} alert"
+            );
+        }
+        for good in [f64::MIN_POSITIVE, 1.0, 5_000.0, MAX_RADIUS_METERS] {
+            assert!(check_radius(good).is_ok(), "{good} refused");
         }
     }
 
