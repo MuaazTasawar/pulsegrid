@@ -37,7 +37,7 @@ flowchart LR
 
 **The image is scanned before it is published.** The build is loaded locally, saved to a tar file and scanned with [Trivy](https://trivy.dev) for HIGH and CRITICAL vulnerabilities that have a fix (`--ignore-unfixed`). A finding fails the job, so an image with a known fixable vulnerability never becomes `latest`. Trivy is downloaded from its release page and checked against a pinned SHA-256 rather than run through a third-party action. A finding that does not apply goes in `.trivyignore`, with the reason written above it. The push step then rebuilds from the cache, so what is pushed is what was scanned.
 
-**Image tags.** `ghcr.io/muaaztasawar/pulsegrid:sha-<short commit>` for each commit (what to pin and roll back to) and `:latest` for the newest `main`. The Debian packages in the runtime stage are refreshed on every CI build (the `PACKAGES_REFRESH` build argument changes the layer's cache key), so security updates are not held back by the cache.
+**Image tags.** `ghcr.io/muaaztasawar/pulsegrid:sha-<short commit>` for each commit (what to pin and roll back to) and `:latest` for the newest `main`. The build also passes the full commit in as `PULSEGRID_COMMIT`, so a running service reports it in its `pulsegrid_build_info` metric. The Debian packages in the runtime stage are refreshed on every CI build (the `PACKAGES_REFRESH` build argument changes the layer's cache key), so security updates are not held back by the cache.
 
 ## Dependency audit
 

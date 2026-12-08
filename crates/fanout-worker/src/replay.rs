@@ -18,7 +18,7 @@ use bytes::Bytes;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use domain::device::Location;
 use domain::{Alert, ServerMessage};
-use infra::metrics::{Counter, Registry};
+use infra::metrics::{Counter, Histogram, Registry, LAG_BUCKETS_SECONDS};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -55,6 +55,7 @@ fn future_ack_tolerance() -> ChronoDuration {
 /// Counters for replay and acknowledgements.
 pub struct ReplayMetrics {
     pub replays: Arc<Counter>,
+    pub replay_duration: Arc<Histogram>,
     pub replayed_alerts: Arc<Counter>,
     pub replay_failures: Arc<Counter>,
     pub acks: Arc<Counter>,
@@ -68,6 +69,11 @@ impl ReplayMetrics {
             replays: registry.counter(
                 "pulsegrid_worker_replays_total",
                 "Reconnect replays that ran to the end.",
+            ),
+            replay_duration: registry.histogram(
+                "pulsegrid_worker_replay_duration_seconds",
+                "Time for a reconnect replay that ran to the end: reading the cursor and the stream, and queueing the missed alerts.",
+                LAG_BUCKETS_SECONDS,
             ),
             replayed_alerts: registry.counter(
                 "pulsegrid_worker_replayed_alerts_total",
@@ -191,6 +197,7 @@ pub async fn run_replay(
     connected_at: DateTime<Utc>,
     sender: mpsc::Sender<Outbound>,
 ) {
+    let started = Instant::now();
     let since = match state.ack_cursors.get(device_id).await {
         Ok(Some(cursor)) => cursor,
         Ok(None) => connected_at - no_cursor_window(),
@@ -243,6 +250,10 @@ pub async fn run_replay(
         })
         .await;
     state.replay_metrics.replays.inc();
+    state
+        .replay_metrics
+        .replay_duration
+        .observe_duration(started.elapsed());
     state.replay_metrics.replayed_alerts.add(replayed as u64);
     if replayed > 0 {
         tracing::info!(%device_id, replayed, "replayed missed alerts");

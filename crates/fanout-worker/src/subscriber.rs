@@ -88,6 +88,11 @@ fn on_alert(state: &WorkerState, prefix: &str, payload: Bytes) {
         .alerts_filtered_out
         .add(prefix, r.filtered_out as u64);
     metrics.broadcast_duration.observe_duration(fanout.duration);
+    // A worker clock behind the coordinator's would make this negative.
+    let lag = (chrono::Utc::now() - fanout.alert.created_at)
+        .to_std()
+        .unwrap_or_default();
+    metrics.delivery_lag.observe_duration(lag);
     tracing::info!(
         shard = %prefix,
         alert_id = %fanout.alert.id.0,

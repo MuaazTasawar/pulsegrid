@@ -1,0 +1,15 @@
+# Loads every dashboard in deploy/grafana/dashboards/ (mounted read-only at
+# /etc/grafana/dashboards). Changes made in the Grafana UI are not saved back:
+# export the dashboard as JSON and commit it instead.
+apiVersion: 1
+
+providers:
+  - name: pulsegrid
+    folder: PulseGrid
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false
+    updateIntervalSeconds: 60
+    options:
+      path: /etc/grafana/dashboards
+      foldersFromFilesStructure: false

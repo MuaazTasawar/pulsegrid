@@ -342,13 +342,13 @@ These are listed so no one mistakes the system for something it isn't.
 - [x] Live map dashboard with per-shard delivery reports
 - [x] Exact shard routing (distance from the center to the nearest point of each cell)
 - [x] TLS termination for a single-server deployment (Caddy with automatic certificates), with Prometheus, Alertmanager and backups
+- [x] Per-route, per-shard and end-to-end delivery metrics, process metrics, a Grafana dashboard, and alert rules that are all tested and checked against the code
 
 **Next**
 - [ ] Operator roles (read-only versus dispatch), key expiry, and single sign-on for the dashboard
 - [ ] Kubernetes / Helm manifests; worker autoscaling by connection count
 - [ ] Benchmarks at higher device counts, and on separate hosts
 - [ ] High-availability setups for Postgres, Redis and NATS
-- [ ] Richer metrics and alerting rules (per-shard delivered and dropped, dispatch latency histograms)
 
 ---
 
@@ -368,7 +368,7 @@ These are listed so no one mistakes the system for something it isn't.
 | Validation | **validator** | Declarative request validation |
 | Rate limiting | **tower_governor** | Per-IP token buckets |
 | TLS provider | **rustls (ring)** | Installed explicitly at startup |
-| Observability | **tracing + tracing-subscriber**, hand-rolled Prometheus text | Structured logs with env-filter; request ids on log lines |
+| Observability | **tracing + tracing-subscriber**, hand-rolled Prometheus text, Prometheus + Alertmanager + Grafana | Structured logs with request ids; metrics by route and shard; tested alert rules; a provisioned dashboard |
 | Dashboard | **Leaflet** (pinned, from cdnjs), Server-Sent Events | Live per-shard view, embedded in the coordinator binary |
 | Load testing | **tokio-tungstenite + hdrhistogram + reqwest + clap** | Models sustained authenticated WS connections, which generic HTTP load tools don't |
 | Tests | **testcontainers** (Postgres, Redis, NATS) | Isolated, reproducible infrastructure per test; real services in-process for end-to-end |

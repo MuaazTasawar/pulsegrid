@@ -222,7 +222,10 @@ pub fn build_router(state: AppState, limits: &RateLimits) -> Router {
         .merge(routes::dashboard::router(&state, limits))
         .route("/health", get(handlers::ops::health))
         .route("/ready", get(handlers::ops::ready))
-        .route("/metrics", get(handlers::ops::metrics));
+        .route("/metrics", get(handlers::ops::metrics))
+        // Must come after every route: it labels metrics with the matched
+        // route template, and a route layer only wraps the routes before it.
+        .route_layer(axum::middleware::from_fn(metrics::record_route));
 
     apply_http_layers(router, state.metrics.clone()).with_state(state)
 }

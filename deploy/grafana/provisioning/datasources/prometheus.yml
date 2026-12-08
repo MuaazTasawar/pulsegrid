@@ -1,0 +1,14 @@
+# The Prometheus of the production overlay, reached over the Compose network.
+# The fixed uid is what deploy/grafana/dashboards/*.json refer to.
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+    jsonData:
+      timeInterval: 15s # the scrape interval in deploy/prometheus/prometheus.yml

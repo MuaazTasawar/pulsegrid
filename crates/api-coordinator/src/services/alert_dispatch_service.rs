@@ -244,9 +244,12 @@ impl AlertDispatchService {
         self.metrics
             .alert_shards_published
             .add(result.shards_published as u64);
+        for shard in &result.failed_shards {
+            self.metrics.alert_shard_failures.inc(shard);
+        }
         self.metrics
-            .alert_shard_failures
-            .add(result.failed_shards.len() as u64);
+            .alert_target_shards
+            .observe(shard_prefixes.len() as f64);
         if result.is_partial() {
             self.metrics.alerts_partial.inc();
         }

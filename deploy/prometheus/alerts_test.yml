@@ -134,6 +134,266 @@ tests:
         alertname: SlowAlertDispatch
         exp_alerts: []
 
+  - name: a slow route is named in the alert
+    interval: 1m
+    input_series:
+      # POST /alerts is slow (every observation in the 2.5 s bucket), GET /health is fast.
+      - series: 'pulsegrid_http_request_duration_seconds_bucket{job="api-coordinator", method="POST", route="/alerts", le="0.5"}'
+        values: "0+0x30"
+      - series: 'pulsegrid_http_request_duration_seconds_bucket{job="api-coordinator", method="POST", route="/alerts", le="2.5"}'
+        values: "0+10x30"
+      - series: 'pulsegrid_http_request_duration_seconds_bucket{job="api-coordinator", method="POST", route="/alerts", le="+Inf"}'
+        values: "0+10x30"
+      - series: 'pulsegrid_http_request_duration_seconds_bucket{job="api-coordinator", method="GET", route="/health", le="0.5"}'
+        values: "0+100x30"
+      - series: 'pulsegrid_http_request_duration_seconds_bucket{job="api-coordinator", method="GET", route="/health", le="+Inf"}'
+        values: "0+100x30"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: SlowHttpResponses
+        exp_alerts: [] # not long enough yet
+      - eval_time: 25m
+        alertname: SlowHttpResponses
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              method: POST
+              route: /alerts
+            exp_annotations:
+              summary: "The coordinator is answering slowly"
+              description: "p99 response time of POST /alerts is 2.48 s (over 2 s for 10 minutes). Check Postgres."
+
+  - name: a sustained delivery lag above two seconds is reported
+    interval: 1m
+    input_series:
+      # Every alert is queued between 1 s and 5 s after it was created.
+      - series: 'pulsegrid_worker_alert_delivery_lag_seconds_bucket{job="fanout-worker", le="1"}'
+        values: "0+0x30"
+      - series: 'pulsegrid_worker_alert_delivery_lag_seconds_bucket{job="fanout-worker", le="5"}'
+        values: "0+10x30"
+      - series: 'pulsegrid_worker_alert_delivery_lag_seconds_bucket{job="fanout-worker", le="+Inf"}'
+        values: "0+10x30"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: AlertDeliveryLagHigh
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: AlertDeliveryLagHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "Alerts take long to reach the devices' queues"
+              description: "p99 time from an alert's creation to its queueing on a worker is 4.96 s (over 2 s for 10 minutes). Compare with SlowAlertDispatch and SlowBroadcast to see which step is slow, and check that the hosts' clocks are in sync."
+
+  - name: a fast delivery path stays quiet
+    interval: 1m
+    input_series:
+      - series: 'pulsegrid_worker_alert_delivery_lag_seconds_bucket{job="fanout-worker", le="0.05"}'
+        values: "0+10x30"
+      - series: 'pulsegrid_worker_alert_delivery_lag_seconds_bucket{job="fanout-worker", le="+Inf"}'
+        values: "0+10x30"
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: AlertDeliveryLagHigh
+        exp_alerts: []
+
+  - name: slow replays are reported
+    interval: 1m
+    input_series:
+      # Every replay takes between 5 s and 30 s.
+      - series: 'pulsegrid_worker_replay_duration_seconds_bucket{job="fanout-worker", le="5"}'
+        values: "0+0x40"
+      - series: 'pulsegrid_worker_replay_duration_seconds_bucket{job="fanout-worker", le="30"}'
+        values: "0+3x40"
+      - series: 'pulsegrid_worker_replay_duration_seconds_bucket{job="fanout-worker", le="+Inf"}'
+        values: "0+3x40"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: SlowReplay
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: SlowReplay
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "Reconnecting devices wait long for missed alerts"
+              description: "p99 replay time is 29.75 s (over 10 s for 15 minutes). Check NATS (JetStream) and Redis."
+
+  - name: a shard holding most connections is named
+    interval: 1m
+    input_series:
+      - series: 'pulsegrid_ws_connections_by_shard{job="fanout-worker", instance="worker-a:8081", shard="tkrt"}'
+        values: "1500x50"
+      - series: 'pulsegrid_ws_connections_by_shard{job="fanout-worker", instance="worker-b:8082", shard="tkrs"}'
+        values: "300x50"
+      - series: 'pulsegrid_ws_connections_by_shard{job="fanout-worker", instance="worker-b:8082", shard="tkrv"}'
+        values: "200x50"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: HotShard
+        exp_alerts: [] # not for 30 minutes yet
+      - eval_time: 45m
+        alertname: HotShard
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              shard: tkrt
+            exp_annotations:
+              summary: "One shard holds most of the connections"
+              description: "Shard tkrt holds 1500 connections, more than half of all of them, for 30 minutes. Give it a worker of its own."
+
+  - name: an uneven shard on a small system stays quiet
+    interval: 1m
+    input_series:
+      - series: 'pulsegrid_ws_connections_by_shard{job="fanout-worker", shard="tkrt"}'
+        values: "400x50"
+      - series: 'pulsegrid_ws_connections_by_shard{job="fanout-worker", shard="tkrs"}'
+        values: "100x50"
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: HotShard
+        exp_alerts: [] # 500 connections in total: below the 1000 floor
+
+  - name: a crash loop is caught even when the service is never down for long
+    interval: 1m
+    input_series:
+      # The start time changes three times: the process restarted three times.
+      - series: 'process_start_time_seconds{job="fanout-worker", instance="fanout-worker:8081"}'
+        values: "1000 1000 1100 1100 1200 1200 1300 1300 1300 1300"
+      # One restart, a deploy: no alert.
+      - series: 'process_start_time_seconds{job="api-coordinator", instance="api-coordinator:8090"}'
+        values: "1000 1000 1000 2000 2000 2000 2000 2000 2000 2000"
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: ServiceRestartingRepeatedly
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: fanout-worker
+              instance: "fanout-worker:8081"
+            exp_annotations:
+              summary: "A PulseGrid service keeps restarting"
+              description: "fanout-worker (fanout-worker:8081) restarted 3 times in 30 minutes. It is probably crashing: read its log."
+
+  - name: a worker without shard subscriptions is reported
+    interval: 1m
+    input_series:
+      - series: 'pulsegrid_worker_subscriptions_up{job="fanout-worker", instance="fanout-worker:8081"}'
+        values: "4 4 0 0 0 0"
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: NoShardSubscriptions
+        exp_alerts: [] # just dropped: pending for one minute
+      - eval_time: 5m
+        alertname: NoShardSubscriptions
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: fanout-worker
+              instance: "fanout-worker:8081"
+            exp_annotations:
+              summary: "A worker has no active shard subscriptions"
+              description: "Worker fanout-worker:8081 is subscribed to no shard, so it cannot receive alerts from NATS. Check NATS and the worker log."
+
+  - name: partly dispatched alerts are reported
+    interval: 1m
+    input_series:
+      - series: 'pulsegrid_alerts_partial_total{job="api-coordinator", instance="api-coordinator:8090"}'
+        values: "0 0 2 2 2"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: PartialAlertDispatch
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: PartialAlertDispatch
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: api-coordinator
+              instance: "api-coordinator:8090"
+            exp_annotations:
+              summary: "Alerts were only partly dispatched"
+              description: "2 alerts failed to reach at least one shard in the last 10 minutes."
+
+  - name: unparseable alert messages are reported
+    interval: 1m
+    input_series:
+      - series: 'pulsegrid_worker_alerts_invalid_total{job="fanout-worker", instance="fanout-worker:8081"}'
+        values: "0 0 4 4 4"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: InvalidAlertMessages
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: fanout-worker
+              instance: "fanout-worker:8081"
+            exp_annotations:
+              summary: "The worker received unparseable alert messages"
+              description: "4 messages from NATS could not be parsed in the last 10 minutes. A version mismatch between coordinator and worker is the usual cause."
+
+  - name: failed replays are reported
+    interval: 1m
+    input_series:
+      - series: 'pulsegrid_worker_replay_failures_total{job="fanout-worker", instance="fanout-worker:8081"}'
+        values: "0 0 3 3 3"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: ReplayFailures
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: fanout-worker
+              instance: "fanout-worker:8081"
+            exp_annotations:
+              summary: "Reconnect replays are failing"
+              description: "3 replays for reconnecting devices could not complete in the last 15 minutes. Devices may be missing alerts sent while they were offline."
+
+  - name: a slow fan-out is reported
+    interval: 1m
+    input_series:
+      # Every fan-out takes between 0.5 s and 2.5 s.
+      - series: 'pulsegrid_worker_broadcast_duration_seconds_bucket{job="fanout-worker", le="0.5"}'
+        values: "0+0x30"
+      - series: 'pulsegrid_worker_broadcast_duration_seconds_bucket{job="fanout-worker", le="2.5"}'
+        values: "0+10x30"
+      - series: 'pulsegrid_worker_broadcast_duration_seconds_bucket{job="fanout-worker", le="+Inf"}'
+        values: "0+10x30"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: SlowBroadcast
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: SlowBroadcast
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "Fanning an alert out to devices is slow"
+              description: "p99 time to fan one alert out to a shard's sockets is 2.48 s (over 0.5 s for 10 minutes). The worker may be overloaded."
+
+  - name: many refused WebSocket connections are reported, summed over reasons
+    interval: 1m
+    input_series:
+      - series: 'pulsegrid_ws_rejects_total{job="fanout-worker", reason="bad_ticket"}'
+        values: "0 0 120 120 120"
+      - series: 'pulsegrid_ws_rejects_total{job="fanout-worker", reason="rate_limited"}'
+        values: "0 0 30 30 30"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: WebSocketRejectSpike
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: WebSocketRejectSpike
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "Many WebSocket connections are being refused"
+              description: "150 WebSocket connections were refused in the last 10 minutes (bad tickets, rate limits or unavailable shards). Could be an attack or a client bug."
+
   - name: server error rate above five percent for five minutes
     interval: 1m
     input_series:

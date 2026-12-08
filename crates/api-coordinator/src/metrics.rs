@@ -1,16 +1,26 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use axum::extract::{Request, State};
+use axum::extract::{MatchedPath, Request, State};
 use axum::middleware::Next;
 use axum::response::Response;
-use infra::metrics::{Counter, CounterVec, Histogram, Registry, LATENCY_BUCKETS_SECONDS};
+use infra::metrics::{Counter, CounterVec, Family, Histogram, Registry, LATENCY_BUCKETS_SECONDS};
+
+/// Buckets for the number of shards one alert targets.
+const SHARD_COUNT_BUCKETS: &[f64] = &[
+    1.0, 2.0, 3.0, 4.0, 6.0, 9.0, 16.0, 25.0, 49.0, 100.0, 400.0, 1600.0, 10000.0,
+];
+
+/// The route label of requests that matched no route (404s, probes for
+/// paths that do not exist). Raw paths are never used as labels: anyone can
+/// send any path, and every distinct value would become a new series.
+pub const UNMATCHED_ROUTE: &str = "unmatched";
 
 /// Everything the coordinator exposes on `/metrics`.
 pub struct Metrics {
     pub registry: Registry,
-    pub http_requests: Arc<CounterVec>,
-    pub http_duration: Arc<Histogram>,
+    pub http_requests: Arc<Family<Counter>>,
+    pub http_duration: Arc<Family<Histogram>>,
     pub devices_registered: Arc<Counter>,
     pub devices_deleted: Arc<Counter>,
     pub ws_tickets_issued: Arc<Counter>,
@@ -18,8 +28,9 @@ pub struct Metrics {
     pub alerts_dispatched: Arc<Counter>,
     pub alerts_partial: Arc<Counter>,
     pub alert_shards_published: Arc<Counter>,
-    pub alert_shard_failures: Arc<Counter>,
+    pub alert_shard_failures: Arc<CounterVec>,
     pub alert_dispatch_duration: Arc<Histogram>,
+    pub alert_target_shards: Arc<Histogram>,
     pub admin_revocations: Arc<Counter>,
     pub retention_devices_deleted: Arc<Counter>,
     pub retention_alerts_deleted: Arc<Counter>,
@@ -37,15 +48,18 @@ impl Metrics {
                 "Coordinator process is running.",
             )
             .set(1);
+        registry.register_build_info(env!("CARGO_PKG_VERSION"));
+        registry.register_process_metrics();
         Arc::new(Self {
-            http_requests: registry.counter_vec(
+            http_requests: registry.counter_family(
                 "pulsegrid_http_requests_total",
-                "HTTP responses by status class.",
-                "status",
+                "HTTP responses by method, route template and status class.",
+                &["method", "route", "status"],
             ),
-            http_duration: registry.histogram(
+            http_duration: registry.histogram_family(
                 "pulsegrid_http_request_duration_seconds",
-                "Time to produce an HTTP response.",
+                "Time to produce an HTTP response, by method and route template.",
+                &["method", "route"],
                 LATENCY_BUCKETS_SECONDS,
             ),
             devices_registered: registry
@@ -74,14 +88,20 @@ impl Metrics {
                 "pulsegrid_alert_shards_published_total",
                 "Shard publishes that JetStream acknowledged.",
             ),
-            alert_shard_failures: registry.counter(
+            alert_shard_failures: registry.counter_vec(
                 "pulsegrid_alert_shard_failures_total",
-                "Shard publishes that failed or timed out.",
+                "Shard publishes that failed or timed out, by shard.",
+                "shard",
             ),
             alert_dispatch_duration: registry.histogram(
                 "pulsegrid_alert_dispatch_duration_seconds",
                 "Time from accepting an alert to publishing it to every shard.",
                 LATENCY_BUCKETS_SECONDS,
+            ),
+            alert_target_shards: registry.histogram(
+                "pulsegrid_alert_target_shards",
+                "Shards one alert was routed to.",
+                SHARD_COUNT_BUCKETS,
             ),
             admin_revocations: registry.counter(
                 "pulsegrid_admin_revocations_total",
@@ -116,17 +136,133 @@ impl Metrics {
     }
 }
 
-/// Counts every response by status class and records how long it took.
+/// The route template a request matched, carried from inside the router
+/// (where it is known) out to [`track_http`] (which runs around it).
+#[derive(Clone)]
+struct RouteLabel(String);
+
+/// Route layer: puts the matched route template (`/alerts/{id}`, not the
+/// raw path) on the response, where [`track_http`] picks it up.
+pub async fn record_route(path: Option<MatchedPath>, request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    if let Some(path) = path {
+        response
+            .extensions_mut()
+            .insert(RouteLabel(path.as_str().to_string()));
+    }
+    response
+}
+
+/// Counts every response by method, route and status class, and records how
+/// long it took. It runs outside the router, so it also sees responses that
+/// never reached a route (404s, rate-limit refusals in outer layers).
 pub async fn track_http(
     State(metrics): State<Arc<Metrics>>,
     request: Request,
     next: Next,
 ) -> Response {
     let started = Instant::now();
+    let method = method_label(request.method());
     let response = next.run(request).await;
-    metrics.http_duration.observe_duration(started.elapsed());
+    let route = response
+        .extensions()
+        .get::<RouteLabel>()
+        .map(|r| r.0.as_str())
+        .unwrap_or(UNMATCHED_ROUTE)
+        .to_string();
+    let status = format!("{}xx", response.status().as_u16() / 100);
     metrics
-        .http_requests
-        .inc(&format!("{}xx", response.status().as_u16() / 100));
+        .http_duration
+        .with(&[method, &route])
+        .observe_duration(started.elapsed());
+    metrics.http_requests.with(&[method, &route, &status]).inc();
     response
+}
+
+/// Standard methods by name; anything else is `other`, so a client cannot
+/// create series by inventing methods.
+fn method_label(method: &axum::http::Method) -> &'static str {
+    use axum::http::Method;
+    match *method {
+        Method::GET => "GET",
+        Method::POST => "POST",
+        Method::PUT => "PUT",
+        Method::DELETE => "DELETE",
+        Method::PATCH => "PATCH",
+        Method::HEAD => "HEAD",
+        Method::OPTIONS => "OPTIONS",
+        _ => "other",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request as HttpRequest, StatusCode};
+    use axum::routing::get;
+    use axum::Router;
+    use tower::ServiceExt;
+
+    fn app(metrics: Arc<Metrics>) -> Router {
+        Router::new()
+            .route("/alerts/{id}", get(|| async { "ok" }))
+            .route_layer(axum::middleware::from_fn(record_route))
+            .layer(axum::middleware::from_fn_with_state(metrics, track_http))
+    }
+
+    async fn call(app: &Router, method: &str, uri: &str) -> StatusCode {
+        app.clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method(method)
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[tokio::test]
+    async fn requests_are_labelled_by_route_template_not_raw_path() {
+        let metrics = Metrics::new();
+        let app = app(metrics.clone());
+        assert_eq!(call(&app, "GET", "/alerts/1").await, StatusCode::OK);
+        assert_eq!(call(&app, "GET", "/alerts/2").await, StatusCode::OK);
+        assert_eq!(
+            call(&app, "GET", "/no/such/path").await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            call(&app, "BREW", "/alerts/3").await,
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+
+        let text = metrics.render();
+        assert!(text.contains(
+            "pulsegrid_http_requests_total{method=\"GET\",route=\"/alerts/{id}\",status=\"2xx\"} 2\n"
+        ));
+        assert!(text.contains(
+            "pulsegrid_http_requests_total{method=\"GET\",route=\"unmatched\",status=\"4xx\"} 1\n"
+        ));
+        assert!(text.contains("method=\"other\""));
+        assert!(
+            !text.contains("/alerts/1"),
+            "raw paths must never become labels"
+        );
+        assert!(!text.contains("/no/such/path"));
+        assert!(text.contains(
+            "pulsegrid_http_request_duration_seconds_count{method=\"GET\",route=\"/alerts/{id}\"} 2\n"
+        ));
+    }
+
+    #[test]
+    fn build_info_and_process_metrics_are_exposed() {
+        let text = Metrics::new().render();
+        assert!(text.contains("pulsegrid_build_info{version=\""));
+        assert!(text.contains("# TYPE process_cpu_seconds_total counter"));
+        assert!(text.contains("# TYPE pulsegrid_alert_target_shards histogram"));
+    }
 }

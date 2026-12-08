@@ -28,6 +28,17 @@ groups:
           summary: "The fanout worker is down"
           description: "Prometheus cannot scrape the worker ({{ $labels.instance }}). Devices are not receiving alerts."
 
+      # A crash loop can stay below the two minutes the Down alerts wait for,
+      # because the container restarts at once. A deploy restarts each
+      # service once, so it takes more than two restarts to fire.
+      - alert: ServiceRestartingRepeatedly
+        expr: changes(process_start_time_seconds{job=~"api-coordinator|fanout-worker"}[30m]) > 2
+        labels:
+          severity: critical
+        annotations:
+          summary: "A PulseGrid service keeps restarting"
+          description: "{{ $labels.job }} ({{ $labels.instance }}) restarted {{ $value | printf \"%.0f\" }} times in 30 minutes. It is probably crashing: read its log."
+
       - alert: ShardLeaseLost
         expr: pulsegrid_worker_lease_healthy == 0
         for: 1m
@@ -109,13 +120,34 @@ groups:
           description: "p99 time to fan one alert out to a shard's sockets is {{ $value | printf \"%.2f\" }} s (over 0.5 s for 10 minutes). The worker may be overloaded."
 
       - alert: SlowHttpResponses
-        expr: histogram_quantile(0.99, sum by (le) (rate(pulsegrid_http_request_duration_seconds_bucket[10m]))) > 2
+        expr: histogram_quantile(0.99, sum by (le, method, route) (rate(pulsegrid_http_request_duration_seconds_bucket[10m]))) > 2
         for: 10m
         labels:
           severity: warning
         annotations:
           summary: "The coordinator is answering slowly"
-          description: "p99 HTTP response time is {{ $value | printf \"%.2f\" }} s (over 2 s for 10 minutes). Check Postgres."
+          description: "p99 response time of {{ $labels.method }} {{ $labels.route }} is {{ $value | printf \"%.2f\" }} s (over 2 s for 10 minutes). Check Postgres."
+
+      # The whole path an alert takes before a device's queue: the database
+      # write, the NATS publish, the worker's fan-out. It also contains any
+      # clock difference between the coordinator and the worker host.
+      - alert: AlertDeliveryLagHigh
+        expr: histogram_quantile(0.99, sum by (le) (rate(pulsegrid_worker_alert_delivery_lag_seconds_bucket[10m]))) > 2
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Alerts take long to reach the devices' queues"
+          description: "p99 time from an alert's creation to its queueing on a worker is {{ $value | printf \"%.2f\" }} s (over 2 s for 10 minutes). Compare with SlowAlertDispatch and SlowBroadcast to see which step is slow, and check that the hosts' clocks are in sync."
+
+      - alert: SlowReplay
+        expr: histogram_quantile(0.99, sum by (le) (rate(pulsegrid_worker_replay_duration_seconds_bucket[15m]))) > 10
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Reconnecting devices wait long for missed alerts"
+          description: "p99 replay time is {{ $value | printf \"%.2f\" }} s (over 10 s for 15 minutes). Check NATS (JetStream) and Redis."
 
       - alert: HighServerErrorRate
         expr: |
@@ -135,6 +167,22 @@ groups:
         annotations:
           summary: "Many WebSocket connections are being refused"
           description: "{{ $value | printf \"%.0f\" }} WebSocket connections were refused in the last 10 minutes (bad tickets, rate limits or unavailable shards). Could be an attack or a client bug."
+
+  - name: pulsegrid-capacity
+    rules:
+      # Every shard is served by exactly one worker, so a shard holding most
+      # of the connections limits how far adding workers can help.
+      - alert: HotShard
+        expr: |
+          sum by (shard) (pulsegrid_ws_connections_by_shard)
+            > 0.5 * scalar(sum(pulsegrid_ws_connections_by_shard))
+          and on() sum(pulsegrid_ws_connections_by_shard) > 1000
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "One shard holds most of the connections"
+          description: "Shard {{ $labels.shard }} holds {{ $value | printf \"%.0f\" }} connections, more than half of all of them, for 30 minutes. Give it a worker of its own."
 
   - name: pulsegrid-backup
     rules:

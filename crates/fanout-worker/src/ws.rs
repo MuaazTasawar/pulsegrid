@@ -279,6 +279,11 @@ async fn handle_socket(socket: WebSocket, state: WorkerState, device_id: Uuid, a
     let connected_at = Utc::now();
     state.metrics.connects.inc();
     state.metrics.connections.inc();
+    let shard_connections = state
+        .metrics
+        .connections_by_shard
+        .with(&[&auth.shard_prefix]);
+    shard_connections.inc();
 
     if let Err(e) = state
         .presence
@@ -433,6 +438,7 @@ async fn handle_socket(socket: WebSocket, state: WorkerState, device_id: Uuid, a
     // record now belong to it and must be left alone.
     let was_current = state.registry.deregister(&device_id, conn_id);
     state.metrics.connections.dec();
+    shard_connections.dec();
     if was_current {
         let id = device_id.to_string();
         if let Ok(Some(owner)) = state.presence.lookup(&id).await {

@@ -161,7 +161,7 @@ done
 # The secret files must be real, non-empty files. If one is missing when the
 # stack starts, Docker only warns and creates an empty DIRECTORY at that path
 # (as root); the service then dies with "Is a directory". So check first.
-for secret in telegram_bot_token jwt_secret operator_api_keys postgres_password database_url; do
+for secret in telegram_bot_token jwt_secret operator_api_keys postgres_password database_url grafana_admin_password; do
   path="deploy/secrets/$secret"
   [ ! -d "$path" ] ||
     die "$path is a directory (Docker creates one when the file is missing at start-up): remove it (sudo rm -r $path), create the file, see deploy/PRODUCTION.md, Secrets"

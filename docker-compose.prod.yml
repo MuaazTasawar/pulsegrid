@@ -160,10 +160,11 @@ services:
     logging: *default-logging
 
   # Monitoring. Prometheus scrapes the services over the Compose network
-  # (their /metrics is hidden from the internet by Caddy) and Alertmanager
-  # sends the alerts to Telegram (deploy/alertmanager/alertmanager.yml).
-  # Both UIs listen on 127.0.0.1 of the server only: reach them with
-  #   ssh -L 9090:localhost:9090 -L 9093:localhost:9093 <user>@<server>
+  # (their /metrics is hidden from the internet by Caddy), Alertmanager
+  # sends the alerts to Telegram (deploy/alertmanager/alertmanager.yml) and
+  # Grafana shows the dashboards in deploy/grafana/dashboards/.
+  # All three UIs listen on 127.0.0.1 of the server only: reach them with
+  #   ssh -L 9090:localhost:9090 -L 9093:localhost:9093 -L 3000:localhost:3000 <user>@<server>
   prometheus:
     image: prom/prometheus:v3.16.0
     restart: unless-stopped
@@ -199,6 +200,33 @@ services:
       - alertmanagerdata:/alertmanager
     secrets:
       - telegram_bot_token
+    logging: *default-logging
+
+  # Dashboards. Sign-up and anonymous access are off; the admin password is a
+  # Docker secret. The datasource and the dashboards are provisioned from
+  # files, so a fresh volume comes up complete.
+  grafana:
+    image: grafana/grafana:13.3.3
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana_admin_password
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/etc/grafana/dashboards:ro
+      - grafanadata:/var/lib/grafana
+    secrets:
+      - grafana_admin_password
+    depends_on:
+      - prometheus
     logging: *default-logging
 
   # Infrastructure exporters for Prometheus. None of them publishes a port: they
@@ -256,6 +284,8 @@ secrets:
     file: ./deploy/secrets/postgres_password
   database_url:
     file: ./deploy/secrets/database_url
+  grafana_admin_password:
+    file: ./deploy/secrets/grafana_admin_password
 
 volumes:
   caddy_data:
@@ -263,3 +293,4 @@ volumes:
   redisdata:
   promdata:
   alertmanagerdata:
+  grafanadata:

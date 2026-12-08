@@ -203,6 +203,7 @@ jobs:
           tags: pulsegrid:scan
           build-args: |
             PACKAGES_REFRESH=${{ github.run_id }}-${{ github.run_attempt }}
+            PULSEGRID_COMMIT=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
       # Trivy is downloaded from its GitHub release and pinned by SHA-256, so
@@ -238,4 +239,5 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             PACKAGES_REFRESH=${{ github.run_id }}-${{ github.run_attempt }}
+            PULSEGRID_COMMIT=${{ github.sha }}
           cache-from: type=gha

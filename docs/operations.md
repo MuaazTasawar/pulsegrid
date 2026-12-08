@@ -64,7 +64,32 @@ The coordinator adds an `x-request-id` header (generated or passed through) to e
 
 ### Metrics (Prometheus text format)
 
-Both binaries serve `/metrics`. The worker exposes the live connection gauge plus counters for connects, refused connects by reason, acknowledgements and replay activity; the coordinator exposes HTTP request metrics, dispatch metrics, admin counters and audit counters (`pulsegrid_audit_entries_written_total`, `pulsegrid_audit_write_failures_total`, which should stay at zero). Metrics are intentionally hand-rolled (no metrics crate) to keep the dependency surface small; the exact names are in `crates/*/src/metrics.rs`.
+Both binaries serve `/metrics`. Metrics are hand-rolled (`crates/infra/src/metrics.rs`, no metrics crate) to keep the dependency surface small. Labels are always bounded: route templates instead of raw paths, shard prefixes instead of device ids, a fixed list of methods.
+
+| Metric | Service | Type | What it tells you |
+|---|---|---|---|
+| `pulsegrid_http_requests_total{method, route, status}` | coordinator | counter | Responses by method, route template (`/alerts/{id}`, or `unmatched` for 404s) and status class |
+| `pulsegrid_http_request_duration_seconds{method, route}` | coordinator | histogram | Time to produce a response, per route |
+| `pulsegrid_alert_dispatch_duration_seconds` | coordinator | histogram | Accepting an alert → published to every shard |
+| `pulsegrid_alert_target_shards` | coordinator | histogram | Shards one alert was routed to |
+| `pulsegrid_alerts_dispatched_total`, `pulsegrid_alerts_partial_total` | coordinator | counter | Alerts sent, and those that missed at least one shard |
+| `pulsegrid_alert_shards_published_total`, `pulsegrid_alert_shard_failures_total{shard}` | coordinator | counter | Shard publishes acknowledged, and failed ones by shard |
+| `pulsegrid_audit_entries_written_total`, `pulsegrid_audit_write_failures_total` | coordinator | counter | Audit trail writes; failures should stay at zero |
+| devices, tickets, revocations, retention | coordinator | counter | `pulsegrid_devices_registered_total`, `pulsegrid_ws_tickets_issued_total`, `pulsegrid_admin_revocations_total`, `pulsegrid_retention_*` |
+| `pulsegrid_ws_connections_current`, `pulsegrid_ws_connections_by_shard{shard}` | worker | gauge | Open WebSockets, in total and per shard |
+| `pulsegrid_ws_connects_total`, `pulsegrid_ws_rejects_total{reason}` | worker | counter | Accepted and refused connections |
+| `pulsegrid_worker_alert_delivery_lag_seconds` | worker | histogram | An alert's creation on the coordinator → queued on this worker's sockets: the whole path, including the database write and NATS. Contains any clock difference between the hosts |
+| `pulsegrid_worker_broadcast_duration_seconds` | worker | histogram | Fanning one alert out to one shard's sockets |
+| `pulsegrid_worker_alerts_{received,delivered,dropped,filtered_out}_total{shard}` | worker | counter | Per shard: alerts received, queued to sockets, skipped because a queue was full, devices outside the circle |
+| `pulsegrid_worker_replay_duration_seconds` | worker | histogram | Time for a reconnect replay that completed |
+| `pulsegrid_worker_replays_total`, `pulsegrid_worker_replayed_alerts_total`, `pulsegrid_worker_replay_failures_total` | worker | counter | Replays, alerts they sent, and replays that could not finish |
+| `pulsegrid_worker_lease_healthy`, `pulsegrid_worker_subscriptions_up` | worker | gauge | Shard leases held, NATS subscriptions active |
+| `pulsegrid_build_info{version, commit}` | both | gauge | Always 1; shows which build runs where |
+| `process_cpu_seconds_total`, `process_resident_memory_bytes`, `process_open_fds`, `process_threads`, `process_start_time_seconds` | both | | Standard process metrics, read from `/proc` (Linux only, except the start time) |
+
+The commit in `pulsegrid_build_info` comes from the `PULSEGRID_COMMIT` build argument, which CI sets; a local build reports `unknown`.
+
+**Alert rules and dashboard.** The production overlay runs Prometheus with the rules in `deploy/prometheus/alerts.yml` (each has a test in `alerts_test.yml`), Alertmanager, and Grafana with the dashboard in `deploy/grafana/dashboards/pulsegrid.json`. What each alert means, and how to reach Grafana, is in [`deploy/PRODUCTION.md`](../deploy/PRODUCTION.md#monitoring-and-alerts). `tests/metrics_contract_test.rs` fails if a rule or a dashboard panel uses a PulseGrid metric that the services do not export, or if a rule has no test.
 
 ### Health
 

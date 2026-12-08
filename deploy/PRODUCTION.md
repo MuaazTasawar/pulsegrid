@@ -86,7 +86,7 @@ echo "<token>" | docker login ghcr.io -u <github-user> --password-stdin
 
 ## Secrets
 
-Five secrets are files in `deploy/secrets/` (git-ignored). Docker mounts
+Six secrets are files in `deploy/secrets/` (git-ignored). Docker mounts
 them into the containers under `/run/secrets/`, so they are not environment
 values: they do not show up in `docker inspect`, in `$COMPOSE config` or in a
 container's environment.
@@ -98,6 +98,7 @@ container's environment.
 | `telegram_bot_token` | Alertmanager | The Telegram bot token (see "Monitoring and alerts"). |
 | `postgres_password` | Postgres, backup service, Postgres exporter | The database password on its own: letters and digits only. |
 | `database_url` | coordinator | The same password inside the connection URL. The two files must agree (`deploy/deploy.sh` checks). |
+| `grafana_admin_password` | Grafana | The password of Grafana's `admin` user (see "Monitoring and alerts"). |
 
 Create them once, on the server, in the repository directory. The signing
 key and the operator key must be strong random values: production refuses
@@ -112,6 +113,7 @@ db=$(openssl rand -hex 24)
 printf '%s\n' "$db" > deploy/secrets/postgres_password
 printf 'postgres://pulsegrid:%s@postgres:5432/pulsegrid\n' "$db" > deploy/secrets/database_url
 unset db
+openssl rand -hex 24 > deploy/secrets/grafana_admin_password
 chmod 700 deploy/secrets
 chmod 444 deploy/secrets/*
 ```
@@ -152,8 +154,17 @@ device token stops working after a restore.
 not exist when the stack starts, Compose only prints a warning, Docker creates
 an empty *directory* at that path (as root on a Linux server), and the service
 then fails with `cannot read '/run/secrets/...': Is a directory`.
-`deploy/deploy.sh` refuses to start when any of the five files is missing,
-empty or a directory. If you find a directory there, remove it
+`deploy/deploy.sh` refuses to start when any of the six files is missing,
+empty or a directory.
+
+**A server set up before Grafana was added** has five files: create the
+sixth once before the next deploy, then make it readable like the others:
+
+```sh
+(umask 077; openssl rand -hex 24 > deploy/secrets/grafana_admin_password)
+chmod 444 deploy/secrets/grafana_admin_password
+```
+ If you find a directory there, remove it
 (`sudo rm -r deploy/secrets/jwt_secret`) and create the file.
 
 **The database password** is two files that must agree: `postgres_password`
@@ -236,13 +247,25 @@ from `WS_DOMAIN`), an alert, and the delivery report, all through Caddy.
 Prometheus scrapes the coordinator, the worker, the backup service and three
 infrastructure exporters (the host's disk and memory, Postgres, Redis) every
 15 seconds and keeps 30 days of history. Alertmanager groups the alerts and sends them to
-Telegram. Both web pages are reachable only from the server itself; from your
-own machine use an SSH tunnel and open `http://localhost:9090` (Prometheus:
-Alerts and Targets pages) and `http://localhost:9093` (Alertmanager):
+Telegram. Grafana shows the **PulseGrid** dashboard: delivery lag, dispatch
+and fan-out time, delivered and dropped alerts by shard, connections by shard,
+replays, HTTP traffic by route, CPU and memory of each process, and the
+running version and commit. All three web pages are reachable only from the
+server itself; from your own machine use an SSH tunnel and open
+`http://localhost:9090` (Prometheus: Alerts and Targets pages),
+`http://localhost:9093` (Alertmanager) and `http://localhost:3000` (Grafana:
+user `admin`, password in `deploy/secrets/grafana_admin_password`):
 
 ```sh
-ssh -L 9090:localhost:9090 -L 9093:localhost:9093 <user>@<server>
+ssh -L 9090:localhost:9090 -L 9093:localhost:9093 -L 3000:localhost:3000 <user>@<server>
 ```
+
+The dashboard is provisioned from `deploy/grafana/dashboards/pulsegrid.json`
+and cannot be saved from the UI. To change it, edit it in Grafana, export it
+as JSON (Export → Export as JSON, with "Export the dashboard to use in another
+instance" off), replace the file and commit it. A test in CI
+(`tests/metrics_contract_test.rs`) fails if the dashboard or an alert rule
+uses a PulseGrid metric that the services do not export.
 
 **Set-up (once):**
 
@@ -269,13 +292,18 @@ $COMPOSE exec alertmanager amtool alert add TestAlert severity=warning \
 | Alert | Severity | Meaning |
 |---|---|---|
 | CoordinatorDown, WorkerDown | critical | A service cannot be scraped for 2 minutes. Check `$COMPOSE ps` and its logs. |
+| ServiceRestartingRepeatedly | critical | The coordinator or the worker started more than twice in 30 minutes: probably a crash loop, which the Down alerts can miss because each restart is quick. Read its log. |
 | ShardLeaseLost | critical | A worker no longer owns every shard it should (Redis trouble, or another worker took one). |
 | NoShardSubscriptions | critical | A worker listens to no shard, so it receives no alerts. Check NATS. |
 | AlertPublishFailures, PartialAlertDispatch | critical | Some alert did not reach some shard: areas missed an alert. Check NATS (JetStream). |
 | DevicesDroppingAlerts | warning | Devices are too slow to take alerts (queue full). |
 | InvalidAlertMessages | warning | The worker cannot parse alerts: usually a coordinator/worker version mismatch. |
 | ReplayFailures | warning | Reconnecting devices may be missing alerts they were offline for. |
-| SlowAlertDispatch, SlowBroadcast, SlowHttpResponses | warning | p99 latency is high for 10 minutes. |
+| SlowAlertDispatch, SlowBroadcast | warning | p99 latency is high for 10 minutes. |
+| SlowHttpResponses | warning | p99 response time of one route (named in the alert) is over 2 s for 10 minutes. |
+| AlertDeliveryLagHigh | warning | p99 time from an alert's creation to its queueing on a worker is over 2 s for 10 minutes. The two alerts above show which step is slow; a large constant lag can also be clock drift between hosts. |
+| SlowReplay | warning | p99 replay time for reconnecting devices is over 10 s for 15 minutes. Check NATS and Redis. |
+| HotShard | warning | One shard has held more than half of over 1,000 connections for 30 minutes. A shard is served by one worker, so give it a worker of its own. |
 | HighServerErrorRate | warning | More than 5% of the coordinator's HTTP responses were 5xx for 5 minutes. |
 | WebSocketRejectSpike | warning | Over 100 refused WebSocket connections in 10 minutes. |
 | BackupMissing, BackupFailing | critical | No verified dump for 1.5 intervals, or every attempt for 30 minutes failed. |
@@ -292,9 +320,10 @@ $COMPOSE exec alertmanager amtool alert add TestAlert severity=warning \
 Critical alerts repeat every hour until fixed, warnings every four hours.
 
 **Check that every rule has data.** A rule on a metric that does not exist
-never fires and never complains. After the first start, and after changing
-an exporter version, ask Prometheus whether each metric the infrastructure
-rules use exists:
+never fires and never complains. For PulseGrid's own metrics CI checks this
+on every change. For the exporters it cannot: after the first start, and
+after changing an exporter version, ask Prometheus whether each metric the
+infrastructure rules use exists:
 
 ```sh
 for m in node_filesystem_avail_bytes node_filesystem_size_bytes \

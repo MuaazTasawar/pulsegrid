@@ -15,7 +15,7 @@ cp "$HERE/../deploy.sh" "$T/repo/deploy/deploy.sh"
 touch "$T/repo/docker-compose.yml" "$T/repo/docker-compose.prod.yml"
 # deploy.sh wants non-empty secret files; the content is distinctive so that T17
 # can check it is never printed
-for s in telegram_bot_token jwt_secret operator_api_keys; do echo "file-content-of-$s" > "$T/repo/deploy/secrets/$s"; done
+for s in telegram_bot_token jwt_secret operator_api_keys grafana_admin_password; do echo "file-content-of-$s" > "$T/repo/deploy/secrets/$s"; done
 # The two database password files must agree and be letters and digits only
 # (deploy.sh checks that), so they get a real-looking value. T22 and T24 check
 # that it is never printed.
@@ -222,7 +222,7 @@ check 'echo "$OUT" | grep -q "answered .000. for [1-9][0-9]*s"' "the warning say
 check 'echo "$OUT" | grep -q "DNS, ports 80/443"' "and where to look"
 
 echo "--- T21 every secret file is checked: missing, empty, or a directory made by Docker"
-for s in telegram_bot_token jwt_secret operator_api_keys postgres_password database_url; do
+for s in telegram_bot_token jwt_secret operator_api_keys postgres_password database_url grafana_admin_password; do
   f=$T/repo/deploy/secrets/$s
   reset; export FAKE_RUNNING=postgres
   mv $f $T/saved-secret

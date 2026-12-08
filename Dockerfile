@@ -17,6 +17,11 @@ RUN rm -f rust-toolchain.toml
 # BuildKit cache mounts keep the downloaded crates and the compiled dependencies
 # between builds, so a rebuild only recompiles what changed. The mounts are not
 # part of the image, so the binaries are copied out inside the same step.
+# PULSEGRID_COMMIT ends up in the pulsegrid_build_info metric; CI passes the
+# commit being built. A new value recompiles infra and the two services, not the
+# dependencies.
+ARG PULSEGRID_COMMIT=unknown
+ENV PULSEGRID_COMMIT=${PULSEGRID_COMMIT}
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/app/target \

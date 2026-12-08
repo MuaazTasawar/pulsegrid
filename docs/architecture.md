@@ -325,6 +325,7 @@ pulsegrid/
 │   ├── Caddyfile                # TLS edge proxy
 │   ├── deploy.sh                # back up, pull, restart, health-check, roll back
 │   ├── prometheus/, alertmanager/   # metrics scraping, alert rules and their tests, notifications
+│   ├── grafana/                 # provisioned datasource and the PulseGrid dashboard
 │   ├── backup/                  # Postgres backup and restore scripts
 │   └── tests/                   # tests for the deploy and backup scripts
 ├── scripts/
