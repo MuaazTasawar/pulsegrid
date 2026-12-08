@@ -57,4 +57,8 @@ If you changed a parser of outside input (client frames, alert payloads, control
 
 ## Reporting a security problem
 
-Please do not open a public issue. Report it privately through the repository's **Security** tab (**Report a vulnerability**), with steps to reproduce it. What is in and out of scope is described in [Security](docs/security.md).
+Please do not open a public issue. Follow the [security policy](SECURITY.md): report it privately through the repository's **Security** tab (**Report a vulnerability**).
+
+## Licence
+
+By contributing you agree that your contribution is licensed under the [MIT License](LICENSE), like the rest of the project.

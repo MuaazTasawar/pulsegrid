@@ -304,6 +304,9 @@ stateDiagram-v2
 pulsegrid/
 ├── README.md                     # overview and getting started
 ├── CONTRIBUTING.md               # how to build, test and propose a change
+├── SECURITY.md                   # how to report a vulnerability
+├── CHANGELOG.md                  # what changed, milestone by milestone
+├── LICENSE                       # MIT
 ├── docs/                         # these pages; docs/adr/ holds the architecture decision records
 ├── Cargo.toml                    # workspace root, shared [workspace.dependencies]
 ├── Cargo.lock

@@ -1,0 +1,38 @@
+# Changelog
+
+What changed, grouped by milestone. There are no numbered releases: `main` is always the current version, and each commit's image is published as `ghcr.io/muaaztasawar/pulsegrid:sha-<commit>`. The work was done in phases; the phase numbers match the commit history.
+
+## Unreleased
+
+- **Phase 47, repository hygiene:** MIT licence, a security policy ([`SECURITY.md`](SECURITY.md)) and this changelog.
+
+## December 2026: trustworthy results, deeper testing, documentation
+
+- **CI fix:** the fuzz job builds for `x86_64-unknown-linux-gnu`; `serde_json` 1.0.157 fixes RUSTSEC-2026-0649, -0650 and -0659.
+- **Phase 46, documentation:** the README is a short overview; detail moved to [`docs/`](docs/README.md), with [decision records](docs/adr/README.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md).
+- **Phase 45, property tests and fuzzing:** 21 proptest properties (routing, geometry, wire formats, keys, tokens, replay) and six cargo-fuzz targets that run in CI. The property tests found that `f64` values did not survive JSON exactly; fixed with `serde_json`'s `float_roundtrip`.
+- **Phase 44, named operators and audit trail:** named operator keys with rotation without downtime; every dispatch, revocation and deletion is recorded and readable at `GET /admin/audit`.
+- **Phase 43, outage tests:** Postgres, Redis and NATS are each stopped and restarted under test; revocations are kept in Postgres so they survive Redis losing its data.
+- **Phase 42, repeatable benchmarks:** `bench-repeat.ps1` runs a series and `bench-summary.ps1` reports the spread; results record their settings and commit.
+- **Phase 41, cleanup:** removed empty Kubernetes manifests and a stray dashboard; the README matches the routing and TLS setup.
+- **Phases 39 and 40:** the runbook catches up; the database password is a Docker secret.
+
+## November 2026: production deployment and supply chain
+
+- **Phases 35 to 38, secrets and errors:** a busy database pool returns a retryable `503`; secrets can be read from files and come from Docker secrets in production; `deploy.sh` refuses missing secret files.
+- **Phases 33 and 34, supply chain:** the image is scanned with Trivy before it is published; GitHub Actions are pinned to commit SHAs and kept current by Dependabot.
+- **Phases 26 to 32, single-server production:** Caddy with automatic TLS, a locked-down production overlay, image publishing to GHCR, Prometheus and Alertmanager with tested alert rules, verified and optionally encrypted off-server backups, a deploy script with automatic rollback, host and database monitoring.
+- **Phases 20 to 25, CI and correctness:** pinned toolchain, CI with lint, unit, integration and image build; exact shard routing (only cells the circle reaches); `cargo audit` in CI; Compose services read their own configuration and wait for a healthy Postgres.
+- **Phases 18 and 19:** a live dashboard (Server-Sent Events, Leaflet, strict CSP) and end-to-end tests of fanout, replay, security and resilience against real services.
+- **Phase 17, scale harness:** the load generator uses tickets and several workers; a two-worker, CPU-limited benchmark (500 devices, 100% delivery).
+
+## October 2026: the hardening rewrite
+
+- **Phases 15 and 16, the worker:** one-time tickets, server-verified location, per-device distance filter, shard leases, control messages, durable replay from each device's acknowledgement cursor.
+- **Phases 13 and 14, the coordinator:** library and binary split, validated configuration, operator keys, revocation, durable JetStream dispatch with parallel shard publish, alert lookup, retention.
+- **Phases 9 to 12, foundations:** pinned toolchain and secret generator; Ed25519 or HS256 tokens, API keys, WebSocket tickets and the wire protocol in `domain`; retention and circle queries in Postgres; Redis stores, JetStream and a Prometheus registry.
+
+## August and September 2026: first version
+
+- **Phases 0 to 8:** the workspace, geohash shard routing, the Postgres, Redis and NATS adapters, device registration and alert dispatch, the WebSocket worker, the load generator, integration tests, rate limiting.
+- **Follow-ups:** authenticated WebSockets, health and metrics endpoints, the Dockerfile and a first CI pipeline, and a 3-second NATS publish timeout that turns an outage into a fast `207` instead of a hang.

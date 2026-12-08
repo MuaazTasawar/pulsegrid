@@ -13,6 +13,8 @@ Deliver location-targeted alerts to only the devices that need them, over WebSoc
 ![Redis](https://img.shields.io/badge/Redis-7-DC382D?logo=redis&logoColor=white)
 ![NATS](https://img.shields.io/badge/NATS%20JetStream-2-27AAE1)
 [![CI](https://github.com/MuaazTasawar/pulsegrid/actions/workflows/ci.yml/badge.svg)](https://github.com/MuaazTasawar/pulsegrid/actions/workflows/ci.yml)
+[![Security audit](https://github.com/MuaazTasawar/pulsegrid/actions/workflows/audit.yml/badge.svg)](https://github.com/MuaazTasawar/pulsegrid/actions/workflows/audit.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 </div>
 
@@ -284,6 +286,8 @@ docker compose up -d --build
 | [Decision records](docs/adr/README.md) | Why the main design choices were made, and what they cost |
 | [Production deployment](deploy/PRODUCTION.md) | One server with TLS, Prometheus, Alertmanager and backups |
 | [Contributing](CONTRIBUTING.md) | Setting up, required checks, conventions |
+| [Security policy](SECURITY.md) | How to report a vulnerability, and what is in scope |
+| [Changelog](CHANGELOG.md) | What changed, milestone by milestone |
 
 ---
 
@@ -376,6 +380,6 @@ These are listed so no one mistakes the system for something it isn't.
 
 **PulseGrid** was built to demonstrate distributed-systems backend engineering in Rust: geospatial sharding, real-time fanout, backpressure-aware WebSocket delivery, durable replay, and secured long-lived connections, with its limitations documented openly.
 
-Repository: [`github.com/MuaazTasawar/pulsegrid`](https://github.com/MuaazTasawar/pulsegrid)
+Repository: [`github.com/MuaazTasawar/pulsegrid`](https://github.com/MuaazTasawar/pulsegrid) · Licensed under the [MIT License](LICENSE)
 
 </div>

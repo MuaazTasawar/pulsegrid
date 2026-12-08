@@ -13,6 +13,8 @@ exclude = ["fuzz"]
 
 [workspace.package]
 edition = "2021"
+license = "MIT"
+repository = "https://github.com/MuaazTasawar/pulsegrid"
 
 [workspace.dependencies]
 tokio = { version = "1", features = ["full"] }
