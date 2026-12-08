@@ -1,0 +1,69 @@
+# Fuzz targets (cargo-fuzz). Not part of the main workspace: they need a
+# nightly toolchain and libFuzzer. See the README, section "Testing".
+[package]
+name = "pulsegrid-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = { version = "1", features = ["derive"] }
+bytes = "1"
+chrono = "0.4"
+serde_json = { version = "1", features = ["float_roundtrip"] }
+uuid = "1"
+domain = { path = "../crates/domain" }
+fanout-worker = { path = "../crates/fanout-worker" }
+
+# Keep this crate out of the main workspace.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "client_frame"
+path = "fuzz_targets/client_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "alert_payload"
+path = "fuzz_targets/alert_payload.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "control_message"
+path = "fuzz_targets/control_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "routing"
+path = "fuzz_targets/routing.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "operator_keys"
+path = "fuzz_targets/operator_keys.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "device_token"
+path = "fuzz_targets/device_token.rs"
+test = false
+doc = false
+bench = false

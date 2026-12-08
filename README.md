@@ -399,7 +399,7 @@ pulsegrid/
 ├── .env.docker.example           # container-side configuration template
 ├── migrations/                   # SQL migrations, embedded into the coordinator binary
 ├── docker-compose.prod.yml       # overlay: single-server production (Caddy TLS, Prometheus, Alertmanager, backups)
-├── .github/workflows/ci.yml      # lint, unit tests, integration tests, deployment files, Docker build
+├── .github/workflows/ci.yml      # lint, unit and property tests, integration tests, fuzzing, deployment files, Docker build
 ├── .github/workflows/audit.yml   # dependency advisories (cargo audit)
 ├── deploy/
 │   ├── PRODUCTION.md            # step-by-step single-server production guide
@@ -420,7 +420,11 @@ pulsegrid/
 ├── tests/                        # integration-tests crate (testcontainers)
 │   ├── common/mod.rs            # harness: containers + in-process coordinator and worker
 │   ├── alert_dispatch_test.rs, db_lifecycle_test.rs, redis_nats_test.rs
-│   └── e2e_fanout_test.rs, replay_test.rs, security_test.rs, resilience_test.rs
+│   ├── e2e_fanout_test.rs, replay_test.rs, security_test.rs, resilience_test.rs
+│   └── outage_test.rs, audit_test.rs
+├── fuzz/                         # cargo-fuzz targets (nightly, outside the workspace)
+│   ├── fuzz_targets/            # client_frame, alert_payload, control_message, routing, operator_keys, device_token
+│   └── seeds/                   # starting inputs for each target
 └── crates/
     ├── domain/                   # pure logic, no I/O frameworks
     │   └── src/{alert,auth,device,errors,geo,protocol,lib}.rs
@@ -950,6 +954,8 @@ cargo test -p integration-tests                      # needs Docker: starts thro
 cargo test -p integration-tests --test e2e_fanout_test   # one file at a time
 ```
 
+Property tests are ordinary tests (`crates/domain/tests/properties.rs`, `crates/fanout-worker/tests/properties.rs`) and run with the unit tests. Fuzzing needs a nightly toolchain and `cargo install cargo-fuzz`; see [§17](#17-testing).
+
 Set `PULSEGRID_TEST_LOG=1` and add `-- --nocapture` to see the services' logs from the end-to-end tests. See [§17](#17-testing).
 
 ---
@@ -1274,6 +1280,8 @@ Both binaries serve `/metrics`. The worker exposes the live connection gauge plu
 | **End to end** | `tests/security_test.rs` (4 tests) | Every operator endpoint (including both dashboard ones and the audit trail) refuses a missing or wrong key; device endpoints refuse missing or forged tokens; a ticket works once and only for its own device; revoking a device tells it, closes its socket and blocks new tickets |
 | **End to end** | `tests/resilience_test.rs` (2 tests) | The worker stops and a new one starts on another port: an alert sent in between is replayed; with no worker a device is told there is no address, and gets one again when a worker returns |
 | **End to end** | `tests/outage_test.rs` (4 tests) | Postgres, Redis and NATS are each stopped and started again at the same address: requests fail fast with the right status, `/ready` names the dependency, what does not need it keeps working (live delivery without Redis, open sockets without Postgres or NATS), and everything recovers without a restart; a revoked device stays revoked after Redis is flushed |
+| **Property** | `crates/domain/tests/properties.rs` (18), `crates/fanout-worker/tests/properties.rs` (3) | Rules checked against hundreds of random inputs each, with failures shrunk to a minimal example: a device anywhere inside an alert circle is in one of the alert's shards; a bigger radius never targets fewer shards; the SQL pre-filter boxes cover the whole circle, across the antimeridian and near the poles; routing never panics; distance is symmetric and obeys the triangle inequality; control frames and acknowledgements survive JSON unchanged; each operator key identifies its own operator and nothing else; tokens verify only with their secret; acknowledgement batching never loses the newest value; replay sends exactly the newest matching alerts in order |
+| **Fuzzing** | `fuzz/fuzz_targets/` (6 targets) | libFuzzer feeds generated input to everything that parses outside data: a device's text frames, alert payloads from NATS, control messages, coordinates and radii, the operator key list, device tokens (HS256 and Ed25519). Each must refuse bad input without panicking, and the alert target also checks that a delivered alert only reaches sockets inside its circle |
 | **Manual / live** | `scripts/smoke.ps1`, `scripts/replay-smoke.ps1`, the dashboard | The same paths against live processes |
 
 **41 integration and end-to-end tests** in total. The end-to-end tests share a harness (`tests/common/mod.rs`): `Stack::start()` starts a fresh Postgres, Redis and NATS (JetStream) with `testcontainers`, then the real coordinator and worker in the test process on random ports, and gives the test helpers for registering devices, getting tickets, opening sockets, sending alerts and reading Server-Sent Events. Each test gets its own world, so tests cannot interfere; at most two stacks run at the same time so that a laptop is not asked to start fifteen containers at once.
@@ -1284,6 +1292,23 @@ cargo test -p integration-tests                             # needs Docker
 cargo test -p integration-tests --test security_test        # one file
 $env:PULSEGRID_TEST_LOG='1'; cargo test -p integration-tests --test replay_test -- --nocapture   # with service logs
 ```
+
+**Property tests and fuzzing.** The property tests found one real inexactness while they were being written: `serde_json` did not turn every `f64` back into the same number (for example `51.721819381637836` came back as `51.72181938163784`), so a position sent from the coordinator to a worker could move by a few nanometres. The workspace now enables `serde_json`'s `float_roundtrip` feature, and the test keeps it that way. Run more cases or fuzz locally:
+
+```powershell
+$env:PROPTEST_CASES='5000'; cargo test -p domain --test properties     # more random cases
+cargo install cargo-fuzz                                                  # once
+cargo +nightly-2026-09-01 fuzz list
+cargo +nightly-2026-09-01 fuzz run routing fuzz/corpus/routing fuzz/seeds/routing -- -max_total_time=300
+```
+
+On Windows the fuzz binaries need the AddressSanitizer runtime from Visual Studio on `PATH` first, otherwise they exit at once with `0xc0000135` (a missing DLL), which is not a crash:
+
+```powershell
+$env:PATH = "$(Split-Path (Get-ChildItem 'C:\Program Files\Microsoft Visual Studio' -Recurse -Filter clang_rt.asan_dynamic-x86_64.dll | Where-Object FullName -like '*HostX64\x64*' | Select-Object -First 1).FullName);$env:PATH"
+```
+
+CI fuzzes every target for one minute on each push. A crash leaves the input in `fuzz/artifacts/<target>/`; `cargo fuzz run <target> <file>` replays it.
 
 **Not covered by automated tests:** real mobile networks and devices, TLS, multi-host deployment, outages much longer than a few seconds, and NATS losing its stored stream.
 
@@ -1345,18 +1370,19 @@ The devices registered by earlier runs stay in Postgres. They are not connected,
 
 ### 19.1 GitHub Actions (`.github/workflows/ci.yml`)
 
-Triggers on push and pull request to `main`. A newer push to the same branch cancels the older run. All jobs use the Rust version pinned in `rust-toolchain.toml` (1.97).
+Triggers on push and pull request to `main`. A newer push to the same branch cancels the older run. All jobs except fuzzing use the Rust version pinned in `rust-toolchain.toml` (1.97).
 
 ```mermaid
 flowchart LR
     P["push / pull request"] --> L["lint<br/>cargo fmt --check<br/>cargo clippy -D warnings"]
     P --> U["unit tests<br/>every crate except<br/>integration-tests"]
     P --> I["integration + end-to-end<br/>testcontainers (Docker)"]
+    P --> F["fuzzing<br/>nightly, 1 min per target"]
     L --> D["docker image build<br/>(pushes to main only)"]
     U --> D
 ```
 
-The integration job runs on GitHub's Ubuntu runners, which have Docker; each test starts its own containers, so it is the slowest job.
+The fuzz job uses a pinned nightly toolchain (cargo-fuzz needs one) and starts every target from its seeds in `fuzz/seeds/`; if a target crashes, the job prints the crashing input. The integration job runs on GitHub's Ubuntu runners, which have Docker; each test starts its own containers, so it is the slowest job.
 
 ### 19.2 Dockerfile
 
@@ -1476,6 +1502,7 @@ These are listed so no one mistakes the system for something it isn't.
 - [x] Repeated benchmark runs with a summary of the spread (median, min, max, std dev)
 - [x] Outage tests for Postgres, Redis and NATS; revocations that survive Redis losing its data
 - [x] Named operator keys, key rotation without a gap, and an audit trail of who dispatched, revoked or deleted what
+- [x] Property tests for routing, geometry, wire formats, keys, tokens and replay; fuzzing of every parser of outside input, in CI
 - [x] Live map dashboard with per-shard delivery reports
 - [x] Exact shard routing (distance from the center to the nearest point of each cell)
 - [x] TLS termination for a single-server deployment (Caddy with automatic certificates), with Prometheus, Alertmanager and backups

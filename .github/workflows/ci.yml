@@ -64,6 +64,43 @@ jobs:
       - name: Integration tests
         run: cargo test -p integration-tests
 
+  fuzz:
+    name: Fuzzing (one minute per target)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # cargo-fuzz needs nightly. The date is pinned so a nightly regression
+      # cannot fail the build on its own; move it on deliberately.
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1, 2026-10-15
+        with:
+          toolchain: nightly-2026-09-01
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz -> target
+      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        with:
+          tool: cargo-fuzz
+      - name: Build the fuzz targets
+        run: cargo +nightly-2026-09-01 fuzz build -O
+      # Each target starts from its committed seeds (fuzz/seeds/<target>).
+      # A crash fails the job and leaves the input in fuzz/artifacts.
+      - name: Run every target for 60 seconds
+        run: |
+          for target in $(cargo +nightly-2026-09-01 fuzz list); do
+            echo "::group::$target"
+            mkdir -p "fuzz/corpus/$target"
+            cargo +nightly-2026-09-01 fuzz run -O "$target"               "fuzz/corpus/$target" "fuzz/seeds/$target"               -- -max_total_time=60 -max_len=4096
+            echo "::endgroup::"
+          done
+      - name: Show the input that crashed (base64; decode it into a file to reproduce)
+        if: failure()
+        run: |
+          for f in fuzz/artifacts/*/*; do
+            [ -f "$f" ] || continue
+            echo "== $f"; base64 -w0 "$f"; echo
+          done
+
   deploy-files:
     name: Deployment files
     runs-on: ubuntu-latest

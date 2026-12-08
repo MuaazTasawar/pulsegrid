@@ -24,4 +24,5 @@ domain = { path = "../domain" }
 infra = { path = "../infra" }
 
 [dev-dependencies]
+proptest.workspace = true
 tower = { version = "0.5", features = ["util"] }
