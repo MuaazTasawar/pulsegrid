@@ -1,0 +1,76 @@
+# Testing
+
+[← Back to the README](../README.md) · [All docs](README.md)
+
+What is tested at which layer, how to run each kind of test, and what no automated test covers. The load tests and benchmark results are on [their own page](benchmarks.md).
+
+- [Run the tests](#run-the-tests)
+- [What each layer covers](#what-each-layer-covers)
+- [The end-to-end harness](#the-end-to-end-harness)
+- [Property tests and fuzzing](#property-tests-and-fuzzing)
+- [Not covered](#not-covered)
+
+## Run the tests
+
+```powershell
+cargo test --workspace --exclude integration-tests          # unit and property tests, no Docker
+cargo test -p integration-tests                             # needs Docker: throwaway Postgres, Redis, NATS
+cargo test -p integration-tests --test security_test        # one file
+$env:PULSEGRID_TEST_LOG='1'; cargo test -p integration-tests --test replay_test -- --nocapture   # with service logs
+```
+
+If Docker is busy, a full integration run can fail while starting containers (the test panics at `start postgres testcontainer`). That is not a test failure: run the affected files one at a time with `--test <file>`.
+
+## What each layer covers
+
+| Layer | Where | What it covers |
+|---|---|---|
+| **Unit** | inside each crate (the coordinator has 47, the worker 34, `domain` 43, `infra` 8) | Routing geometry, config validation, rate limiting, request ids, replay cursor logic (batching, future and older acknowledgements), connection registry and backpressure, control-message handling, the dashboard's content policy and limits, dispatch failure isolation and timing |
+| **Integration** | `tests/alert_dispatch_test.rs`, `tests/db_lifecycle_test.rs` (7 tests) | A real Postgres via `testcontainers`: the routing claim (a device's shard is among its alert's targets), circle queries including across the antimeridian and agreement with the Rust geometry, retention purge and cascades, idempotent audit rows |
+| **Integration** | `tests/redis_nats_test.rs` (15 tests) | Real Redis and NATS with JetStream: exclusive, refreshable, expiring shard leases; single-use tickets; revocation; delivery counters; forward-only ack cursors; durable publish and replay since a timestamp, clock-skew handling, limits and shard isolation; control and telemetry messages |
+| **End to end** | `tests/e2e_fanout_test.rs` (4 tests) | The real coordinator and worker: an alert reaches the device inside the circle and not one 6.7 km away in the same shard; delivery reports reach `/dashboard/stream`; `/dashboard/devices` lists the right devices; the page is served |
+| **End to end** | `tests/replay_test.rs` (3 tests) | Acknowledge A, close cleanly (the worker answers the close handshake), miss B, reconnect and get exactly B; a new device is sent the recent alerts of its area; and not alerts for other places |
+| **End to end** | `tests/audit_test.rs` (2 tests) | Two operators dispatch, revoke and delete: each action is recorded with the right operator, target, outcome and request id, newest first; filters and paging work; refused keys and failed calls leave no entry; the trail needs a key and rejects bad filters |
+| **End to end** | `tests/security_test.rs` (4 tests) | Every operator endpoint (including both dashboard ones and the audit trail) refuses a missing or wrong key; device endpoints refuse missing or forged tokens; a ticket works once and only for its own device; revoking a device tells it, closes its socket and blocks new tickets |
+| **End to end** | `tests/resilience_test.rs` (2 tests) | The worker stops and a new one starts on another port: an alert sent in between is replayed; with no worker a device is told there is no address, and gets one again when a worker returns |
+| **End to end** | `tests/outage_test.rs` (4 tests) | Postgres, Redis and NATS are each stopped and started again at the same address: requests fail fast with the right status, `/ready` names the dependency, what does not need it keeps working (live delivery without Redis, open sockets without Postgres or NATS), and everything recovers without a restart; a revoked device stays revoked after Redis is flushed |
+| **Property** | `crates/domain/tests/properties.rs` (18), `crates/fanout-worker/tests/properties.rs` (3) | Rules checked against hundreds of random inputs each, with failures shrunk to a minimal example: a device anywhere inside an alert circle is in one of the alert's shards; a bigger radius never targets fewer shards; the SQL pre-filter boxes cover the whole circle, across the antimeridian and near the poles; routing never panics; distance is symmetric and obeys the triangle inequality; control frames and acknowledgements survive JSON unchanged; each operator key identifies its own operator and nothing else; tokens verify only with their secret; acknowledgement batching never loses the newest value; replay sends exactly the newest matching alerts in order |
+| **Fuzzing** | `fuzz/fuzz_targets/` (6 targets) | libFuzzer feeds generated input to everything that parses outside data: a device's text frames, alert payloads from NATS, control messages, coordinates and radii, the operator key list, device tokens (HS256 and Ed25519). Each must refuse bad input without panicking, and the alert target also checks that a delivered alert only reaches sockets inside its circle |
+| **Manual / live** | `scripts/smoke.ps1`, `scripts/replay-smoke.ps1`, the dashboard | The same paths against live processes |
+
+**41 integration and end-to-end tests** in total.
+
+## The end-to-end harness
+
+The end-to-end tests share a harness (`tests/common/mod.rs`): `Stack::start()` starts a fresh Postgres, Redis and NATS (JetStream) with `testcontainers`, then the real coordinator and worker in the test process on random ports, and gives the test helpers for registering devices, getting tickets, opening sockets, sending alerts and reading Server-Sent Events. Each test gets its own world, so tests cannot interfere; at most two stacks run at the same time so that a laptop is not asked to start fifteen containers at once.
+
+The coordinator and the worker can run inside a test because both are libraries with a thin `main` ([ADR 0007](adr/0007-pure-domain-crate-and-services-as-libraries.md)).
+
+## Property tests and fuzzing
+
+Property tests are ordinary tests and run with the unit tests. When one fails, proptest shrinks the input to a small example and saves it in a `*.proptest-regressions` file next to the test; that file is committed, so the case is tried first on every later run.
+
+They found one real inexactness while they were being written: `serde_json` did not turn every `f64` back into the same number (for example `51.721819381637836` came back as `51.72181938163784`), so a position sent from the coordinator to a worker could move by a few nanometres. The workspace now enables `serde_json`'s `float_roundtrip` feature, and the test keeps it that way.
+
+Run more cases, or fuzz locally (fuzzing needs a nightly toolchain; the `fuzz` crate is outside the workspace):
+
+```powershell
+$env:PROPTEST_CASES='5000'; cargo test -p domain --test properties     # more random cases
+cargo install cargo-fuzz                                                  # once
+cargo +nightly-2026-09-01 fuzz list
+cargo +nightly-2026-09-01 fuzz run routing fuzz/corpus/routing fuzz/seeds/routing -- -max_total_time=300
+```
+
+On Windows the fuzz binaries need the AddressSanitizer runtime from Visual Studio on `PATH` first, otherwise they exit at once with `0xc0000135` (a missing DLL), which is not a crash:
+
+```powershell
+$env:PATH = "$(Split-Path (Get-ChildItem 'C:\Program Files\Microsoft Visual Studio' -Recurse -Filter clang_rt.asan_dynamic-x86_64.dll | Where-Object FullName -like '*HostX64\x64*' | Select-Object -First 1).FullName);$env:PATH"
+```
+
+`routing` runs far fewer inputs per second than the other targets: a large radius near a pole expands into tens of thousands of cells per call. That is the bounded worst case of the algorithm ([Complexity](routing.md#complexity)), not a hang.
+
+CI fuzzes every target for one minute on each push ([CI](ci-and-containers.md#github-actions)). A crash leaves the input in `fuzz/artifacts/<target>/`; `cargo fuzz run <target> <file>` replays it.
+
+## Not covered
+
+Real mobile networks and devices, TLS, multi-host deployment, outages much longer than a few seconds, and NATS losing its stored stream.

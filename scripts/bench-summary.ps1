@@ -6,8 +6,8 @@
 .DESCRIPTION
   Reads result files written by .\scripts\bench.ps1 (directly, or through
   .\scripts\bench-repeat.ps1), prints a table and writes summary.json and
-  summary.md. The Markdown file holds a table that can be pasted into the
-  README as it is.
+  summary.md. The Markdown file holds a table that can be pasted into
+  docs/benchmarks.md as it is.
 
   Every run measures its own latency percentiles. Percentiles cannot be
   merged across runs, so the summary reports how each run's p50, p90, p99

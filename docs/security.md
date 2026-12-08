@@ -1,0 +1,35 @@
+# Authentication & Security Model
+
+[← Back to the README](../README.md) · [All docs](README.md)
+
+How devices and operators are authenticated, and what is deliberately not covered.
+
+## What exists today
+
+| Control | Detail |
+|---|---|
+| **Device token** | Signed by the coordinator at registration, lifetime `DEVICE_TOKEN_TTL_HOURS` (default 30 days), `sub` = device UUID. **HS256** with `JWT_SECRET` by default; **Ed25519** with a key pair if `JWT_PRIVATE_KEY_PATH` / `JWT_PUBLIC_KEY_PATH` are set. |
+| **One-time WebSocket tickets** | A token is never put in a URL. The device trades it over HTTP for a ticket bound to that device, valid for 30 s and usable once; the worker consumes it atomically. A ticket for device A cannot open a socket as device B (`403`). |
+| **Server-side location** | The worker takes the device's shard and position from the coordinator's Redis record, not from the client. A client cannot claim another shard to receive its alerts. |
+| **Operator API keys** | `X-API-Key` on `POST /alerts`, `GET /alerts*`, `/admin/*` (coordinator and the worker's `/admin/presence`) and the dashboard's stream and device list. Each key belongs to a named operator (`name:key`). Every key is compared in constant time and the comparison never stops early, so timing reveals neither whether a key matched nor which one. With no keys configured, every privileged call is refused. |
+| **Audit trail** | Alert dispatches, revocations and deletions are recorded with the operator's name, the target and the request id (`GET /admin/audit`), and the operator's name is on every log line of the request. |
+| **Revocation** | An operator can revoke a device: its token stops working at once, and a connected socket is told, then closed. The revocation is kept in Postgres as well as Redis, so it survives Redis losing its data. |
+| **Rate limiting** | Per client IP, per-second token buckets with a burst allowance, on registration, location updates, alert dispatch and operator reads; a separate limit on WebSocket connects. The rate limiter is the outer layer on operator routes, so key guessing is throttled. |
+| **Production mode** | `PULSEGRID_ENV=production` refuses to start with weak, short or placeholder secrets and operator keys. |
+| **Shard ownership and leases** | A worker refuses (`421`) devices of shards it does not hold, and only one live worker can hold a shard. |
+| **Dashboard hardening** | Strict Content-Security-Policy, `nosniff`, no framing, key kept in page memory only, server data rendered as text. |
+| **Input validation** | Range checks, length limits, enum-typed severity. |
+| **Error hygiene** | 5xx responses return a generic message; details go to logs only. |
+| **Shared protocol code** | One implementation in `domain`, so issuer and verifier, and publisher and subscriber, cannot diverge. |
+
+## What is not covered
+
+These are real and worth knowing before any production use:
+
+1. **TLS only with the production overlay.** Local defaults are plain `http://` and `ws://`. `docker-compose.prod.yml` puts Caddy in front of both services with automatic Let's Encrypt certificates and sets `WORKER_PUBLIC_URL` to a `wss://` address; see [`deploy/PRODUCTION.md`](../deploy/PRODUCTION.md). A deployment without that overlay must terminate TLS some other way.
+2. **Operator keys are static secrets in the environment.** Each key has an operator name and every change is audited, but the names are only as trustworthy as whoever hands out the keys: there is no login, no single sign-on, no roles (every operator may do everything) and no expiry. Rotating a key means adding the new one under the same name, restarting, moving clients over, removing the old one and restarting again. Reads (`GET /alerts`, the dashboard) are not audited.
+3. **Registration is open** (rate limited only). Anyone who can reach the coordinator can register devices.
+4. **HS256 is the default** and its secret is shared by whatever signs and verifies. Only the coordinator uses it today, but compromise of that secret allows forging tokens. Ed25519 is available.
+5. **The dashboard shows real device positions** to anyone holding an operator key (capped at 500 per request), and loads Leaflet from cdnjs and tiles from OpenStreetMap.
+6. **Behind a reverse proxy**, rate limiting sees the proxy's address unless `TRUST_PROXY_HEADERS=true` is set, and that must only be set when the proxy is trusted.
+7. **Plain-text dev secrets.** `.env.example` ships placeholder secrets; production mode refuses them, dev mode does not.

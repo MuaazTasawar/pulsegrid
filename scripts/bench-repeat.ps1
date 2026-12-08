@@ -15,7 +15,7 @@
   Redis and NATS keep running), so every run starts from fresh processes and
   runs are independent of each other. -NoRestart keeps them running instead,
   which measures a warm system. Either way the devices of earlier runs stay
-  registered in Postgres; see README section 18.
+  registered in Postgres; see docs/benchmarks.md.
 
   The same caveats as bench.ps1 apply: the numbers are valid for THIS machine
   only, because loadgen, Docker, the databases and the desktop share its CPUs.

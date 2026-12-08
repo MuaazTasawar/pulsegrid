@@ -1,0 +1,32 @@
+# Architecture decision records
+
+[← Back to the README](../../README.md) · [All docs](../README.md)
+
+Each record explains one decision that shapes the system: the problem, what was decided, what it costs, and what else could have been done. A record is not edited when the decision changes; a new record replaces it and the old one is marked **Superseded**.
+
+| # | Decision | Status |
+|---|---|---|
+| [0001](0001-geohash-prefix-as-shard-key.md) | A 4-character geohash prefix is the shard key | Accepted |
+| [0002](0002-nats-subject-per-shard-with-jetstream-replay.md) | One NATS subject per shard, stored in JetStream for replay | Accepted |
+| [0003](0003-bounded-queues-drop-on-backpressure.md) | Bounded per-connection queues that drop instead of waiting | Accepted |
+| [0004](0004-one-time-websocket-tickets.md) | One-time WebSocket tickets, and the worker trusts the coordinator's record | Accepted |
+| [0005](0005-shard-leases-in-redis.md) | Shard ownership through leases in Redis | Accepted |
+| [0006](0006-partial-dispatch-with-207.md) | Persist first, publish shards independently, report partial failure with 207 | Accepted |
+| [0007](0007-pure-domain-crate-and-services-as-libraries.md) | A pure `domain` crate, and services built as libraries | Accepted |
+| [0008](0008-named-operator-keys-and-audit-trail.md) | Named operator keys and an audit trail of privileged actions | Accepted |
+| [0009](0009-revocations-in-postgres-and-redis.md) | Revocations are kept in Postgres as well as Redis | Accepted |
+
+To add one, copy the shape of an existing record (Context, Decision, Consequences, Alternatives), give it the next number, and add it to this table.
+
+## Smaller decisions
+
+Choices that matter but do not need a full record.
+
+| Decision | Rationale | Trade-off |
+|---|---|---|
+| **Dashboard over Server-Sent Events read with `fetch`** | Works with the `X-API-Key` header, which `EventSource` cannot send; no WebSocket needed for one-way data | Hand-written SSE parsing in the page |
+| **Strict CSP on the dashboard, static assets embedded in the binary** | The page handles an operator key; one binary to deploy | Leaflet and tiles still come from third parties |
+| **One isolated stack per end-to-end test** | Tests cannot interfere with each other | Slower; at most two stacks run at once |
+| **Pinned Rust toolchain** | Reproducible builds and no surprise lints in CI | Upgrades are manual |
+| **Hand-rolled Prometheus metrics** | Fewer dependencies | Minimal metrics until expanded |
+| **Exact `f64` JSON round trip (`serde_json` `float_roundtrip`)** | A position sent between processes arrives unchanged; a property test found the difference | Slightly slower float parsing |

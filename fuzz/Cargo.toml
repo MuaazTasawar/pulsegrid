@@ -1,5 +1,5 @@
 # Fuzz targets (cargo-fuzz). Not part of the main workspace: they need a
-# nightly toolchain and libFuzzer. See the README, section "Testing".
+# nightly toolchain and libFuzzer. See docs/testing.md.
 [package]
 name = "pulsegrid-fuzz"
 version = "0.0.0"

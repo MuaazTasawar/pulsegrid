@@ -12,3 +12,5 @@ deploy/
 scripts/
 bench-results/
 README.md
+CONTRIBUTING.md
+docs/

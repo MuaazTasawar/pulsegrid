@@ -8,7 +8,7 @@ members = [
     "crates/loadgen",
     "tests",
 ]
-# The fuzz targets build on their own, with a nightly toolchain (README, Testing).
+# The fuzz targets build on their own, with a nightly toolchain (docs/testing.md).
 exclude = ["fuzz"]
 
 [workspace.package]

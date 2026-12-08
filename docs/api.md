@@ -1,0 +1,219 @@
+# API Reference
+
+[← Back to the README](../README.md) · [All docs](README.md)
+
+Every HTTP and WebSocket endpoint of the coordinator and the worker.
+
+- [POST /devices/register](#post-devicesregister)
+- [POST /devices/ws-ticket](#post-devicesws-ticket)
+- [PUT /devices/location](#put-deviceslocation)
+- [DELETE /devices/me](#delete-devicesme)
+- [POST /alerts](#post-alerts)
+- [GET /alerts and GET /alerts/{id}](#get-alerts-and-get-alertsid)
+- [Admin endpoints](#admin-endpoints)
+- [Dashboard endpoints](#dashboard-endpoints)
+- [GET /connect/{device_id}?ticket=<ticket> (WebSocket, worker)](#get-connectdevice_idticketticket-websocket-worker)
+- [Operational endpoints (both binaries)](#operational-endpoints-both-binaries)
+- [GET /admin/presence/{device_id} (worker)](#get-adminpresencedevice_id-worker)
+
+Base URLs (defaults): coordinator `http://localhost:8090`, worker `http://localhost:8081`.
+All JSON errors from the coordinator have the shape `{"error": "<message>"}`. "Operator" means the `X-API-Key` header must hold one of `OPERATOR_API_KEYS`; "device" means `Authorization: Bearer <token>`.
+
+| Method and path | Auth | Purpose |
+|---|---|---|
+| `POST /devices/register` | none (rate limited) | Register a device, get a token |
+| `POST /devices/ws-ticket` | device | Get a one-time WebSocket ticket and the worker's URL |
+| `PUT /devices/location` | device | Update the device's position |
+| `DELETE /devices/me` | device | Deregister the device |
+| `POST /alerts` | operator | Dispatch an alert |
+| `GET /alerts`, `GET /alerts/{id}` | operator | Recent alerts; one alert with its delivery details |
+| `POST /admin/devices/{id}/revoke` | operator | Block a device and close its socket |
+| `DELETE /admin/devices/{id}` | operator | Deregister any device |
+| `GET /admin/audit` | operator | Who did what: the audit trail of privileged actions |
+| `GET /dashboard`, `/dashboard/app.js`, `/dashboard/app.css` | none | The dashboard page and its assets |
+| `GET /dashboard/stream` | operator | Server-Sent Events of delivery reports |
+| `GET /dashboard/devices` | operator | Registered devices inside a circle |
+| `GET /health`, `/ready`, `/metrics` | none | Operational endpoints (both binaries) |
+| `GET /connect/{device_id}` (worker) | ticket | WebSocket upgrade |
+| `GET /admin/presence/{device_id}` (worker) | operator | Which worker holds a device's socket |
+
+## `POST /devices/register`
+
+Registers a device at a location and issues its token. **Rate limit:** default 5 req/s, burst 10, per client IP.
+
+```jsonc
+// Request
+{ "lat": 24.8607, "lon": 67.0011 }
+
+// Response 200 (further fields may be present)
+{
+  "device_id": "c8b00808-8462-459f-ac73-f59dbbe28f32",
+  "token": "eyJ0eXAi...",
+  "shard_prefix": "tkrt"
+}
+```
+
+| Status | When |
+|---|---|
+| `200` | Registered |
+| `400` | `lat` ∉ [-90, 90] or `lon` ∉ [-180, 180] |
+| `429` | Rate limit exceeded |
+| `500` | Database or other internal failure |
+
+## `POST /devices/ws-ticket`
+
+Trades the device's token for a **single-use ticket** (valid for `WS_TICKET_TTL_SECS`, default 30 s) and tells it which worker to connect to. **Requires** `Authorization: Bearer <token>`.
+
+```jsonc
+// Response 200
+{
+  "ws_url": "ws://localhost:8081",   // null if no worker currently leases the device's shard
+  "ticket": "…",
+  "shard_prefix": "tkrt"
+}
+```
+
+| Status | When |
+|---|---|
+| `200` | Ticket issued (check that `ws_url` is not `null`) |
+| `401` | Missing, invalid or expired token, or the device was revoked |
+| `429` | Rate limit exceeded |
+
+## `PUT /devices/location`
+
+Updates the authenticated device's location. **Requires** `Authorization: Bearer <token>`.
+
+```jsonc
+// Request
+{ "lat": 24.9, "lon": 67.1 }
+
+// Response 200
+{ "shard_prefix": "tkrt", "shard_changed": false, "ws_url": null }
+```
+
+If `shard_changed` is `true`, the device now belongs to a different shard. Its open socket is sent a `shard_changed` control message and then **closed**; the device must request a new ticket and reconnect to the new worker (`ws_url` in the response names it, and may be `null` if no worker leases the new shard yet).
+
+| Status | When |
+|---|---|
+| `200` | Updated |
+| `400` | Invalid coordinates |
+| `401` | Missing, invalid, or expired token |
+| `404` | Device id in token not found |
+| `429` | Rate limit exceeded |
+
+## `DELETE /devices/me`
+
+Deregisters the authenticated device. `204` on success; `401` without a valid token.
+
+## `POST /alerts`
+
+Dispatches an alert to every shard overlapping the circle. **Requires** the operator key. **Rate limit:** default 2 req/s, burst 5, per client IP.
+
+```jsonc
+// Request
+{
+  "lat": 24.8607, "lon": 67.0011,
+  "radius_meters": 5000,                 // 1 .. 500000
+  "severity": "critical",                // "info" | "warning" | "critical" (lowercase)
+  "title": "Earthquake Warning",         // 1..200 chars
+  "message": "Magnitude 5.2 detected nearby"   // 1..2000 chars
+}
+
+// Response 200 (all shards published) or 207 (some failed), abridged
+{
+  "alert_id": "29be0c7d-...",
+  "shards_targeted": 4,
+  "total_devices_notified": 5,           // legacy field, see the note below
+  "per_shard": [
+    { "shard_prefix": "tkrt", "devices_in_shard": 5 },
+    { "shard_prefix": "tkrw", "devices_in_shard": 0 }
+  ],
+  "failed_shards": []
+}
+```
+
+| Status | When |
+|---|---|
+| `200` | Every targeted shard was published |
+| `207` | Partial: one or more shards listed in `failed_shards` were **not** reached |
+| `400` | Validation error |
+| `401` / `403` | Missing or wrong operator key |
+| `429` | Rate limit exceeded |
+
+> **Reading `total_devices_notified`:** it is the sum of **registered devices** (Postgres rows) in the successfully published shards. It is a database count, **not** a count of live sockets that received the message. For live delivery use `GET /alerts/{id}` or the worker's telemetry (`delivered`, `dropped`, `filtered_out`).
+
+## `GET /alerts` and `GET /alerts/{id}`
+
+Operator only. `GET /alerts?limit=N` lists the newest alerts first (default 20, at most 100). `GET /alerts/{id}` returns the alert, the shards it was published to, and what the workers reported delivering to live sockets. `404` for an unknown id.
+
+## Admin endpoints
+
+| Endpoint | Effect |
+|---|---|
+| `POST /admin/devices/{id}/revoke` | The device's token stops working **at once** (`ws-ticket` answers `401`), and any open socket is sent `{"type":"revoked"}` and closed. The device record stays. `204` on success. |
+| `DELETE /admin/devices/{id}` | Deregisters the device. `204` on success, `404` if unknown. |
+| `GET /admin/audit` | The audit trail, newest first. Optional filters `operator`, `action` (`alert.dispatch`, `device.revoke`, `device.delete`) and `target` (an alert or device id); `limit` (default 50, at most 200) and `before` (the smallest `id` of the previous page) for paging. An unknown action or an invalid operator name is a `400`. |
+
+Every successful `POST /alerts`, revoke and delete is recorded with the name of the operator whose key was used:
+
+```json
+[{"id":42,"at":"2026-12-08T10:15:02.511Z","operator":"alice","action":"alert.dispatch",
+  "target":"6f1c...","outcome":"ok","request_id":"7d3e..."}]
+```
+
+`outcome` is `partial` for an alert that answered `207`. Send your own `X-Request-Id` to find the entry again easily.
+
+## Dashboard endpoints
+
+| Endpoint | Auth | Notes |
+|---|---|---|
+| `GET /dashboard`, `/dashboard/app.js`, `/dashboard/app.css` | none | Static, embedded in the binary; the page carries a strict Content-Security-Policy |
+| `GET /dashboard/stream` | operator | Server-Sent Events. One `delivery` event per shard per alert; a client that falls behind gets a `lagged` event with the number of events it missed |
+| `GET /dashboard/devices?lat=&lon=&radius_meters=` | operator | Registered devices inside the circle, **at most 500** (the `limit` parameter can only lower that) |
+
+```jsonc
+// event: delivery   (data is one JSON object)
+{ "alert_id": "...", "shard_prefix": "tkrt", "delivered": 50, "dropped": 0,
+  "filtered_out": 0, "broadcast_duration_us": 146, "worker_id": "...", "at": "2026-11-01T11:13:25.62Z" }
+
+// GET /dashboard/devices response
+{ "devices": [ { "id": "...", "lat": 24.86, "lon": 67.0, "shard_prefix": "tkrt" } ],
+  "truncated": false, "limit": 500 }
+```
+
+Device positions are personal data. The list is operator-only and capped on purpose.
+
+## `GET /connect/{device_id}?ticket=<ticket>` (WebSocket, worker)
+
+Upgrades to a WebSocket. The one-time ticket from `POST /devices/ws-ticket` is the only credential; it travels in the query string, which is why it is single use and expires in seconds. An optional `shard_prefix=<prefix>` query parameter is a hint: if it disagrees with where the device really is, the connection is refused. The worker takes the device's real shard and position from the coordinator's record in Redis, never from the client.
+
+| Status | When |
+|---|---|
+| `101` | Upgrade accepted |
+| `401` | Ticket invalid, expired or already used; or the device is revoked |
+| `403` | The ticket was issued for a different device |
+| `409` | The device's location is not known (or invalid); request a new ticket |
+| `421` | This worker does not own the device's shard (the JSON body may carry the right `ws_url`), or the client's `shard_prefix` hint is stale |
+| `429` | WebSocket connect rate limit exceeded |
+| `503` | A backend (Redis) is unavailable |
+
+After the upgrade the worker first sends any replayed alerts as binary frames, then `{"type":"replay_complete","replayed":N}`. From then on:
+
+| Direction | Frame | Content |
+|---|---|---|
+| server → device | binary | One alert as UTF-8 JSON (`id`, `center`, `radius_meters`, `severity`, `title`, `message`, `created_at`) |
+| server → device | text | `{"type":"replay_complete","replayed":N}`, `{"type":"shard_changed","shard_prefix":"…","ws_url":"…"}`, `{"type":"revoked"}` |
+| device → server | text | `{"type":"ack","alert_id":"…","created_at":"…"}`: echo the alert's `id` and `created_at`; the worker stores `created_at` as the replay cursor |
+| both | ping / pong / close | The worker pings every 25 s, closes a connection silent for 90 s, and answers a client's close handshake |
+
+## Operational endpoints (both binaries)
+
+| Endpoint | Response |
+|---|---|
+| `GET /health` | Liveness: `200` while the process is up |
+| `GET /ready` | Readiness. The coordinator probes Postgres, Redis and NATS; the worker reports whether its shard subscriptions are up. Use it for load balancer and orchestrator checks. |
+| `GET /metrics` | Prometheus text format, see [Observability](operations.md#observability) |
+
+## `GET /admin/presence/{device_id}` (worker)
+
+Operator only. Returns the `instance_id` of the worker holding that device's socket (`200`, plain text), or `404` `no presence record` if it is not connected or its heartbeat expired. `500` if Redis fails.
