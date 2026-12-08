@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use testcontainers::core::{ExecCommand, IntoContainerPort};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, ImageExt};
 use testcontainers_modules::nats::{Nats, NatsServerCmd};
@@ -41,11 +42,14 @@ pub struct Stack {
     pub coordinator: Coordinator,
     pub worker: Option<Worker>,
     pub http: reqwest::Client,
+    pub database_url: String,
     redis_url: String,
     nats_url: String,
-    _postgres: ContainerAsync<Postgres>,
-    _redis: ContainerAsync<Redis>,
-    _nats: ContainerAsync<Nats>,
+    // Each container is published on a fixed host port, so stopping and
+    // starting it (the outage tests) brings it back at the same address.
+    postgres: ContainerAsync<Postgres>,
+    redis: ContainerAsync<Redis>,
+    nats: ContainerAsync<Nats>,
     _slot: SemaphorePermit<'static>,
 }
 
@@ -67,12 +71,86 @@ impl Stack {
             coordinator,
             worker: Some(worker),
             http: reqwest::Client::new(),
+            database_url,
             redis_url,
             nats_url,
-            _postgres: postgres,
-            _redis: redis,
-            _nats: nats,
+            postgres,
+            redis,
+            nats,
             _slot: slot,
+        }
+    }
+
+    // ---- outages: stop a dependency and bring it back at the same address
+
+    pub async fn stop_postgres(&self) {
+        self.postgres.stop().await.expect("stop postgres");
+    }
+
+    pub async fn start_postgres(&self) {
+        self.postgres.start().await.expect("start postgres");
+    }
+
+    pub async fn stop_redis(&self) {
+        self.redis.stop().await.expect("stop redis");
+    }
+
+    pub async fn start_redis(&self) {
+        self.redis.start().await.expect("start redis");
+    }
+
+    pub async fn stop_nats(&self) {
+        self.nats.stop().await.expect("stop nats");
+    }
+
+    pub async fn start_nats(&self) {
+        self.nats.start().await.expect("start nats");
+    }
+
+    /// Empties Redis completely, as a restart without persistence or a
+    /// failover to an empty replica would.
+    pub async fn flush_redis(&self) {
+        let mut result = self
+            .redis
+            .exec(ExecCommand::new(["redis-cli", "FLUSHALL"]))
+            .await
+            .expect("redis-cli FLUSHALL");
+        let output = result.stdout_to_vec().await.expect("redis-cli output");
+        assert_eq!(
+            String::from_utf8_lossy(&output).trim(),
+            "OK",
+            "FLUSHALL did not answer OK"
+        );
+    }
+
+    /// Polls the coordinator's `/ready` until it answers `want_status`, and
+    /// returns the last body. Panics after `within`.
+    pub async fn wait_ready_status(&self, want_status: u16, within: Duration) -> Value {
+        let deadline = Instant::now() + within;
+        loop {
+            let response = self
+                .http
+                .get(self.url("/ready"))
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await;
+            if let Ok(response) = response {
+                let status = response.status().as_u16();
+                let body: Value = response.json().await.unwrap_or(Value::Null);
+                if status == want_status {
+                    return body;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "/ready still answers {status} ({body}) after {within:?}, wanted {want_status}"
+                );
+            } else {
+                assert!(
+                    Instant::now() < deadline,
+                    "/ready did not answer within {within:?}"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
     }
 
@@ -329,8 +407,19 @@ async fn spawn_worker(redis_url: &str, nats_url: &str) -> Worker {
 
 // ------------------------------------------------------------ containers
 
+/// A host port that is free right now. Docker binds it a moment later; the
+/// gap is too short to matter for a test.
+fn free_host_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("bind a free port")
+        .local_addr()
+        .expect("local addr")
+        .port()
+}
+
 async fn start_postgres() -> (String, ContainerAsync<Postgres>) {
     let container = Postgres::default()
+        .with_mapped_port(free_host_port(), 5432.tcp())
         .start()
         .await
         .expect("start postgres testcontainer (is Docker running?)");
@@ -363,6 +452,7 @@ async fn start_postgres() -> (String, ContainerAsync<Postgres>) {
 async fn start_redis() -> (String, ContainerAsync<Redis>) {
     let container = Redis::default()
         .with_tag("7-alpine")
+        .with_mapped_port(free_host_port(), REDIS_PORT.tcp())
         .start()
         .await
         .expect("start redis testcontainer (is Docker running?)");
@@ -376,6 +466,7 @@ async fn start_redis() -> (String, ContainerAsync<Redis>) {
 async fn start_nats() -> (String, ContainerAsync<Nats>) {
     let container = Nats::default()
         .with_cmd(&NatsServerCmd::default().with_jetstream())
+        .with_mapped_port(free_host_port(), 4222.tcp())
         .start()
         .await
         .expect("start nats testcontainer (is Docker running?)");

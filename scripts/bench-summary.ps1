@@ -68,16 +68,16 @@ if ($runs.Count -lt 2) { Fail ("only {0} usable result(s); a summary needs at le
 $warnings = @()
 function Distinct($values) { @($values | Where-Object { $null -ne $_ } | Sort-Object -Unique) }
 
-$paramSets = Distinct ($runs | ForEach-Object {
+$paramSets = @(Distinct ($runs | ForEach-Object {
         if ($_.Data.params) { ($_.Data.params | ConvertTo-Json -Compress) } else {
             # Results saved before bench.ps1 recorded its settings: use what loadgen reports.
             $r = $_.Data.result
             "devices=$($r.devices_requested);alerts=$($r.alerts_measured);interval=$($r.interval_ms)"
         }
-    })
+    }))
 if ($paramSets.Count -gt 1) { $warnings += "the runs used different settings: $($paramSets -join ' | ')" }
 
-$commits = Distinct ($runs | ForEach-Object { $_.Data.commit })
+$commits = @(Distinct ($runs | ForEach-Object { $_.Data.commit }))
 if ($commits.Count -gt 1) { $warnings += "the runs measured different commits: $($commits -join ', ')" }
 if (@($runs | Where-Object { $_.Data.dirty -eq $true }).Count -gt 0) {
     $warnings += "at least one run measured a working tree with uncommitted changes"
@@ -86,7 +86,7 @@ if (@($runs | Where-Object { -not $_.Data.commit }).Count -gt 0) {
     $warnings += "at least one run does not record its commit"
 }
 
-$cpus = Distinct ($runs | ForEach-Object { $_.Data.machine.cpu })
+$cpus = @(Distinct ($runs | ForEach-Object { $_.Data.machine.cpu }))
 if ($cpus.Count -gt 1) { $warnings += "the runs come from different machines: $($cpus -join ' | ')" }
 
 # ---- statistics --------------------------------------------------------------

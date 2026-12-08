@@ -98,7 +98,7 @@ impl DeviceService {
         lat: f64,
         lon: f64,
     ) -> Result<LocationUpdate, AppError> {
-        let mut device = self.p.repo.find_by_id(DeviceId(device_id)).await?;
+        let mut device = self.p.repo.find_active_by_id(DeviceId(device_id)).await?;
         let new_location = Location::new(lat, lon)?;
         let moved = new_location != device.location;
         let shard_changed = moved && device.update_location(new_location)?;
@@ -151,14 +151,16 @@ impl DeviceService {
 
     /// Marks the device as alive (and keeps its location record from expiring).
     pub async fn heartbeat(&self, device_id: Uuid) -> Result<(), AppError> {
-        let device = self.p.repo.find_by_id(DeviceId(device_id)).await?;
+        let device = self.p.repo.find_active_by_id(DeviceId(device_id)).await?;
         self.p.repo.touch(device.id).await?;
         self.publish_location(&device).await
     }
 
     /// Issues a single-use ticket for opening the device's WebSocket.
     pub async fn issue_ws_ticket(&self, device_id: Uuid) -> Result<WsTicket, AppError> {
-        let device = self.p.repo.find_by_id(DeviceId(device_id)).await?;
+        // A revoked device is refused here even if Redis has forgotten the
+        // revocation: without a ticket it cannot open a WebSocket.
+        let device = self.p.repo.find_active_by_id(DeviceId(device_id)).await?;
         // Refresh the location record too, so the worker can always verify
         // the device even if Redis was flushed since it last moved.
         self.publish_location(&device).await?;
@@ -186,8 +188,10 @@ impl DeviceService {
     /// Operator action: the device's token stops working at once and any live
     /// socket is told to close, but the device record is kept.
     pub async fn revoke(&self, device_id: Uuid) -> Result<(), AppError> {
-        // Check the device exists, so a typo cannot fill the revocation list.
-        self.p.repo.find_by_id(DeviceId(device_id)).await?;
+        // The durable record first: it also checks that the device exists,
+        // so a typo cannot fill the revocation list. Then the fast list in
+        // Redis, which takes effect on the very next request.
+        self.p.repo.mark_revoked(DeviceId(device_id)).await?;
         self.p
             .revocations
             .revoke(device_id, self.p.revocation_ttl_secs)

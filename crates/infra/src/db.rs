@@ -192,6 +192,44 @@ impl DeviceRepository {
         row.try_into()
     }
 
+    /// Like `find_by_id`, for requests made with the device's own token: a
+    /// revoked device is refused with `Unauthorized`. This is the durable
+    /// half of revocation; the Redis list checked by the auth extractor is
+    /// the fast half and can be lost (see migration 0003).
+    pub async fn find_active_by_id(&self, id: DeviceId) -> Result<Device, AppError> {
+        let row = sqlx::query_as::<_, ActiveDeviceRow>(
+            r#"SELECT id, lat, lon, geohash, shard_prefix, registered_at, last_seen,
+                      revoked_at IS NOT NULL AS revoked
+               FROM devices WHERE id = $1"#,
+        )
+        .bind(id.0)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| AppError::DeviceNotFound(id.to_string()))?;
+
+        if row.revoked {
+            return Err(AppError::Unauthorized);
+        }
+        row.device.try_into()
+    }
+
+    /// Records that an operator revoked the device. Revoking twice keeps the
+    /// first time. Errors with `DeviceNotFound` if there is no such device.
+    pub async fn mark_revoked(&self, id: DeviceId) -> Result<(), AppError> {
+        let result = sqlx::query(
+            "UPDATE devices SET revoked_at = COALESCE(revoked_at, NOW()) WHERE id = $1",
+        )
+        .bind(id.0)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        if result.rows_affected() == 0 {
+            return Err(AppError::DeviceNotFound(id.to_string()));
+        }
+        Ok(())
+    }
+
     /// Counts every device assigned to a shard prefix (the whole cell).
     pub async fn count_in_shard(&self, shard_prefix: &str) -> Result<i64, AppError> {
         let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM devices WHERE shard_prefix = $1")
@@ -329,6 +367,13 @@ struct DeviceRow {
     shard_prefix: String,
     registered_at: DateTime<Utc>,
     last_seen: DateTime<Utc>,
+}
+
+#[derive(sqlx::FromRow)]
+struct ActiveDeviceRow {
+    #[sqlx(flatten)]
+    device: DeviceRow,
+    revoked: bool,
 }
 
 impl TryFrom<DeviceRow> for Device {

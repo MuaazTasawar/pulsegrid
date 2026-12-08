@@ -73,7 +73,7 @@ and one **test crate**:
 
 | Crate | Role |
 |---|---|
-| `integration-tests` (`tests/`) | 35 integration and end-to-end tests that start real Postgres, Redis and NATS with `testcontainers`, and, for the end-to-end ones, run the real coordinator and worker in-process. |
+| `integration-tests` (`tests/`) | 39 integration and end-to-end tests that start real Postgres, Redis and NATS with `testcontainers`, and, for the end-to-end ones, run the real coordinator and worker in-process. |
 
 ---
 
@@ -349,13 +349,15 @@ sequenceDiagram
     autonumber
     participant Op as Operator
     participant API as api-coordinator
+    participant PG as Postgres
     participant R as Redis
     participant N as NATS
     participant W as fanout-worker
     participant D as Device
 
     Op->>API: POST /admin/devices/ID/revoke (X-API-Key)
-    API->>R: mark the device revoked (until its token would have expired)
+    API->>PG: set devices.revoked_at (the durable record)
+    API->>R: mark the device revoked (the fast check, until its token would have expired)
     API->>N: control.device.ID {"type":"revoked"}
     API-->>Op: 204
     N-->>W: control message
@@ -660,6 +662,7 @@ erDiagram
         varchar shard_prefix "4-char shard key (indexed)"
         timestamptz registered_at
         timestamptz last_seen
+        timestamptz revoked_at "set when an operator revokes the device"
     }
     ALERTS {
         uuid id PK
@@ -685,7 +688,9 @@ erDiagram
 
 **`alert_deliveries` is the audit trail.** One row per shard an alert was *successfully published to*, written idempotently, with the device count at publish time. A statement like "this alert hit N shards covering M devices" should be computed by aggregating this table, not by trusting in-memory state. Shards that failed to publish get **no** row. Deleting an alert (retention) cascades to its rows.
 
-**What Postgres does not hold:** the live state of delivery. Tickets, device locations, revocations, presence, replay cursors and delivery counters are short-lived Redis data, and the alert payloads that replay needs live in JetStream, not in Postgres.
+**Revocations are stored twice.** Redis holds the revocation list that every device request checks, because that check must be fast. `devices.revoked_at` is the durable record: every device endpoint reads the device row anyway and refuses a revoked one, so a revoked device stays locked out even if Redis loses its data (covered by `outage_test`).
+
+**What Postgres does not hold:** the live state of delivery. Tickets, device locations, presence, replay cursors and delivery counters are short-lived Redis data, and the alert payloads that replay needs live in JetStream, not in Postgres.
 
 Migrations live in `migrations/` and are embedded into the coordinator binary (`sqlx::migrate!`) and applied automatically on startup.
 
@@ -1142,7 +1147,7 @@ Operator only. Returns the `instance_id` of the worker holding that device's soc
 | **One-time WebSocket tickets** | A token is never put in a URL. The device trades it over HTTP for a ticket bound to that device, valid for 30 s and usable once; the worker consumes it atomically. A ticket for device A cannot open a socket as device B (`403`). |
 | **Server-side location** | The worker takes the device's shard and position from the coordinator's Redis record, not from the client. A client cannot claim another shard to receive its alerts. |
 | **Operator API keys** | `X-API-Key` on `POST /alerts`, `GET /alerts*`, `/admin/*` (coordinator and the worker's `/admin/presence`) and the dashboard's stream and device list. Keys are compared in constant time. With no keys configured, every privileged call is refused. |
-| **Revocation** | An operator can revoke a device: its token stops working at once, and a connected socket is told, then closed. |
+| **Revocation** | An operator can revoke a device: its token stops working at once, and a connected socket is told, then closed. The revocation is kept in Postgres as well as Redis, so it survives Redis losing its data. |
 | **Rate limiting** | Per client IP, per-second token buckets with a burst allowance, on registration, location updates, alert dispatch and operator reads; a separate limit on WebSocket connects. The rate limiter is the outer layer on operator routes, so key guessing is throttled. |
 | **Production mode** | `PULSEGRID_ENV=production` refuses to start with weak, short or placeholder secrets and operator keys. |
 | **Shard ownership and leases** | A worker refuses (`421`) devices of shards it does not hold, and only one live worker can hold a shard. |
@@ -1168,14 +1173,16 @@ These are real and worth knowing before any production use:
 
 | Scenario | Behavior |
 |---|---|
-| **NATS unreachable during dispatch** | Every shard is published **in parallel**, each durable publish bounded by a **3 s timeout** (publish + server acknowledgement), so an outage costs one timeout, not one per shard. Failed shards are collected into `failed_shards`; the API returns **`207`** rather than hanging or aborting. Unit tests cover the timing; the original behavior was also verified by stopping the NATS container mid-request. |
+| **NATS unreachable during dispatch** | Every shard is published **in parallel**, each durable publish bounded by a **3 s timeout** (publish + server acknowledgement), so an outage costs one timeout, not one per shard. Failed shards are collected into `failed_shards`; the API returns **`207`** rather than hanging or aborting. Device sockets stay open. When NATS is back, the coordinator and the worker reconnect by themselves, the worker's shard subscriptions come back, and alerts reach the devices that stayed connected (covered by `outage_test`). |
+| **Postgres unreachable** | An alert is saved before it is published, so dispatch fails as a whole with a 5xx within the pool's 5 s acquire timeout and nothing is sent; registration fails the same way. Open sockets are unaffected. When Postgres is back, the pool reconnects without a restart (covered by `outage_test`). |
 | **No JetStream stream captures the subject** | The durable publish fails fast instead of hanging (covered by `redis_nats_test`). |
 | **One shard fails, others succeed** | Shards are attempted independently, so the others are still delivered. |
 | **Audit write fails after a successful publish** | Logged as an error; delivery is not rolled back. |
 | **Slow or stalled WebSocket client** | Its bounded queue fills; further alerts to **that device** are dropped (`dropped` counter in the telemetry). Other devices are unaffected. |
 | **Device offline or reconnecting when an alert is sent** | It does not get the live push, but the alert is stored in JetStream. On reconnect the worker replays what the device missed: the alerts after its acknowledgement cursor (or the last five minutes for a new device) whose circle contains it, newest `REPLAY_MAX_ALERTS`, within `ALERT_STREAM_MAX_AGE_SECS`. Covered by `replay_test`. |
 | **Publisher and NATS server clocks disagree** | Replay reads the stream from 60 s before the cursor and makes the exact cut on the alert's own `created_at`, so an alert is not skipped (covered by `redis_nats_test`). |
-| **Redis unavailable when a device connects** | The upgrade is refused with `503`; the device retries with a new ticket. |
+| **Redis unavailable** | Dispatch and live delivery do not need Redis: alerts still reach connected devices. Device requests are refused with `503`, because the revocation list cannot be checked (fail closed), and so are WebSocket upgrades. When Redis is back, tickets and new connections work again without a restart (covered by `outage_test`). |
+| **Redis loses its data** | Tickets, presence and cursors are short-lived and rebuilt; the worker re-claims its shard leases on the next renewal (every `SHARD_LEASE_TTL_SECS / 3`), and each ticket request re-publishes the device's location. Revocations are also kept in Postgres, so a revoked device stays locked out (covered by `outage_test`). |
 | **Redis unavailable for presence or the replay cursor** | Logged as warnings; the connection continues. Presence is for visibility, and a cursor that cannot be written only means a possible repeat on the next replay. |
 | **Worker stopped gracefully (deploy)** | All sockets are closed with a proper Close frame, shard leases are released, and a replacement worker (new port allowed) can claim the shards at once. Devices ask for a new ticket and are sent to the new address. An alert sent while no worker was running is replayed to the device by the new worker (covered by `resilience_test`). |
 | **Worker crashes** | Its sockets drop. Its leases expire after `SHARD_LEASE_TTL_SECS` (default 30 s) and presence records within 60 s. Until the lease expires, tickets still name the dead worker's address, so reconnects fail and should be retried. |
@@ -1184,7 +1191,7 @@ These are real and worth knowing before any production use:
 | **Silent connection** | A connection that sent nothing (not even a pong) for 90 s is closed. |
 | **Client closes the socket** | The worker answers the close handshake (it gives its writer up to 1 s to send the Close reply), stores the last pending acknowledgement, and cleans up the registry and presence record, but only if they still belong to this connection. |
 | **Device revoked while connected** | The device receives `{"type":"revoked"}` and is disconnected; its token no longer buys a ticket (covered by `security_test`). |
-| **Postgres, Redis or NATS down for longer** | The coordinator reports not ready on `/ready`. Beyond the cases above this has **not** been tested end to end. |
+| **Postgres, Redis or NATS down** | The coordinator reports not ready on `/ready` (`503`, naming the dependency) and ready again once it is back. The tests stop each one for a few seconds; much longer outages, and NATS losing its stored stream, are not tested. |
 | **Graceful shutdown** | Both binaries handle Ctrl+C and SIGTERM. The worker closes its sockets, waits up to 15 s, and releases its leases. |
 
 **Delivery semantics:**
@@ -1240,9 +1247,10 @@ Both binaries serve `/metrics`. The worker exposes the live connection gauge plu
 | **End to end** | `tests/replay_test.rs` (3 tests) | Acknowledge A, close cleanly (the worker answers the close handshake), miss B, reconnect and get exactly B; a new device is sent the recent alerts of its area; and not alerts for other places |
 | **End to end** | `tests/security_test.rs` (4 tests) | Every operator endpoint (including both dashboard ones) refuses a missing or wrong key; device endpoints refuse missing or forged tokens; a ticket works once and only for its own device; revoking a device tells it, closes its socket and blocks new tickets |
 | **End to end** | `tests/resilience_test.rs` (2 tests) | The worker stops and a new one starts on another port: an alert sent in between is replayed; with no worker a device is told there is no address, and gets one again when a worker returns |
+| **End to end** | `tests/outage_test.rs` (4 tests) | Postgres, Redis and NATS are each stopped and started again at the same address: requests fail fast with the right status, `/ready` names the dependency, what does not need it keeps working (live delivery without Redis, open sockets without Postgres or NATS), and everything recovers without a restart; a revoked device stays revoked after Redis is flushed |
 | **Manual / live** | `scripts/smoke.ps1`, `scripts/replay-smoke.ps1`, the dashboard | The same paths against live processes |
 
-**35 integration and end-to-end tests** in total. The end-to-end tests share a harness (`tests/common/mod.rs`): `Stack::start()` starts a fresh Postgres, Redis and NATS (JetStream) with `testcontainers`, then the real coordinator and worker in the test process on random ports, and gives the test helpers for registering devices, getting tickets, opening sockets, sending alerts and reading Server-Sent Events. Each test gets its own world, so tests cannot interfere; at most two stacks run at the same time so that a laptop is not asked to start fifteen containers at once.
+**39 integration and end-to-end tests** in total. The end-to-end tests share a harness (`tests/common/mod.rs`): `Stack::start()` starts a fresh Postgres, Redis and NATS (JetStream) with `testcontainers`, then the real coordinator and worker in the test process on random ports, and gives the test helpers for registering devices, getting tickets, opening sockets, sending alerts and reading Server-Sent Events. Each test gets its own world, so tests cannot interfere; at most two stacks run at the same time so that a laptop is not asked to start fifteen containers at once.
 
 ```powershell
 cargo test --workspace --exclude integration-tests          # unit tests, no Docker
@@ -1251,7 +1259,7 @@ cargo test -p integration-tests --test security_test        # one file
 $env:PULSEGRID_TEST_LOG='1'; cargo test -p integration-tests --test replay_test -- --nocapture   # with service logs
 ```
 
-**Not covered by automated tests:** real mobile networks and devices, TLS, multi-host deployment, and failure of Postgres, Redis or NATS beyond the cases in [§15](#15-reliability--failure-behavior).
+**Not covered by automated tests:** real mobile networks and devices, TLS, multi-host deployment, outages much longer than a few seconds, and NATS losing its stored stream.
 
 ---
 
@@ -1302,7 +1310,7 @@ The devices registered by earlier runs stay in Postgres. They are not connected,
 - **Capacity.** One load level on one machine. Repeated runs show the variance at that level; they do not show where the system stops keeping up.
 - **Higher device counts.** Earlier versions of this README listed results up to 5,000 devices; they described a previous design (token in the URL, no replay) and are not repeated. To extend the measurement: `.\scripts\bench.ps1 -Devices 1500 -IntervalMs 250`.
 - **Separate hosts.** The load generator and the services shared one machine.
-- **Real networks, TLS, or failure of Postgres, Redis and NATS.**
+- **Real networks or TLS**, or behavior under load while a dependency fails (the outage tests in [§17](#17-testing) use a handful of devices).
 - **Registration speed.** Registering 64 devices at once took 0.6 to 2.5 s each on this machine, with sqlx warnings that waiting for a database connection exceeded two seconds. That is the setup path, not alert delivery, and it suggests a small database pool for a burst.
 
 ---
@@ -1402,7 +1410,7 @@ These are listed so no one mistakes the system for something it isn't.
 **Measurement and testing**
 
 1. **Benchmarks come from one machine at one load level.** Single runs vary a lot in the tail; `scripts\bench-repeat.ps1` measures that spread ([§18.4](#184-run-to-run-variance)). Quote no number from this repository as a capacity claim.
-2. **No automated tests for TLS, real devices, multiple hosts, or failure of Postgres, Redis or NATS** beyond the worker-restart and timing cases in [§15](#15-reliability--failure-behavior).
+2. **No automated tests for TLS, real devices or multiple hosts.** Postgres, Redis and NATS outages are tested for a few seconds each ([§15](#15-reliability--failure-behavior)); long outages and the loss of NATS's stored stream are not.
 3. **The CI workflow, including the Docker build, only proves what it runs.** It is configured in `.github/workflows/ci.yml`; check the Actions tab for the current result.
 
 **Behavior and design**
@@ -1440,6 +1448,7 @@ These are listed so no one mistakes the system for something it isn't.
 - [x] Redis and NATS testcontainers; automated end-to-end tests in CI
 - [x] Multi-worker benchmark harness (on one host)
 - [x] Repeated benchmark runs with a summary of the spread (median, min, max, std dev)
+- [x] Outage tests for Postgres, Redis and NATS; revocations that survive Redis losing its data
 - [x] Live map dashboard with per-shard delivery reports
 - [x] Exact shard routing (distance from the center to the nearest point of each cell)
 - [x] TLS termination for a single-server deployment (Caddy with automatic certificates), with Prometheus, Alertmanager and backups
@@ -1448,7 +1457,7 @@ These are listed so no one mistakes the system for something it isn't.
 - [ ] Per-operator identities, key rotation and an audit trail of who sent which alert
 - [ ] Kubernetes / Helm manifests; worker autoscaling by connection count
 - [ ] Benchmarks at higher device counts, and on separate hosts
-- [ ] Failure tests for Postgres, Redis and NATS outages; high-availability setups for all three
+- [ ] High-availability setups for Postgres, Redis and NATS
 - [ ] Richer metrics and alerting rules (per-shard delivered and dropped, dispatch latency histograms)
 
 ---
