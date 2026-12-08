@@ -584,6 +584,114 @@ impl TryFrom<AlertRow> for Alert {
     }
 }
 
+/// One privileged action, as written to the audit trail.
+#[derive(Debug, Clone)]
+pub struct NewOperatorAction<'a> {
+    pub operator: &'a str,
+    pub action: &'a str,
+    pub target: &'a str,
+    pub outcome: &'a str,
+    pub request_id: Option<&'a str>,
+}
+
+/// One row of the audit trail, as read back.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct OperatorAction {
+    pub id: i64,
+    pub at: DateTime<Utc>,
+    pub operator: String,
+    pub action: String,
+    pub target: String,
+    pub outcome: String,
+    pub request_id: Option<String>,
+}
+
+/// What to list from the audit trail. Every filter is optional; `before_id`
+/// pages backwards (pass the smallest id of the previous page).
+#[derive(Debug, Clone, Default)]
+pub struct AuditFilter {
+    pub operator: Option<String>,
+    pub action: Option<String>,
+    pub target: Option<String>,
+    pub before_id: Option<i64>,
+    pub limit: i64,
+}
+
+/// The record of who did what (`operator_actions`).
+#[derive(Clone)]
+pub struct AuditRepository {
+    pool: PgPool,
+}
+
+impl AuditRepository {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
+    pub async fn record(&self, entry: &NewOperatorAction<'_>) -> Result<(), AppError> {
+        sqlx::query(
+            r#"
+            INSERT INTO operator_actions (operator, action, target, outcome, request_id)
+            VALUES ($1, $2, $3, $4, $5)
+            "#,
+        )
+        .bind(entry.operator)
+        .bind(entry.action)
+        .bind(entry.target)
+        .bind(entry.outcome)
+        .bind(entry.request_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Newest first.
+    pub async fn list(&self, filter: &AuditFilter) -> Result<Vec<OperatorAction>, AppError> {
+        sqlx::query_as::<_, OperatorAction>(
+            r#"
+            SELECT id, at, operator, action, target, outcome, request_id
+            FROM operator_actions
+            WHERE ($1::TEXT IS NULL OR operator = $1)
+              AND ($2::TEXT IS NULL OR action = $2)
+              AND ($3::TEXT IS NULL OR target = $3)
+              AND ($4::BIGINT IS NULL OR id < $4)
+            ORDER BY id DESC
+            LIMIT $5
+            "#,
+        )
+        .bind(filter.operator.as_deref())
+        .bind(filter.action.as_deref())
+        .bind(filter.target.as_deref())
+        .bind(filter.before_id)
+        .bind(filter.limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)
+    }
+
+    /// Deletes up to `batch` entries older than `cutoff` and returns how many.
+    pub async fn purge_older_than(
+        &self,
+        cutoff: DateTime<Utc>,
+        batch: i64,
+    ) -> Result<u64, AppError> {
+        let result = sqlx::query(
+            r#"
+            DELETE FROM operator_actions WHERE id IN (
+                SELECT id FROM operator_actions WHERE at < $1 ORDER BY id LIMIT $2
+            )
+            "#,
+        )
+        .bind(cutoff)
+        .bind(batch)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(result.rows_affected())
+    }
+}
+
 #[derive(sqlx::FromRow)]
 struct DeliveryRow {
     shard_prefix: String,

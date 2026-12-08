@@ -34,6 +34,7 @@ async fn operator_endpoints_refuse_requests_without_a_valid_key() {
         ),
         (Method::POST, format!("/admin/devices/{id}/revoke")),
         (Method::DELETE, format!("/admin/devices/{id}")),
+        (Method::GET, "/admin/audit".to_owned()),
     ];
 
     for (method, path) in &cases {

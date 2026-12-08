@@ -50,6 +50,8 @@ pub fn make_span<B>(request: &axum::http::Request<B>) -> tracing::Span {
         method = %request.method(),
         path = %request.uri().path(),
         request_id = %request_id,
+        // Filled in by the operator check, for operator endpoints.
+        operator = tracing::field::Empty,
     )
 }
 

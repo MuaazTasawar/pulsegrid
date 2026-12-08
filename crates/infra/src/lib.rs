@@ -3,7 +3,10 @@ pub mod metrics;
 pub mod nats;
 pub mod redis;
 
-pub use db::{AlertRepository, DeviceRepository};
+pub use db::{
+    AlertRepository, AuditFilter, AuditRepository, DeviceRepository, NewOperatorAction,
+    OperatorAction,
+};
 pub use redis::{
     AckCursorStore, AlertStatsStore, DeviceLocationStore, PresenceRegistry, RevocationStore,
     ShardRegistry, WsTicketStore,

@@ -123,7 +123,12 @@ fn first_key(value: &str) -> Option<String> {
     value
         .split(',')
         .next()
-        .map(|k| k.trim().trim_matches('"').to_owned())
+        // Entries may be `name:key`; only the key is sent.
+        .map(|k| {
+            domain::auth::split_key_entry(k.trim().trim_matches('"'))
+                .1
+                .to_owned()
+        })
         .filter(|k| !k.is_empty())
 }
 

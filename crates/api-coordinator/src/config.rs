@@ -67,6 +67,8 @@ pub struct Config {
     pub rate_limits: RateLimits,
     pub device_retention_days: i64,
     pub alert_retention_days: i64,
+    /// How long the operator audit trail is kept.
+    pub audit_retention_days: i64,
     pub retention_sweep_interval_minutes: u64,
     pub alert_stream_max_age_secs: u64,
 }
@@ -289,7 +291,8 @@ impl Config {
 
         let device_retention_days = parse_or(get, "DEVICE_RETENTION_DAYS", 90i64)?;
         let alert_retention_days = parse_or(get, "ALERT_RETENTION_DAYS", 365i64)?;
-        if device_retention_days < 1 || alert_retention_days < 1 {
+        let audit_retention_days = parse_or(get, "AUDIT_RETENTION_DAYS", 730i64)?;
+        if device_retention_days < 1 || alert_retention_days < 1 || audit_retention_days < 1 {
             return Err(cfg_err("retention periods must be at least 1 day"));
         }
         let retention_sweep_interval_minutes =
@@ -318,6 +321,7 @@ impl Config {
             rate_limits,
             device_retention_days,
             alert_retention_days,
+            audit_retention_days,
             retention_sweep_interval_minutes,
             alert_stream_max_age_secs,
         })
@@ -374,6 +378,7 @@ mod tests {
         assert!(!c.rate_limits.disabled && !c.rate_limits.trust_proxy_headers);
         assert_eq!(c.device_retention_days, 90);
         assert_eq!(c.alert_retention_days, 365);
+        assert_eq!(c.audit_retention_days, 730);
         assert_eq!(c.alert_stream_max_age_secs, 3600);
         assert!(c.operator_keys.is_empty());
         assert_eq!(

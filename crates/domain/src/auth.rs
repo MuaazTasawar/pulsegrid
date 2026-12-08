@@ -3,7 +3,7 @@ use std::fmt;
 use chrono::{Duration, Utc};
 use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
-use subtle::ConstantTimeEq;
+use subtle::{ConditionallySelectable, ConstantTimeEq};
 use uuid::Uuid;
 
 use crate::errors::AppError;
@@ -155,26 +155,81 @@ pub fn validate_secret_strength(name: &str, value: &str, production: bool) -> Re
     Ok(())
 }
 
-/// A set of operator API keys (sent as the `X-API-Key` header).
+/// The longest operator name accepted in `OPERATOR_API_KEYS`.
+pub const MAX_OPERATOR_NAME_LEN: usize = 64;
+
+/// True for a name made of letters, digits, `.`, `_` and `-`, starting with
+/// a letter or digit, at most [`MAX_OPERATOR_NAME_LEN`] characters. Names end
+/// up in logs and the audit trail, so nothing else is allowed.
+pub fn is_valid_operator_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_OPERATOR_NAME_LEN
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// Splits one `OPERATOR_API_KEYS` entry into its operator name and key.
+/// `alice:k3y` names the key; a plain `k3y` has no name. The part before the
+/// first `:` only counts as a name when it is a valid one, so a bare key
+/// that happens to contain `:` still works as before.
+pub fn split_key_entry(entry: &str) -> (Option<&str>, &str) {
+    let entry = entry.trim();
+    match entry.split_once(':') {
+        Some((name, key)) if is_valid_operator_name(name.trim()) && !key.trim().is_empty() => {
+            (Some(name.trim()), key.trim())
+        }
+        _ => (None, entry),
+    }
+}
+
+#[derive(Clone)]
+struct OperatorKey {
+    name: String,
+    secret: Vec<u8>,
+}
+
+/// The operator API keys (sent as the `X-API-Key` header), each tied to an
+/// operator name so every privileged action can be attributed.
+///
+/// `OPERATOR_API_KEYS` is a comma-separated list of `name:key` entries. A
+/// key without a name is called `operator-N`, N being its position in the
+/// list (1-based), so existing configurations keep working.
+///
 /// An empty set rejects everything: operator endpoints are closed unless a
 /// key is configured.
 #[derive(Clone, Default)]
 pub struct ApiKeys {
-    keys: Vec<Vec<u8>>,
+    keys: Vec<OperatorKey>,
 }
 
 impl ApiKeys {
-    /// Parses a comma-separated list. Blank entries are ignored. In
-    /// production at least one strong key is required.
+    /// Parses a comma-separated list. Blank entries are ignored. Keys must
+    /// be unique; a name may appear more than once, which is how a key is
+    /// rotated without a gap (add the new key under the same name, move the
+    /// clients over, then remove the old one). In production at least one
+    /// strong key is required.
     pub fn from_csv(csv: &str, production: bool) -> Result<Self, AppError> {
-        let mut keys = Vec::new();
+        let mut keys: Vec<OperatorKey> = Vec::new();
+        let mut position = 0usize;
         for raw in csv.split(',') {
-            let key = raw.trim();
-            if key.is_empty() {
+            if raw.trim().is_empty() {
                 continue;
             }
+            position += 1;
+            let (name, key) = split_key_entry(raw);
             validate_secret_strength("OPERATOR_API_KEYS entry", key, production)?;
-            keys.push(key.as_bytes().to_vec());
+            let name = name.map_or_else(|| format!("operator-{position}"), str::to_owned);
+            if keys.iter().any(|k| k.secret == key.as_bytes()) {
+                return Err(AppError::Config(format!(
+                    "OPERATOR_API_KEYS gives operator {name:?} a key that is already in use"
+                )));
+            }
+            keys.push(OperatorKey {
+                name,
+                secret: key.as_bytes().to_vec(),
+            });
         }
         if production && keys.is_empty() {
             return Err(AppError::Config(
@@ -188,15 +243,35 @@ impl ApiKeys {
         self.keys.is_empty()
     }
 
-    /// Constant-time comparison against every configured key (no early
-    /// exit), so response time does not reveal which key matched.
-    pub fn verify(&self, presented: &str) -> bool {
+    /// The configured operator names, sorted, each once.
+    pub fn operator_names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self.keys.iter().map(|k| k.name.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
+    /// The operator a presented key belongs to. Every configured key is
+    /// compared in constant time and the loop never exits early, so the
+    /// response time does not reveal which key matched (or how many exist
+    /// before it).
+    pub fn identify(&self, presented: &str) -> Option<&str> {
         let presented = presented.as_bytes();
-        let mut matched = 0u8;
-        for key in &self.keys {
-            matched |= key.as_slice().ct_eq(presented).unwrap_u8();
+        // 0 means "no match"; otherwise the 1-based index of the key.
+        let mut found = 0u64;
+        for (i, key) in self.keys.iter().enumerate() {
+            let candidate = i as u64 + 1;
+            found = u64::conditional_select(&found, &candidate, key.secret.ct_eq(presented));
         }
-        matched == 1
+        match found {
+            0 => None,
+            n => Some(self.keys[(n - 1) as usize].name.as_str()),
+        }
+    }
+
+    /// True when the presented key belongs to some operator.
+    pub fn verify(&self, presented: &str) -> bool {
+        self.identify(presented).is_some()
     }
 }
 
@@ -333,6 +408,73 @@ mod tests {
             format!("{:?}", ApiKeys::from_csv("abc", false).unwrap()),
             "ApiKeys(1 configured)"
         );
+    }
+
+    #[test]
+    fn named_keys_identify_their_operator() {
+        let keys = ApiKeys::from_csv("alice:key-a, bob : key-b ,plain-key", false).unwrap();
+        assert_eq!(keys.identify("key-a"), Some("alice"));
+        assert_eq!(keys.identify("key-b"), Some("bob"));
+        assert_eq!(keys.identify("plain-key"), Some("operator-3"));
+        assert_eq!(keys.identify("alice:key-a"), None);
+        assert_eq!(keys.identify("alice"), None);
+        assert_eq!(keys.identify(""), None);
+        assert_eq!(keys.operator_names(), ["alice", "bob", "operator-3"]);
+    }
+
+    #[test]
+    fn unnamed_keys_are_numbered_by_position_ignoring_blanks() {
+        let keys = ApiKeys::from_csv(",first,, second", false).unwrap();
+        assert_eq!(keys.identify("first"), Some("operator-1"));
+        assert_eq!(keys.identify("second"), Some("operator-2"));
+    }
+
+    #[test]
+    fn a_colon_only_names_a_key_when_the_prefix_is_a_valid_name() {
+        assert_eq!(split_key_entry("ops-1:secret"), (Some("ops-1"), "secret"));
+        assert_eq!(
+            split_key_entry(" bad name:secret"),
+            (None, "bad name:secret")
+        );
+        assert_eq!(split_key_entry(":secret"), (None, ":secret"));
+        assert_eq!(split_key_entry("name:"), (None, "name:"));
+        assert_eq!(split_key_entry("abc"), (None, "abc"));
+        // Only the first colon splits; the key may contain more.
+        assert_eq!(split_key_entry("ci:a:b"), (Some("ci"), "a:b"));
+    }
+
+    #[test]
+    fn duplicate_keys_are_rejected() {
+        assert!(ApiKeys::from_csv("a:k1,b:k1", false).is_err());
+        assert!(ApiKeys::from_csv("k1,k1", false).is_err());
+    }
+
+    #[test]
+    fn one_operator_may_hold_two_keys_while_rotating() {
+        let keys = ApiKeys::from_csv("alice:old-key,alice:new-key,bob:b-key", false).unwrap();
+        assert_eq!(keys.identify("old-key"), Some("alice"));
+        assert_eq!(keys.identify("new-key"), Some("alice"));
+        assert_eq!(keys.operator_names(), ["alice", "bob"]);
+    }
+
+    #[test]
+    fn operator_names_are_restricted() {
+        assert!(is_valid_operator_name("alice"));
+        assert!(is_valid_operator_name("ci.deploy_2-x"));
+        assert!(!is_valid_operator_name(""));
+        assert!(!is_valid_operator_name("-alice"));
+        assert!(!is_valid_operator_name("al ice"));
+        assert!(!is_valid_operator_name("al\nice"));
+        assert!(!is_valid_operator_name(
+            &"a".repeat(MAX_OPERATOR_NAME_LEN + 1)
+        ));
+    }
+
+    #[test]
+    fn production_rules_apply_to_the_key_not_the_name() {
+        let strong = "k".repeat(40);
+        assert!(ApiKeys::from_csv(&format!("alice:{strong}"), true).is_ok());
+        assert!(ApiKeys::from_csv("a-long-operator-name-here-xxxxxxxx:short", true).is_err());
     }
 
     #[test]

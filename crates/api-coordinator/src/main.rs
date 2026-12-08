@@ -12,6 +12,9 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(environment = ?config.environment, "starting api-coordinator");
     if config.operator_keys.is_empty() {
         tracing::warn!("OPERATOR_API_KEYS is empty: POST /alerts will reject every request");
+    } else {
+        let operators = config.operator_keys.operator_names().join(", ");
+        tracing::info!(%operators, "operator keys loaded");
     }
     if config.rate_limits.disabled {
         tracing::warn!("rate limiting is DISABLED (RATE_LIMIT_DISABLED=true)");

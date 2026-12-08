@@ -8,7 +8,9 @@ use uuid::Uuid;
 use validator::Validate;
 
 use crate::errors::ApiError;
+use crate::extractors::operator_auth::Operator;
 use crate::services::alert_dispatch_service::AlertDetails;
+use crate::services::audit_service::AuditAction;
 use crate::AppState;
 use domain::AppError;
 
@@ -32,6 +34,7 @@ pub struct DispatchAlertRequest {
 /// 207 when some failed (see `failed_shards`).
 pub async fn dispatch_alert(
     State(state): State<AppState>,
+    operator: Operator,
     Json(payload): Json<DispatchAlertRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     payload
@@ -50,11 +53,20 @@ pub async fn dispatch_alert(
         )
         .await?;
 
-    let status = if result.is_partial() {
-        StatusCode::MULTI_STATUS
+    let (status, outcome) = if result.is_partial() {
+        (StatusCode::MULTI_STATUS, "partial")
     } else {
-        StatusCode::OK
+        (StatusCode::OK, "ok")
     };
+    state
+        .audit
+        .record(
+            &operator,
+            AuditAction::AlertDispatch,
+            &result.alert_id,
+            outcome,
+        )
+        .await;
 
     Ok((status, Json(result)))
 }

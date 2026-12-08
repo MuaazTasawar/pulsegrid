@@ -55,3 +55,7 @@ path = "resilience_test.rs"
 [[test]]
 name = "outage_test"
 path = "outage_test.rs"
+
+[[test]]
+name = "audit_test"
+path = "audit_test.rs"

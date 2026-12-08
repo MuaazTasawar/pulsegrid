@@ -23,7 +23,7 @@ use config::{JwtConfig, RateLimits};
 use metrics::Metrics;
 use services::alert_dispatch_service::{AlertDispatchService, JetStreamPublisher};
 use services::device_service::{DeviceService, DeviceServiceParts};
-use services::retention_service::RetentionService;
+use services::retention_service::{RetentionDays, RetentionService};
 use services::telemetry_service::TelemetryService;
 use tokio::task::JoinHandle;
 
@@ -33,6 +33,7 @@ pub struct AppState {
     pub alert_dispatch_service: AlertDispatchService,
     pub retention: RetentionService,
     pub telemetry: TelemetryService,
+    pub audit: services::audit_service::AuditService,
     pub device_repo: infra::DeviceRepository,
     pub shard_registry: infra::ShardRegistry,
     pub revocation_store: infra::RevocationStore,
@@ -142,11 +143,16 @@ pub async fn build_state(config: &Config) -> Result<AppState, AppError> {
         Arc::new(JetStreamPublisher::new(nats.clone())),
         metrics.clone(),
     );
+    let audit = infra::AuditRepository::new(pool.clone());
     let retention = RetentionService::new(
         device_repo.clone(),
         alert_repo,
-        config.device_retention_days,
-        config.alert_retention_days,
+        audit.clone(),
+        RetentionDays {
+            devices: config.device_retention_days,
+            alerts: config.alert_retention_days,
+            audit: config.audit_retention_days,
+        },
         metrics.clone(),
     );
 
@@ -155,6 +161,7 @@ pub async fn build_state(config: &Config) -> Result<AppState, AppError> {
         alert_dispatch_service,
         retention,
         telemetry: TelemetryService::new(),
+        audit: services::audit_service::AuditService::new(audit, metrics.clone()),
         device_repo,
         shard_registry,
         revocation_store,

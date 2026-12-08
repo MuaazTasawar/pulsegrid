@@ -73,7 +73,7 @@ and one **test crate**:
 
 | Crate | Role |
 |---|---|
-| `integration-tests` (`tests/`) | 39 integration and end-to-end tests that start real Postgres, Redis and NATS with `testcontainers`, and, for the end-to-end ones, run the real coordinator and worker in-process. |
+| `integration-tests` (`tests/`) | 41 integration and end-to-end tests that start real Postgres, Redis and NATS with `testcontainers`, and, for the end-to-end ones, run the real coordinator and worker in-process. |
 
 ---
 
@@ -592,7 +592,7 @@ Routing cost depends on **rings**, which depends on **radius / cell size**, not 
 - **Request IDs.** Middleware reads or generates `x-request-id`, echoes it on the response and puts it on the access-log line.
 - **Graceful shutdown** on Ctrl+C / SIGTERM; the server is created with `ConnectInfo<SocketAddr>` so the rate limiter can see client IPs.
 - **Startup order.** load config → connect Postgres and **run migrations** → connect NATS and **ensure the alert stream** → build the Redis pool → build the services → start background tasks (retention sweep, telemetry feed) → serve. It fails fast if a dependency is unreachable.
-- **Retention.** A sweep every `RETENTION_SWEEP_INTERVAL_MINUTES` deletes devices that have been inactive longer than `DEVICE_RETENTION_DAYS` and alerts older than `ALERT_RETENTION_DAYS` (their audit rows go with them).
+- **Retention.** A sweep every `RETENTION_SWEEP_INTERVAL_MINUTES` deletes devices that have been inactive longer than `DEVICE_RETENTION_DAYS` alerts older than `ALERT_RETENTION_DAYS` (their delivery rows go with them) and operator audit entries older than `AUDIT_RETENTION_DAYS`.
 - **Telemetry feed.** One background task subscribes to `telemetry.delivery` and re-broadcasts each report in-process, so any number of dashboards can follow along without each one touching NATS. A dashboard that reads too slowly only loses its own events.
 
 #### Dispatch behavior (`AlertDispatchService::dispatch`)
@@ -681,12 +681,23 @@ erDiagram
         timestamptz published_at
         int devices_in_shard
     }
+    OPERATOR_ACTIONS {
+        bigserial id PK
+        timestamptz at
+        varchar operator "name tied to the API key"
+        varchar action "alert.dispatch / device.revoke / device.delete"
+        text target "alert id or device id"
+        varchar outcome "ok / partial"
+        text request_id "X-Request-Id of the call"
+    }
     ALERTS ||--o{ ALERT_DELIVERIES : "published to"
 ```
 
-**Indexes:** `devices(shard_prefix)`, `devices(geohash)`, `alert_deliveries(alert_id)` (see `migrations/` for the full definition).
+**Indexes:** `devices(shard_prefix)`, `devices(geohash)`, `alert_deliveries(alert_id)`, `operator_actions(at)`, `operator_actions(operator, at)`, `operator_actions(target)` (see `migrations/` for the full definition).
 
-**`alert_deliveries` is the audit trail.** One row per shard an alert was *successfully published to*, written idempotently, with the device count at publish time. A statement like "this alert hit N shards covering M devices" should be computed by aggregating this table, not by trusting in-memory state. Shards that failed to publish get **no** row. Deleting an alert (retention) cascades to its rows.
+**`alert_deliveries` is the delivery record.** One row per shard an alert was *successfully published to*, written idempotently, with the device count at publish time. A statement like "this alert hit N shards covering M devices" should be computed by aggregating this table, not by trusting in-memory state. Shards that failed to publish get **no** row. Deleting an alert (retention) cascades to its rows.
+
+**`operator_actions` records who did what.** Every privileged change made through the API (dispatching an alert, revoking a device, deleting a device) gets a row naming the operator whose key was used, the target, the outcome and the request id, which links the row to that request's log lines. Only changes that happened are recorded: a refused key or a failed call (for example `404`) leaves no row. The row is written after the change; if that write fails, the change stands, the full record goes to the log at `ERROR` and `pulsegrid_audit_write_failures_total` is incremented. Rows older than `AUDIT_RETENTION_DAYS` are deleted by the retention sweep. Read it with [`GET /admin/audit`](#137-admin-endpoints).
 
 **Revocations are stored twice.** Redis holds the revocation list that every device request checks, because that check must be fast. `devices.revoked_at` is the durable record: every device endpoint reads the device row anyway and refuses a revoked one, so a revoked device stays locked out even if Redis loses its data (covered by `outage_test`).
 
@@ -735,7 +746,7 @@ All configuration is via environment variables (a `.env` file is loaded with `do
 | `JWT_PRIVATE_KEY_PATH`, `JWT_PUBLIC_KEY_PATH` | coordinator | ❌ | unset | Use **Ed25519** instead of HS256: the coordinator signs with the private key and verifies with the public one. Set both or neither. |
 | `DEVICE_TOKEN_TTL_HOURS` | coordinator | ❌ | `720` | Device token lifetime (30 days). |
 | `WS_TICKET_TTL_SECS` | coordinator | ❌ | `30` | How long a WebSocket ticket stays valid (it is also single use). |
-| `OPERATOR_API_KEYS` | both | ❌ | empty | Comma-separated operator keys, sent as `X-API-Key` (32+ characters in production). **Empty means every privileged call is refused.** |
+| `OPERATOR_API_KEYS` | both | ❌ | empty | Comma-separated operator keys, sent as `X-API-Key` (32+ characters in production). Name each one as `name:key` (`alice:<key>,bob:<key>`); the name is what the audit trail and the logs record. A key without a name is called `operator-N` (its position in the list). The same name twice gives one operator two keys, for rotation. **Empty means every privileged call is refused.** |
 | `COORDINATOR_PORT` | coordinator | ❌ | `8080` | HTTP listen port (`.env.example` sets `8090`). |
 | `LOG_FORMAT` | both | ❌ | `pretty` | `pretty` or `json` (one JSON object per line). |
 | `RATE_LIMIT_REGISTER_PER_SEC` / `_BURST` | coordinator | ❌ | `5` / `10` in `.env.example` | Registration limit: requests **per second** per client IP, plus a burst allowance. |
@@ -744,7 +755,8 @@ All configuration is via environment variables (a `.env` file is loaded with `do
 | `RATE_LIMIT_DISABLED` | both | ❌ | `false` | `true` turns the rate limits off (**load testing only**). |
 | `TRUST_PROXY_HEADERS` | both | ❌ | `false` | Take the client IP from `X-Forwarded-For` (only behind a proxy you control). |
 | `DEVICE_RETENTION_DAYS` | coordinator | ❌ | `90` | Devices inactive for longer are deleted by the sweep. |
-| `ALERT_RETENTION_DAYS` | coordinator | ❌ | `365` | Alerts (and their audit rows) older than this are deleted. |
+| `ALERT_RETENTION_DAYS` | coordinator | ❌ | `365` | Alerts (and their delivery rows) older than this are deleted. |
+| `AUDIT_RETENTION_DAYS` | coordinator | ❌ | `730` | Operator audit entries (`operator_actions`) older than this are deleted. |
 | `RETENTION_SWEEP_INTERVAL_MINUTES` | coordinator | ❌ | `60` | How often the sweep runs. |
 | `ALERT_STREAM_MAX_AGE_SECS` | both | ❌ | `3600` | How long alerts stay in the JetStream stream, i.e. how far back a device can be replayed. |
 | `FANOUT_WORKER_PORT` | worker | ❌ | `8081` | HTTP/WS listen port. |
@@ -957,6 +969,7 @@ All JSON errors from the coordinator have the shape `{"error": "<message>"}`. "O
 | `GET /alerts`, `GET /alerts/{id}` | operator | Recent alerts; one alert with its delivery details |
 | `POST /admin/devices/{id}/revoke` | operator | Block a device and close its socket |
 | `DELETE /admin/devices/{id}` | operator | Deregister any device |
+| `GET /admin/audit` | operator | Who did what: the audit trail of privileged actions |
 | `GET /dashboard`, `/dashboard/app.js`, `/dashboard/app.css` | none | The dashboard page and its assets |
 | `GET /dashboard/stream` | operator | Server-Sent Events of delivery reports |
 | `GET /dashboard/devices` | operator | Registered devices inside a circle |
@@ -1079,6 +1092,16 @@ Operator only. `GET /alerts?limit=N` lists the newest alerts first (default 20, 
 |---|---|
 | `POST /admin/devices/{id}/revoke` | The device's token stops working **at once** (`ws-ticket` answers `401`), and any open socket is sent `{"type":"revoked"}` and closed. The device record stays. `204` on success. |
 | `DELETE /admin/devices/{id}` | Deregisters the device. `204` on success, `404` if unknown. |
+| `GET /admin/audit` | The audit trail, newest first. Optional filters `operator`, `action` (`alert.dispatch`, `device.revoke`, `device.delete`) and `target` (an alert or device id); `limit` (default 50, at most 200) and `before` (the smallest `id` of the previous page) for paging. An unknown action or an invalid operator name is a `400`. |
+
+Every successful `POST /alerts`, revoke and delete is recorded with the name of the operator whose key was used:
+
+```json
+[{"id":42,"at":"2026-12-08T10:15:02.511Z","operator":"alice","action":"alert.dispatch",
+  "target":"6f1c...","outcome":"ok","request_id":"7d3e..."}]
+```
+
+`outcome` is `partial` for an alert that answered `207`. Send your own `X-Request-Id` to find the entry again easily.
 
 ### 13.8 Dashboard endpoints
 
@@ -1146,7 +1169,8 @@ Operator only. Returns the `instance_id` of the worker holding that device's soc
 | **Device token** | Signed by the coordinator at registration, lifetime `DEVICE_TOKEN_TTL_HOURS` (default 30 days), `sub` = device UUID. **HS256** with `JWT_SECRET` by default; **Ed25519** with a key pair if `JWT_PRIVATE_KEY_PATH` / `JWT_PUBLIC_KEY_PATH` are set. |
 | **One-time WebSocket tickets** | A token is never put in a URL. The device trades it over HTTP for a ticket bound to that device, valid for 30 s and usable once; the worker consumes it atomically. A ticket for device A cannot open a socket as device B (`403`). |
 | **Server-side location** | The worker takes the device's shard and position from the coordinator's Redis record, not from the client. A client cannot claim another shard to receive its alerts. |
-| **Operator API keys** | `X-API-Key` on `POST /alerts`, `GET /alerts*`, `/admin/*` (coordinator and the worker's `/admin/presence`) and the dashboard's stream and device list. Keys are compared in constant time. With no keys configured, every privileged call is refused. |
+| **Operator API keys** | `X-API-Key` on `POST /alerts`, `GET /alerts*`, `/admin/*` (coordinator and the worker's `/admin/presence`) and the dashboard's stream and device list. Each key belongs to a named operator (`name:key`). Every key is compared in constant time and the comparison never stops early, so timing reveals neither whether a key matched nor which one. With no keys configured, every privileged call is refused. |
+| **Audit trail** | Alert dispatches, revocations and deletions are recorded with the operator's name, the target and the request id (`GET /admin/audit`), and the operator's name is on every log line of the request. |
 | **Revocation** | An operator can revoke a device: its token stops working at once, and a connected socket is told, then closed. The revocation is kept in Postgres as well as Redis, so it survives Redis losing its data. |
 | **Rate limiting** | Per client IP, per-second token buckets with a burst allowance, on registration, location updates, alert dispatch and operator reads; a separate limit on WebSocket connects. The rate limiter is the outer layer on operator routes, so key guessing is throttled. |
 | **Production mode** | `PULSEGRID_ENV=production` refuses to start with weak, short or placeholder secrets and operator keys. |
@@ -1161,7 +1185,7 @@ Operator only. Returns the `instance_id` of the worker holding that device's soc
 These are real and worth knowing before any production use:
 
 1. **TLS only with the production overlay.** Local defaults are plain `http://` and `ws://`. `docker-compose.prod.yml` puts Caddy in front of both services with automatic Let's Encrypt certificates and sets `WORKER_PUBLIC_URL` to a `wss://` address; see [`deploy/PRODUCTION.md`](deploy/PRODUCTION.md). A deployment without that overlay must terminate TLS some other way.
-2. **Operator keys are shared static secrets.** There is no per-person identity, no audit of who sent which alert, and no rotation tooling beyond editing the environment and restarting.
+2. **Operator keys are static secrets in the environment.** Each key has an operator name and every change is audited, but the names are only as trustworthy as whoever hands out the keys: there is no login, no single sign-on, no roles (every operator may do everything) and no expiry. Rotating a key means adding the new one under the same name, restarting, moving clients over, removing the old one and restarting again. Reads (`GET /alerts`, the dashboard) are not audited.
 3. **Registration is open** (rate limited only). Anyone who can reach the coordinator can register devices.
 4. **HS256 is the default** and its secret is shared by whatever signs and verifies. Only the coordinator uses it today, but compromise of that secret allows forging tokens. Ed25519 is available.
 5. **The dashboard shows real device positions** to anyone holding an operator key (capped at 500 per request), and loads Leaflet from cdnjs and tiles from OpenStreetMap.
@@ -1216,7 +1240,8 @@ Structured `tracing` logs, controlled by `RUST_LOG` (default `info`); `LOG_FORMA
 | worker | `replayed missed alerts` | `device_id`, `replayed` |
 | worker | `closing a silent connection`, `connection refused` | `device_id`, reason |
 | worker | `starting fanout-worker`, `shard leases acquired`, `shard leases released` | `instance_id`, `shards`, `url`, `ttl_secs` |
-| coordinator | one access-log line per request at `INFO` | `method`, `path`, `request_id`, `latency`, `status` |
+| coordinator | one access-log line per request at `INFO` | `method`, `path`, `request_id`, `operator` (operator endpoints), `latency`, `status` |
+| coordinator | `operator action` (and `operator action NOT written to the audit trail` at `ERROR`) | `operator`, `action`, `target`, `outcome` |
 | coordinator | `subscribed to delivery telemetry`, `retention sweep` | |
 | both | warnings for degraded dependencies (presence, cursor writes, slow database pool) | error details |
 
@@ -1224,7 +1249,7 @@ The coordinator adds an `x-request-id` header (generated or passed through) to e
 
 ### 16.2 Metrics (Prometheus text format)
 
-Both binaries serve `/metrics`. The worker exposes the live connection gauge plus counters for connects, refused connects by reason, acknowledgements and replay activity; the coordinator exposes HTTP request metrics, dispatch metrics and admin counters. Metrics are intentionally hand-rolled (no metrics crate) to keep the dependency surface small; the exact names are in `crates/*/src/metrics.rs`.
+Both binaries serve `/metrics`. The worker exposes the live connection gauge plus counters for connects, refused connects by reason, acknowledgements and replay activity; the coordinator exposes HTTP request metrics, dispatch metrics, admin counters and audit counters (`pulsegrid_audit_entries_written_total`, `pulsegrid_audit_write_failures_total`, which should stay at zero). Metrics are intentionally hand-rolled (no metrics crate) to keep the dependency surface small; the exact names are in `crates/*/src/metrics.rs`.
 
 ### 16.3 Health
 
@@ -1240,17 +1265,18 @@ Both binaries serve `/metrics`. The worker exposes the live connection gauge plu
 
 | Layer | Where | What it covers |
 |---|---|---|
-| **Unit** | inside each crate (the coordinator has 36, the worker 30, plus `domain` and `infra`) | Routing geometry, config validation, rate limiting, request ids, replay cursor logic (batching, future and older acknowledgements), connection registry and backpressure, control-message handling, the dashboard's content policy and limits, dispatch failure isolation and timing |
+| **Unit** | inside each crate (the coordinator has 47, the worker 34, `domain` 43, `infra` 8) | Routing geometry, config validation, rate limiting, request ids, replay cursor logic (batching, future and older acknowledgements), connection registry and backpressure, control-message handling, the dashboard's content policy and limits, dispatch failure isolation and timing |
 | **Integration** | `tests/alert_dispatch_test.rs`, `tests/db_lifecycle_test.rs` (7 tests) | A real Postgres via `testcontainers`: the routing claim (a device's shard is among its alert's targets), circle queries including across the antimeridian and agreement with the Rust geometry, retention purge and cascades, idempotent audit rows |
 | **Integration** | `tests/redis_nats_test.rs` (15 tests) | Real Redis and NATS with JetStream: exclusive, refreshable, expiring shard leases; single-use tickets; revocation; delivery counters; forward-only ack cursors; durable publish and replay since a timestamp, clock-skew handling, limits and shard isolation; control and telemetry messages |
 | **End to end** | `tests/e2e_fanout_test.rs` (4 tests) | The real coordinator and worker: an alert reaches the device inside the circle and not one 6.7 km away in the same shard; delivery reports reach `/dashboard/stream`; `/dashboard/devices` lists the right devices; the page is served |
 | **End to end** | `tests/replay_test.rs` (3 tests) | Acknowledge A, close cleanly (the worker answers the close handshake), miss B, reconnect and get exactly B; a new device is sent the recent alerts of its area; and not alerts for other places |
-| **End to end** | `tests/security_test.rs` (4 tests) | Every operator endpoint (including both dashboard ones) refuses a missing or wrong key; device endpoints refuse missing or forged tokens; a ticket works once and only for its own device; revoking a device tells it, closes its socket and blocks new tickets |
+| **End to end** | `tests/audit_test.rs` (2 tests) | Two operators dispatch, revoke and delete: each action is recorded with the right operator, target, outcome and request id, newest first; filters and paging work; refused keys and failed calls leave no entry; the trail needs a key and rejects bad filters |
+| **End to end** | `tests/security_test.rs` (4 tests) | Every operator endpoint (including both dashboard ones and the audit trail) refuses a missing or wrong key; device endpoints refuse missing or forged tokens; a ticket works once and only for its own device; revoking a device tells it, closes its socket and blocks new tickets |
 | **End to end** | `tests/resilience_test.rs` (2 tests) | The worker stops and a new one starts on another port: an alert sent in between is replayed; with no worker a device is told there is no address, and gets one again when a worker returns |
 | **End to end** | `tests/outage_test.rs` (4 tests) | Postgres, Redis and NATS are each stopped and started again at the same address: requests fail fast with the right status, `/ready` names the dependency, what does not need it keeps working (live delivery without Redis, open sockets without Postgres or NATS), and everything recovers without a restart; a revoked device stays revoked after Redis is flushed |
 | **Manual / live** | `scripts/smoke.ps1`, `scripts/replay-smoke.ps1`, the dashboard | The same paths against live processes |
 
-**39 integration and end-to-end tests** in total. The end-to-end tests share a harness (`tests/common/mod.rs`): `Stack::start()` starts a fresh Postgres, Redis and NATS (JetStream) with `testcontainers`, then the real coordinator and worker in the test process on random ports, and gives the test helpers for registering devices, getting tickets, opening sockets, sending alerts and reading Server-Sent Events. Each test gets its own world, so tests cannot interfere; at most two stacks run at the same time so that a laptop is not asked to start fifteen containers at once.
+**41 integration and end-to-end tests** in total. The end-to-end tests share a harness (`tests/common/mod.rs`): `Stack::start()` starts a fresh Postgres, Redis and NATS (JetStream) with `testcontainers`, then the real coordinator and worker in the test process on random ports, and gives the test helpers for registering devices, getting tickets, opening sockets, sending alerts and reading Server-Sent Events. Each test gets its own world, so tests cannot interfere; at most two stacks run at the same time so that a laptop is not asked to start fifteen containers at once.
 
 ```powershell
 cargo test --workspace --exclude integration-tests          # unit tests, no Docker
@@ -1420,7 +1446,7 @@ These are listed so no one mistakes the system for something it isn't.
 6. **No exactly-once guarantee** ([§15](#15-reliability--failure-behavior)).
 7. **`total_devices_notified` in the dispatch response is a Postgres count** of registered devices, not a count of live deliveries ([§13.5](#135-post-alerts)). Use the telemetry or `GET /alerts/{id}` for live numbers.
 8. **After a worker crash, tickets name the dead worker until its lease expires** (default 30 s).
-9. **Operator keys are shared static secrets**, with no per-person identity or audit trail, and registration is open (rate limited only).
+9. **Operator identity is a name tied to a static key** ([§14.2](#142-what-is-not-covered)): changes are audited per operator, but there is no login, no roles and no expiry, and registration is open (rate limited only).
 10. **TLS comes only from the production overlay** (Caddy, [`deploy/PRODUCTION.md`](deploy/PRODUCTION.md)), and Postgres, Redis and NATS are single instances in Compose, including in production.
 11. **The dashboard shows real device positions** to anyone with an operator key (capped at 500 per request) and needs internet access for Leaflet and map tiles.
 
@@ -1449,12 +1475,13 @@ These are listed so no one mistakes the system for something it isn't.
 - [x] Multi-worker benchmark harness (on one host)
 - [x] Repeated benchmark runs with a summary of the spread (median, min, max, std dev)
 - [x] Outage tests for Postgres, Redis and NATS; revocations that survive Redis losing its data
+- [x] Named operator keys, key rotation without a gap, and an audit trail of who dispatched, revoked or deleted what
 - [x] Live map dashboard with per-shard delivery reports
 - [x] Exact shard routing (distance from the center to the nearest point of each cell)
 - [x] TLS termination for a single-server deployment (Caddy with automatic certificates), with Prometheus, Alertmanager and backups
 
 **Next**
-- [ ] Per-operator identities, key rotation and an audit trail of who sent which alert
+- [ ] Operator roles (read-only versus dispatch), key expiry, and single sign-on for the dashboard
 - [ ] Kubernetes / Helm manifests; worker autoscaling by connection count
 - [ ] Benchmarks at higher device counts, and on separate hosts
 - [ ] High-availability setups for Postgres, Redis and NATS
@@ -1469,7 +1496,7 @@ These are listed so no one mistakes the system for something it isn't.
 | Language | **Rust** (pinned by `rust-toolchain.toml`) | Memory safety, no GC pauses, strong concurrency story |
 | Async runtime | **tokio** | De facto standard; the rest of the stack builds on it |
 | Web / WebSocket / SSE | **Axum 0.8** | HTTP, WebSocket and Server-Sent Events in one framework, tower middleware ecosystem |
-| Database | **PostgreSQL 16 via sqlx 0.9** | Durable device registry and audit trail; embedded migrations; SQL circle queries |
+| Database | **PostgreSQL 16 via sqlx 0.9** | Durable device registry, delivery records and operator audit trail; embedded migrations; SQL circle queries |
 | Cache / coordination | **Redis 7 via deadpool-redis** | Shard leases, one-time tickets, device locations, revocations, presence, replay cursors |
 | Messaging | **NATS 2 with JetStream (async-nats)** | Low-latency live fanout plus a durable, replayable alert stream; subject hierarchy maps onto geohash prefixes |
 | Geospatial | **`geohash` crate + custom BFS/haversine** | The routing logic itself is the novel part |

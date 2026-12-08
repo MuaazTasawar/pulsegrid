@@ -23,6 +23,9 @@ pub struct Metrics {
     pub admin_revocations: Arc<Counter>,
     pub retention_devices_deleted: Arc<Counter>,
     pub retention_alerts_deleted: Arc<Counter>,
+    pub retention_audit_deleted: Arc<Counter>,
+    pub audit_entries_written: Arc<Counter>,
+    pub audit_write_failures: Arc<Counter>,
 }
 
 impl Metrics {
@@ -91,6 +94,18 @@ impl Metrics {
             retention_alerts_deleted: registry.counter(
                 "pulsegrid_retention_alerts_deleted_total",
                 "Old alerts removed by the retention sweep.",
+            ),
+            retention_audit_deleted: registry.counter(
+                "pulsegrid_retention_audit_entries_deleted_total",
+                "Old operator audit entries removed by the retention sweep.",
+            ),
+            audit_entries_written: registry.counter(
+                "pulsegrid_audit_entries_written_total",
+                "Operator actions written to the audit trail.",
+            ),
+            audit_write_failures: registry.counter(
+                "pulsegrid_audit_write_failures_total",
+                "Operator actions that succeeded but could not be written to the audit trail.",
             ),
             registry,
         })

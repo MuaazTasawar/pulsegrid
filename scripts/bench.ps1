@@ -72,6 +72,7 @@ if (-not (Test-Path $dockerEnv)) { Fail ".env.docker not found. Run .\scripts\ge
 $keyLine = Get-Content $dockerEnv | Where-Object { $_ -match '^\s*OPERATOR_API_KEYS\s*=' } | Select-Object -First 1
 if (-not $keyLine) { Fail "OPERATOR_API_KEYS is not set in .env.docker. Run .\scripts\gen-secrets.ps1 -Docker." }
 $operatorKey = (($keyLine -replace '^\s*OPERATOR_API_KEYS\s*=\s*', '') -split ',')[0].Trim().Trim('"').Trim("'")
+$operatorKey = $operatorKey -replace '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}:(?=.)', ''  # entries may be name:key; only the key is sent
 if (-not $operatorKey) { Fail "OPERATOR_API_KEYS in .env.docker is empty." }
 
 if (-not $UseRunningStack) {

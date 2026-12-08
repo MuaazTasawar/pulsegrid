@@ -29,7 +29,14 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use uuid::Uuid;
 
+/// The key of the operator `alice`, used by every helper here.
 pub const OPERATOR_KEY: &str = "e2e-operator-key";
+/// A second operator, `bob`, for tests about who did what.
+pub const SECOND_OPERATOR_KEY: &str = "e2e-operator-key-bob";
+/// `OPERATOR_API_KEYS` for both services: named keys.
+fn operator_keys() -> String {
+    format!("alice:{OPERATOR_KEY},bob:{SECOND_OPERATOR_KEY}")
+}
 pub const SHARD_PREFIXES: &str = "tkrt,tkrw,tkrs,tkrv";
 
 static STACK_SLOTS: Semaphore = Semaphore::const_new(2);
@@ -331,7 +338,7 @@ async fn spawn_coordinator(database_url: &str, redis_url: &str, nats_url: &str) 
         ("REDIS_URL", redis_url.to_owned()),
         ("NATS_URL", nats_url.to_owned()),
         ("JWT_SECRET", "e2e-jwt-secret-only-for-tests".to_owned()),
-        ("OPERATOR_API_KEYS", OPERATOR_KEY.to_owned()),
+        ("OPERATOR_API_KEYS", operator_keys()),
         ("RATE_LIMIT_DISABLED", "true".to_owned()),
         ("COORDINATOR_PORT", addr.port().to_string()),
     ]);
@@ -368,7 +375,7 @@ async fn spawn_worker(redis_url: &str, nats_url: &str) -> Worker {
         ("FANOUT_WORKER_SHARD_PREFIXES", SHARD_PREFIXES.to_owned()),
         ("FANOUT_WORKER_PORT", addr.port().to_string()),
         ("WORKER_PUBLIC_URL", ws_url.clone()),
-        ("OPERATOR_API_KEYS", OPERATOR_KEY.to_owned()),
+        ("OPERATOR_API_KEYS", operator_keys()),
         ("RATE_LIMIT_DISABLED", "true".to_owned()),
     ]);
     let config =
