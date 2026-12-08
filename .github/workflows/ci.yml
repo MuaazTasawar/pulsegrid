@@ -68,6 +68,10 @@ jobs:
     name: Fuzzing (one minute per target)
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # The prebuilt cargo-fuzz is a static musl binary and builds for its own
+    # target unless told otherwise; AddressSanitizer needs glibc.
+    env:
+      FUZZ_TARGET: x86_64-unknown-linux-gnu
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # cargo-fuzz needs nightly. The date is pinned so a nightly regression
@@ -82,7 +86,7 @@ jobs:
         with:
           tool: cargo-fuzz
       - name: Build the fuzz targets
-        run: cargo +nightly-2026-09-01 fuzz build -O
+        run: cargo +nightly-2026-09-01 fuzz build -O --target "$FUZZ_TARGET"
       # Each target starts from its committed seeds (fuzz/seeds/<target>).
       # A crash fails the job and leaves the input in fuzz/artifacts.
       - name: Run every target for 60 seconds
@@ -90,7 +94,7 @@ jobs:
           for target in $(cargo +nightly-2026-09-01 fuzz list); do
             echo "::group::$target"
             mkdir -p "fuzz/corpus/$target"
-            cargo +nightly-2026-09-01 fuzz run -O "$target" \
+            cargo +nightly-2026-09-01 fuzz run -O --target "$FUZZ_TARGET" "$target" \
               "fuzz/corpus/$target" "fuzz/seeds/$target" \
               -- -max_total_time=60 -max_len=4096
             echo "::endgroup::"
