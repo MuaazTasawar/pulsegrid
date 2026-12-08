@@ -410,7 +410,9 @@ pulsegrid/
 │   ├── gen-secrets.ps1          # creates or updates .env with real secrets
 │   ├── smoke.ps1                # register -> ticket -> socket -> alert -> delivery
 │   ├── replay-smoke.ps1         # acknowledge, go offline, miss an alert, get only that one
-│   ├── bench.ps1                # two-worker benchmark harness
+│   ├── bench.ps1                # two-worker benchmark harness (one run)
+│   ├── bench-repeat.ps1         # the same benchmark N times in a row
+│   ├── bench-summary.ps1        # median, min, max and std dev across saved runs
 │   └── fixtures/                # example request bodies for manual curl calls
 ├── bench-results/                # saved benchmark results (JSON, with machine details)
 ├── tests/                        # integration-tests crate (testcontainers)
@@ -909,7 +911,19 @@ Start the coordinator with `RATE_LIMIT_DISABLED=true`, otherwise registration is
 .\scripts\bench.ps1 -Devices 500 -Alerts 30
 ```
 
-It starts `docker-compose.scale.yml` (the coordinator and two workers, each limited to one CPU, on disjoint shards), waits until all three are ready, runs `loadgen` in release mode, prints the result and saves it under `bench-results\` together with your CPU and memory. Stop natively running coordinator and worker processes first; ports and shard leases would clash. The default center sits on the border of two shards, so about half the devices connect to each worker. Results and their caveats are in [§18](#18-load-testing--results).
+It starts `docker-compose.scale.yml` (the coordinator and two workers, each limited to one CPU, on disjoint shards), waits until all three are ready, runs `loadgen` in release mode, prints the result and saves it under `bench-results\` together with the settings, the commit and your CPU and memory. Stop natively running coordinator and worker processes first; ports and shard leases would clash. The default center sits on the border of two shards, so about half the devices connect to each worker. Results and their caveats are in [§18](#18-load-testing--results).
+
+One run cannot tell a stable result from a lucky one. To measure the spread, run the same benchmark several times:
+
+```powershell
+.\scripts\bench-repeat.ps1 -Runs 5 -Devices 500 -Alerts 30
+```
+
+It saves every run under `bench-results\series-<timestamp>\`, restarts the coordinator and workers between runs (`-NoRestart` keeps them warm), and ends with a summary of each measure across the runs: median, minimum, maximum and standard deviation. The summary is also written to `summary.json` and to `summary.md`, a table that can be pasted into this README. Any saved results can be summarised later:
+
+```powershell
+.\scripts\bench-summary.ps1 -Path bench-results\series-20261208-101500
+```
 
 ### 12.8 Run the tests
 
@@ -1243,7 +1257,7 @@ $env:PULSEGRID_TEST_LOG='1'; cargo test -p integration-tests --test replay_test 
 
 ## 18. Load Testing & Results
 
-> **Read this with the caveats.** All numbers below come from **one run on one Windows machine** where the load generator, Docker, the databases and the desktop shared the same CPUs. They show that the system works at this load. They are not a capacity figure.
+> **Read this with the caveats.** All numbers below come from **one Windows machine** where the load generator, Docker, the databases and the desktop shared the same CPUs. They show that the system works at this load. They are not a capacity figure, and the table in §18.3 is a single run; §18.4 shows how much single runs vary.
 
 ### 18.1 Methodology
 
@@ -1267,9 +1281,25 @@ $env:PULSEGRID_TEST_LOG='1'; cargo test -p integration-tests --test replay_test 
 
 Frames reach the devices before the HTTP response returns, which is why delivery latency is lower than the `POST` time. The delivery tail follows the `POST /alerts` tail, which points at the coordinator path rather than the workers: the worker logs show fan-out to 50 sockets taking about 0.1 to 0.9 ms per shard. That reading comes from the logs; no separate experiment isolated it.
 
-### 18.4 What this does not show
+### 18.4 Run-to-run variance
 
-- **Capacity.** One load level, one run. No repeats, so no estimate of run-to-run variance.
+Single runs on this machine vary a lot, mostly in the tail. Five runs at this load (500 devices, 30 alerts every 500 ms), saved between 1 and 21 November 2026, gave:
+
+| Measure | Median | Min | Max |
+|---|---|---|---|
+| Delivery p50 (ms) | 28.8 | 27.5 | 41.6 |
+| Delivery p99 (ms) | 124.9 | 104.8 | 400.9 |
+| `POST /alerts` p50 (ms) | 46.0 | 38.8 | 88.9 |
+
+The median is stable within a few milliseconds; p99 differs by almost four times between the best and the worst run. These five runs measured different commits, and in two of them 57 and 64 of the 500 devices failed to connect, so they show the size of the noise, not a result. The table in §18.3 is the run from 1 November.
+
+For a result that can be quoted with its spread, use `scripts\bench-repeat.ps1` ([§12.7](#127-run-the-two-worker-benchmark)): every run in a series measures the same commit with the same settings, each run is saved with both, and the summary warns when runs are not comparable (different settings, commits or machines, or uncommitted changes). Each run reports its own percentiles; percentiles cannot be merged across runs, so the summary reports how each one varies between runs.
+
+The devices registered by earlier runs stay in Postgres. They are not connected, so they receive nothing, but the dispatch path counts the devices in each targeted shard, and that count grows by `-Devices` with every run.
+
+### 18.5 What this does not show
+
+- **Capacity.** One load level on one machine. Repeated runs show the variance at that level; they do not show where the system stops keeping up.
 - **Higher device counts.** Earlier versions of this README listed results up to 5,000 devices; they described a previous design (token in the URL, no replay) and are not repeated. To extend the measurement: `.\scripts\bench.ps1 -Devices 1500 -IntervalMs 250`.
 - **Separate hosts.** The load generator and the services shared one machine.
 - **Real networks, TLS, or failure of Postgres, Redis and NATS.**
@@ -1371,7 +1401,7 @@ These are listed so no one mistakes the system for something it isn't.
 
 **Measurement and testing**
 
-1. **One benchmark run on one machine.** See [§18](#18-load-testing--results). Quote no number from this repository as a capacity claim.
+1. **Benchmarks come from one machine at one load level.** Single runs vary a lot in the tail; `scripts\bench-repeat.ps1` measures that spread ([§18.4](#184-run-to-run-variance)). Quote no number from this repository as a capacity claim.
 2. **No automated tests for TLS, real devices, multiple hosts, or failure of Postgres, Redis or NATS** beyond the worker-restart and timing cases in [§15](#15-reliability--failure-behavior).
 3. **The CI workflow, including the Docker build, only proves what it runs.** It is configured in `.github/workflows/ci.yml`; check the Actions tab for the current result.
 
@@ -1389,7 +1419,7 @@ These are listed so no one mistakes the system for something it isn't.
 **Operations**
 
 12. **The compose app services read `.env.docker`, not `.env`.** Create it with `.\scripts\gen-secrets.ps1 -Docker` ([§12.5](#125-run-everything-in-docker)). Its secrets differ from `.env`, so a host-run process and a container do not accept each other's tokens.
-13. **Registering many devices at once is slow on a dev machine** (database pool contention, [§18.4](#184-what-this-does-not-show)).
+13. **Registering many devices at once is slow on a dev machine** (database pool contention, [§18.5](#185-what-this-does-not-show)).
 14. **The Docker build is a full release compile** and takes many minutes without a warm BuildKit cache.
 15. **The Rust version is pinned** (`rust-toolchain.toml`, CI, Dockerfile). Upgrading is a deliberate change: bump all three, fix whatever the new lints report, commit.
 
@@ -1409,6 +1439,7 @@ These are listed so no one mistakes the system for something it isn't.
 - [x] Readiness probes; data retention
 - [x] Redis and NATS testcontainers; automated end-to-end tests in CI
 - [x] Multi-worker benchmark harness (on one host)
+- [x] Repeated benchmark runs with a summary of the spread (median, min, max, std dev)
 - [x] Live map dashboard with per-shard delivery reports
 - [x] Exact shard routing (distance from the center to the nearest point of each cell)
 - [x] TLS termination for a single-server deployment (Caddy with automatic certificates), with Prometheus, Alertmanager and backups
@@ -1416,7 +1447,7 @@ These are listed so no one mistakes the system for something it isn't.
 **Next**
 - [ ] Per-operator identities, key rotation and an audit trail of who sent which alert
 - [ ] Kubernetes / Helm manifests; worker autoscaling by connection count
-- [ ] Benchmarks at higher device counts with repeated runs, and on separate hosts
+- [ ] Benchmarks at higher device counts, and on separate hosts
 - [ ] Failure tests for Postgres, Redis and NATS outages; high-availability setups for all three
 - [ ] Richer metrics and alerting rules (per-shard delivered and dropped, dispatch latency histograms)
 

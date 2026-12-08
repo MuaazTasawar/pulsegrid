@@ -16,6 +16,9 @@
   .\scripts\bench.ps1
   .\scripts\bench.ps1 -Devices 1000 -Alerts 50 -IntervalMs 300
   .\scripts\bench.ps1 -UseRunningStack        # stack already up, just run loadgen
+
+  One run says little about variance. For repeated runs with a spread
+  (median, min, max, standard deviation) use .\scripts\bench-repeat.ps1.
 #>
 [CmdletBinding()]
 param(
@@ -32,7 +35,11 @@ param(
     [string]$Coordinator = "http://localhost:8090",
     [switch]$UseRunningStack,
     [switch]$NoBuild,
-    [switch]$KeepUp
+    [switch]$KeepUp,
+    # Where to save the result. Default: bench-results\bench-<timestamp>.json
+    [string]$OutFile,
+    # Skip `cargo build` of loadgen (bench-repeat.ps1 builds it once).
+    [switch]$NoLoadgenBuild
 )
 
 $ErrorActionPreference = 'Stop'
@@ -81,9 +88,11 @@ Wait-Ready "$Coordinator/ready" 180
 Wait-Ready "http://localhost:8081/ready" 180
 Wait-Ready "http://localhost:8082/ready" 180
 
-Step "building loadgen (release)"
-& cargo build --release -p loadgen
-if ($LASTEXITCODE -ne 0) { Fail "cargo build failed" }
+if (-not $NoLoadgenBuild) {
+    Step "building loadgen (release)"
+    & cargo build --release -p loadgen
+    if ($LASTEXITCODE -ne 0) { Fail "cargo build failed" }
+}
 
 Step "running loadgen: $Devices devices, $Alerts measured alerts every $IntervalMs ms"
 $lines = & (Join-Path $root 'target\release\loadgen.exe') `
@@ -124,11 +133,40 @@ Write-Host ("rate:        {0:N0} deliveries/s over {1:N1} s (offered load, not a
 Write-Host ("delivery ms: p50 {0:N2}  p90 {1:N2}  p99 {2:N2}  p99.9 {3:N2}  max {4:N2}" -f $delivery.p50, $delivery.p90, $delivery.p99, $delivery.p99_9, $delivery.max)
 Write-Host ("POST ms:     p50 {0:N2}  p90 {1:N2}  p99 {2:N2}" -f $post.p50, $post.p90, $post.p99)
 
-$outDir = Join-Path $root 'bench-results'
-New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-$file = Join-Path $outDir ("bench-{0}.json" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+if ($OutFile) {
+    $file = $OutFile
+    if (-not [System.IO.Path]::IsPathRooted($file)) { $file = Join-Path $root $file }
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $file) | Out-Null
+} else {
+    $outDir = Join-Path $root 'bench-results'
+    New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+    $file = Join-Path $outDir ("bench-{0}.json" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+}
+
+# Which code was measured: the commit, and whether the tree had local changes.
+$commit = $null
+$dirty = $null
+try {
+    $commit = (& git rev-parse --short HEAD 2>$null)
+    if ($LASTEXITCODE -eq 0 -and $commit) {
+        $dirty = [bool](& git status --porcelain --untracked-files=no 2>$null)
+    } else { $commit = $null }
+} catch { $commit = $null }
+
 $saved = [ordered]@{
     taken_at = (Get-Date).ToString('o')
+    commit   = $commit
+    dirty    = $dirty
+    params   = [ordered]@{
+        devices       = $Devices
+        alerts        = $Alerts
+        warmup_alerts = $WarmupAlerts
+        interval_ms   = $IntervalMs
+        spread_meters = $SpreadMeters
+        radius_meters = $RadiusMeters
+        lat           = $Lat
+        lon           = $Lon
+    }
     machine  = $machine
     result   = $result
 }
