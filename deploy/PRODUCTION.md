@@ -309,6 +309,8 @@ $COMPOSE exec alertmanager amtool alert add TestAlert severity=warning \
 | BackupMissing, BackupFailing | critical | No verified dump for 1.5 intervals, or every attempt for 30 minutes failed. |
 | OffsiteBackupMissing | critical | Off-server copies are enabled but the last successful one is over 1.5 intervals old. |
 | BackupServiceDown | critical | The backup container cannot be reached, so nothing is being backed up. |
+| OperatorKeyExpiringSoon | warning | Every key of one operator expires within 14 days. Add a new key under the same name and move the operator to it. |
+| OperatorKeysExpired | warning | Every key of one operator has expired, so their requests are refused. Give them a new key or remove the name. |
 | HostDiskSpaceLow, HostDiskFillingUp | warning | Under 15% of the server's disk is free, or at the current rate it will be full within a day. |
 | HostDiskSpaceCritical | critical | Under 5% free: Postgres, the backups and the logs are about to fail. Free space now. |
 | HostDiskMetricsMissing | warning | node-exporter answers but reports no filesystem at `/` or `/var/lib`, so the disk space alerts have no data. Look at the mountpoints it reports and adjust the selector in `alerts.yml`. |

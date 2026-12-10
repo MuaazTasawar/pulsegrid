@@ -28,7 +28,7 @@ In scope:
 
 Out of scope:
 
-- the limitations already documented in [Security](docs/security.md#what-is-not-covered), such as open registration or the lack of roles, unless you find a way to go beyond what is described there;
+- the limitations already documented in [Security](docs/security.md#what-is-not-covered), such as open registration or the lack of single sign-on, unless you find a way to go beyond what is described there;
 - denial of service by sheer volume against a deployment without the rate limits;
 - vulnerabilities in dependencies that do not affect PulseGrid (report those upstream).
 

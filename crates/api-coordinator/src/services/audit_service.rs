@@ -12,13 +12,16 @@ pub enum AuditAction {
     AlertDispatch,
     DeviceRevoke,
     DeviceDelete,
+    /// A known operator was refused: an expired key, or a role too low.
+    AccessDenied,
 }
 
 impl AuditAction {
-    pub const ALL: [AuditAction; 3] = [
+    pub const ALL: [AuditAction; 4] = [
         AuditAction::AlertDispatch,
         AuditAction::DeviceRevoke,
         AuditAction::DeviceDelete,
+        AuditAction::AccessDenied,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -26,6 +29,7 @@ impl AuditAction {
             AuditAction::AlertDispatch => "alert.dispatch",
             AuditAction::DeviceRevoke => "device.revoke",
             AuditAction::DeviceDelete => "device.delete",
+            AuditAction::AccessDenied => "access.denied",
         }
     }
 
@@ -46,7 +50,8 @@ impl AuditService {
         Self { repo, metrics }
     }
 
-    /// Records an action that has already happened. The action is never
+    /// Records an action that has already happened (or a refusal).
+    /// `outcome` is `ok`, `partial`, `expired` or `forbidden`. The action is never
     /// undone because the record could not be written: the change is real,
     /// so the caller still gets its answer. Instead the failure is logged at
     /// ERROR with every detail (so the log still has the record) and counted
@@ -60,6 +65,7 @@ impl AuditService {
     ) {
         let entry = NewOperatorAction {
             operator: &operator.name,
+            role: Some(operator.role.as_str()),
             action: action.as_str(),
             target,
             outcome,
@@ -70,6 +76,7 @@ impl AuditService {
                 self.metrics.audit_entries_written.inc();
                 tracing::info!(
                     operator = %operator.name,
+                    role = %operator.role,
                     action = action.as_str(),
                     target,
                     outcome,
@@ -80,6 +87,7 @@ impl AuditService {
                 self.metrics.audit_write_failures.inc();
                 tracing::error!(
                     operator = %operator.name,
+                    role = %operator.role,
                     action = action.as_str(),
                     target,
                     outcome,

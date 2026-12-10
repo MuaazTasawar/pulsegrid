@@ -18,10 +18,12 @@
       <input id="key" type="password" autocomplete="off" spellcheck="false">
       <button id="connect" type="button">Connect</button>
       <p id="status" class="muted">not connected</p>
+      <p id="identity" class="muted"></p>
     </section>
 
     <section>
       <h2>Send an alert</h2>
+      <p id="send-note" class="muted" hidden>Your key has the viewer role, which may watch but not send. Sending needs a dispatcher or admin key.</p>
       <p class="muted">Click the map to place the centre: <span id="center">24.86070, 67.00110</span></p>
 
       <label for="radius">Radius: <span id="radius-label">5.0 km</span></label>

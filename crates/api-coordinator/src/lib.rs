@@ -45,6 +45,18 @@ pub struct AppState {
     pub metrics: Arc<Metrics>,
 }
 
+impl AppState {
+    /// The operator check for a group of routes: keys, the least role the
+    /// routes need, and the audit trail for refusals.
+    pub fn operator_gate(
+        &self,
+        required: domain::OperatorRole,
+    ) -> extractors::operator_auth::OperatorGate {
+        extractors::operator_auth::OperatorGate::new(self.operator_keys.clone(), required)
+            .with_audit(self.audit.clone())
+    }
+}
+
 impl FromRef<AppState> for ApiKeys {
     fn from_ref(state: &AppState) -> ApiKeys {
         state.operator_keys.clone()
@@ -143,6 +155,7 @@ pub async fn build_state(config: &Config) -> Result<AppState, AppError> {
         Arc::new(JetStreamPublisher::new(nats.clone())),
         metrics.clone(),
     );
+    metrics.set_operator_key_lockouts(&config.operator_keys);
     let audit = infra::AuditRepository::new(pool.clone());
     let retention = RetentionService::new(
         device_repo.clone(),

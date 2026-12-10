@@ -2,7 +2,7 @@
 
 [← All decisions](README.md)
 
-**Status:** Accepted
+**Status:** Accepted; extended by [0010](0010-operator-roles-and-key-expiry.md), which adds roles and expiry
 
 ## Context
 

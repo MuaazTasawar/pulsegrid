@@ -7,8 +7,8 @@ pub mod protocol;
 
 pub use alert::{Alert, AlertId, AlertSeverity};
 pub use auth::{
-    issue_token, new_ws_ticket, validate_secret_strength, verify_token, ApiKeys, Claims,
-    TokenSigner, TokenVerifier,
+    issue_token, new_ws_ticket, validate_secret_strength, verify_token, ApiKeys, Claims, KeyMatch,
+    OperatorRole, TokenSigner, TokenVerifier,
 };
 pub use device::{Device, DeviceId, Location};
 pub use errors::AppError;

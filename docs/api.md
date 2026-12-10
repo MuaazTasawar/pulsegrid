@@ -17,7 +17,7 @@ Every HTTP and WebSocket endpoint of the coordinator and the worker.
 - [GET /admin/presence/{device_id} (worker)](#get-adminpresencedevice_id-worker)
 
 Base URLs (defaults): coordinator `http://localhost:8090`, worker `http://localhost:8081`.
-All JSON errors from the coordinator have the shape `{"error": "<message>"}`. "Operator" means the `X-API-Key` header must hold one of `OPERATOR_API_KEYS`; "device" means `Authorization: Bearer <token>`.
+All JSON errors from the coordinator have the shape `{"error": "<message>"}`. "Operator" means the `X-API-Key` header must hold one of `OPERATOR_API_KEYS` that has not expired, with at least the role named in brackets (viewer < dispatcher < admin; a key without a role is an admin); "device" means `Authorization: Bearer <token>`. A missing, unknown or expired key gets `401`; a valid key whose role is too low gets `403`.
 
 | Method and path | Auth | Purpose |
 |---|---|---|
@@ -25,17 +25,18 @@ All JSON errors from the coordinator have the shape `{"error": "<message>"}`. "O
 | `POST /devices/ws-ticket` | device | Get a one-time WebSocket ticket and the worker's URL |
 | `PUT /devices/location` | device | Update the device's position |
 | `DELETE /devices/me` | device | Deregister the device |
-| `POST /alerts` | operator | Dispatch an alert |
-| `GET /alerts`, `GET /alerts/{id}` | operator | Recent alerts; one alert with its delivery details |
-| `POST /admin/devices/{id}/revoke` | operator | Block a device and close its socket |
-| `DELETE /admin/devices/{id}` | operator | Deregister any device |
-| `GET /admin/audit` | operator | Who did what: the audit trail of privileged actions |
+| `POST /alerts` | operator (dispatcher) | Dispatch an alert |
+| `GET /alerts`, `GET /alerts/{id}` | operator (viewer) | Recent alerts; one alert with its delivery details |
+| `POST /admin/devices/{id}/revoke` | operator (admin) | Block a device and close its socket |
+| `DELETE /admin/devices/{id}` | operator (admin) | Deregister any device |
+| `GET /admin/audit` | operator (admin) | Who did what: the audit trail of privileged actions |
 | `GET /dashboard`, `/dashboard/app.js`, `/dashboard/app.css` | none | The dashboard page and its assets |
-| `GET /dashboard/stream` | operator | Server-Sent Events of delivery reports |
-| `GET /dashboard/devices` | operator | Registered devices inside a circle |
+| `GET /dashboard/stream` | operator (viewer) | Server-Sent Events of delivery reports |
+| `GET /dashboard/devices` | operator (viewer) | Registered devices inside a circle |
+| `GET /dashboard/whoami` | operator (viewer) | The key's operator, role and expiry |
 | `GET /health`, `/ready`, `/metrics` | none | Operational endpoints (both binaries) |
 | `GET /connect/{device_id}` (worker) | ticket | WebSocket upgrade |
-| `GET /admin/presence/{device_id}` (worker) | operator | Which worker holds a device's socket |
+| `GET /admin/presence/{device_id}` (worker) | operator (viewer) | Which worker holds a device's socket |
 
 ## `POST /devices/register`
 
@@ -152,24 +153,25 @@ Operator only. `GET /alerts?limit=N` lists the newest alerts first (default 20, 
 |---|---|
 | `POST /admin/devices/{id}/revoke` | The device's token stops working **at once** (`ws-ticket` answers `401`), and any open socket is sent `{"type":"revoked"}` and closed. The device record stays. `204` on success. |
 | `DELETE /admin/devices/{id}` | Deregisters the device. `204` on success, `404` if unknown. |
-| `GET /admin/audit` | The audit trail, newest first. Optional filters `operator`, `action` (`alert.dispatch`, `device.revoke`, `device.delete`) and `target` (an alert or device id); `limit` (default 50, at most 200) and `before` (the smallest `id` of the previous page) for paging. An unknown action or an invalid operator name is a `400`. |
+| `GET /admin/audit` | The audit trail, newest first. Optional filters `operator`, `action` (`alert.dispatch`, `device.revoke`, `device.delete`, `access.denied`) and `target` (an alert or device id); `limit` (default 50, at most 200) and `before` (the smallest `id` of the previous page) for paging. An unknown action or an invalid operator name is a `400`. |
 
-Every successful `POST /alerts`, revoke and delete is recorded with the name of the operator whose key was used:
+Every successful `POST /alerts`, revoke and delete is recorded with the name and role of the operator whose key was used. So is every request of a known operator that was refused, as `access.denied` with the method and path as the target and `expired` or `forbidden` as the outcome. A request with an unknown key names no one and is not recorded.
 
 ```json
-[{"id":42,"at":"2026-12-08T10:15:02.511Z","operator":"alice","action":"alert.dispatch",
+[{"id":42,"at":"2026-12-08T10:15:02.511Z","operator":"alice","role":"dispatcher","action":"alert.dispatch",
   "target":"6f1c...","outcome":"ok","request_id":"7d3e..."}]
 ```
 
-`outcome` is `partial` for an alert that answered `207`. Send your own `X-Request-Id` to find the entry again easily.
+`outcome` is `partial` for an alert that answered `207`. `role` is empty for entries written before roles existed. Send your own `X-Request-Id` to find the entry again easily.
 
 ## Dashboard endpoints
 
 | Endpoint | Auth | Notes |
 |---|---|---|
 | `GET /dashboard`, `/dashboard/app.js`, `/dashboard/app.css` | none | Static, embedded in the binary; the page carries a strict Content-Security-Policy |
-| `GET /dashboard/stream` | operator | Server-Sent Events. One `delivery` event per shard per alert; a client that falls behind gets a `lagged` event with the number of events it missed |
-| `GET /dashboard/devices?lat=&lon=&radius_meters=` | operator | Registered devices inside the circle, **at most 500** (the `limit` parameter can only lower that) |
+| `GET /dashboard/stream` | operator (viewer) | Server-Sent Events. One `delivery` event per shard per alert; a client that falls behind gets a `lagged` event with the number of events it missed |
+| `GET /dashboard/devices?lat=&lon=&radius_meters=` | operator (viewer) | Registered devices inside the circle, **at most 500** (the `limit` parameter can only lower that) |
+| `GET /dashboard/whoami` | operator (viewer) | `{"operator":"dan","role":"dispatcher","expires_at":"2027-04-01T00:00:00Z"}` (`expires_at` is `null` for a key that never expires). The page shows it and turns off sending for a viewer. |
 
 ```jsonc
 // event: delivery   (data is one JSON object)
@@ -216,4 +218,4 @@ After the upgrade the worker first sends any replayed alerts as binary frames, t
 
 ## `GET /admin/presence/{device_id}` (worker)
 
-Operator only. Returns the `instance_id` of the worker holding that device's socket (`200`, plain text), or `404` `no presence record` if it is not connected or its heartbeat expired. `500` if Redis fails.
+Operator only (any role). Returns the `instance_id` of the worker holding that device's socket (`200`, plain text), or `404` `no presence record` if it is not connected or its heartbeat expired. `500` if Redis fails.

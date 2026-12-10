@@ -4,7 +4,9 @@ use std::time::Instant;
 use axum::extract::{MatchedPath, Request, State};
 use axum::middleware::Next;
 use axum::response::Response;
-use infra::metrics::{Counter, CounterVec, Family, Histogram, Registry, LATENCY_BUCKETS_SECONDS};
+use infra::metrics::{
+    Counter, CounterVec, Family, Gauge, Histogram, Registry, LATENCY_BUCKETS_SECONDS,
+};
 
 /// Buckets for the number of shards one alert targets.
 const SHARD_COUNT_BUCKETS: &[f64] = &[
@@ -37,6 +39,7 @@ pub struct Metrics {
     pub retention_audit_deleted: Arc<Counter>,
     pub audit_entries_written: Arc<Counter>,
     pub audit_write_failures: Arc<Counter>,
+    pub operator_key_lockout: Arc<Family<Gauge>>,
 }
 
 impl Metrics {
@@ -127,8 +130,22 @@ impl Metrics {
                 "pulsegrid_audit_write_failures_total",
                 "Operator actions that succeeded but could not be written to the audit trail.",
             ),
+            operator_key_lockout: registry.gauge_family(
+                "pulsegrid_operator_key_lockout_timestamp_seconds",
+                "When an operator's last key expires (Unix time). Operators with a key that never expires are not listed.",
+                &["operator"],
+            ),
             registry,
         })
+    }
+
+    /// Publishes when each operator's keys run out (see
+    /// [`domain::ApiKeys::lockout_times`]). The keys are fixed at startup, so
+    /// this is called once.
+    pub fn set_operator_key_lockouts(&self, keys: &domain::ApiKeys) {
+        for (name, at) in keys.lockout_times() {
+            self.operator_key_lockout.with(&[name]).set(at.timestamp());
+        }
     }
 
     pub fn render(&self) -> String {

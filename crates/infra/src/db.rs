@@ -588,6 +588,8 @@ impl TryFrom<AlertRow> for Alert {
 #[derive(Debug, Clone)]
 pub struct NewOperatorAction<'a> {
     pub operator: &'a str,
+    /// The role of the key that was used.
+    pub role: Option<&'a str>,
     pub action: &'a str,
     pub target: &'a str,
     pub outcome: &'a str,
@@ -600,6 +602,9 @@ pub struct OperatorAction {
     pub id: i64,
     pub at: DateTime<Utc>,
     pub operator: String,
+    /// The role of the key that was used; empty for entries written before
+    /// roles existed.
+    pub role: Option<String>,
     pub action: String,
     pub target: String,
     pub outcome: String,
@@ -631,11 +636,12 @@ impl AuditRepository {
     pub async fn record(&self, entry: &NewOperatorAction<'_>) -> Result<(), AppError> {
         sqlx::query(
             r#"
-            INSERT INTO operator_actions (operator, action, target, outcome, request_id)
-            VALUES ($1, $2, $3, $4, $5)
+            INSERT INTO operator_actions (operator, role, action, target, outcome, request_id)
+            VALUES ($1, $2, $3, $4, $5, $6)
             "#,
         )
         .bind(entry.operator)
+        .bind(entry.role)
         .bind(entry.action)
         .bind(entry.target)
         .bind(entry.outcome)
@@ -650,7 +656,7 @@ impl AuditRepository {
     pub async fn list(&self, filter: &AuditFilter) -> Result<Vec<OperatorAction>, AppError> {
         sqlx::query_as::<_, OperatorAction>(
             r#"
-            SELECT id, at, operator, action, target, outcome, request_id
+            SELECT id, at, operator, role, action, target, outcome, request_id
             FROM operator_actions
             WHERE ($1::TEXT IS NULL OR operator = $1)
               AND ($2::TEXT IS NULL OR action = $2)

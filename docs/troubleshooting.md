@@ -14,12 +14,15 @@ Common symptoms, their likely cause and the fix.
 | WebSocket connect returns **403** | The ticket belongs to a different device than the path id | Use the `device_id` and the ticket from the same device's token |
 | WebSocket connect returns **409** | The device's location is not known | Request a new ticket; if it persists, re-register the device |
 | WebSocket connect returns **421** | This worker does not lease the device's shard, or your `shard_prefix` hint is stale | Use the `ws_url` from a fresh ticket; drop the `shard_prefix` parameter |
-| `POST /alerts` returns **401** / **403** | Missing or wrong `X-API-Key` | Send one of the keys in `OPERATOR_API_KEYS`; if that list is empty, every privileged call is refused |
+| `POST /alerts` returns **401** | Missing, wrong or expired `X-API-Key` | Send one of the keys in `OPERATOR_API_KEYS`; if that list is empty, every privileged call is refused. The service logs an `ERROR` at startup for each expired key |
+| An operator call returns **403** `this needs the ... role` | The key's role is too low | Use a key with that role, or change the entry's `role=` and restart (viewer < dispatcher < admin) |
+| A service refuses to start: `OPERATOR_API_KEYS entry for ...` | A misspelt role or attribute, or a date not written `YYYY-MM-DD` | Fix the entry; only `role=` and `expires=` are allowed |
 | `POST /alerts` returns **207** | NATS unreachable or slow for some shards | Check `failed_shards`, NATS health, and the coordinator logs |
 | `429 Too Many Requests` | Per-IP rate limit | Slow down; for load tests start the coordinator with `RATE_LIMIT_DISABLED=true` |
 | `loadgen` fails to register or connect devices | Rate limits, or no worker for the shard | Disable the coordinator's rate limits for the test; check a worker is running |
 | Alert returns 200 but a device sees nothing | Device not connected, outside the circle, queue full (`dropped`), or connected to a shard that was not targeted | Check the worker log line `alert fanned out to shard` (`delivered`, `dropped`, `filtered_out`) or watch the dashboard |
-| Dashboard says "operator key was rejected" | Wrong key | Paste a key from `OPERATOR_API_KEYS` |
+| Dashboard says "operator key was rejected" | Wrong or expired key | Paste a current key from `OPERATOR_API_KEYS` |
+| Dashboard's Send button is greyed out | The key has the viewer role | Use a dispatcher or admin key to send |
 | Dashboard map is blank | No internet access for Leaflet or tiles | Check the browser console; the page needs cdnjs and OpenStreetMap |
 | Compose says it cannot find `.env.docker` | The container config was never created | Run `.\scripts\gen-secrets.ps1 -Docker` ([Run everything in Docker](../README.md#run-everything-in-docker)) |
 | Compose app services can't reach Postgres/Redis/NATS | `.env.docker` was edited to use `localhost` | Restore service names and container ports from `.env.docker.example` ([Run everything in Docker](../README.md#run-everything-in-docker)) |

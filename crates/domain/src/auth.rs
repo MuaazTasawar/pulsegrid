@@ -1,6 +1,6 @@
 use std::fmt;
 
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
 use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 use subtle::{ConditionallySelectable, ConstantTimeEq};
@@ -170,32 +170,168 @@ pub fn is_valid_operator_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
-/// Splits one `OPERATOR_API_KEYS` entry into its operator name and key.
-/// `alice:k3y` names the key; a plain `k3y` has no name. The part before the
-/// first `:` only counts as a name when it is a valid one, so a bare key
-/// that happens to contain `:` still works as before.
+/// Splits one `OPERATOR_API_KEYS` entry into its head and key. `alice:k3y`
+/// and `alice;role=viewer:k3y` have a head; a plain `k3y` has none. The part
+/// before the first `:` only counts as a head when it starts with a valid
+/// operator name, so a bare key that happens to contain `:` still works as
+/// before. The head is checked further by [`parse_key_head`].
 pub fn split_key_entry(entry: &str) -> (Option<&str>, &str) {
     let entry = entry.trim();
     match entry.split_once(':') {
-        Some((name, key)) if is_valid_operator_name(name.trim()) && !key.trim().is_empty() => {
-            (Some(name.trim()), key.trim())
+        Some((head, key))
+            if head_name(head).is_some_and(is_valid_operator_name) && !key.trim().is_empty() =>
+        {
+            (Some(head.trim()), key.trim())
         }
         _ => (None, entry),
     }
 }
 
+fn head_name(head: &str) -> Option<&str> {
+    head.split(';').next().map(str::trim)
+}
+
+/// What an operator key may do. Each role can do everything the roles
+/// before it can.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OperatorRole {
+    /// Reads: alerts, the dashboard stream and devices, worker presence.
+    Viewer,
+    /// Also dispatches alerts.
+    Dispatcher,
+    /// Also revokes and deletes devices and reads the audit trail.
+    Admin,
+}
+
+impl OperatorRole {
+    pub const ALL: [OperatorRole; 3] = [
+        OperatorRole::Viewer,
+        OperatorRole::Dispatcher,
+        OperatorRole::Admin,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OperatorRole::Viewer => "viewer",
+            OperatorRole::Dispatcher => "dispatcher",
+            OperatorRole::Admin => "admin",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|r| r.as_str() == s)
+    }
+
+    /// True when this role is at least `required`.
+    pub fn allows(self, required: OperatorRole) -> bool {
+        self >= required
+    }
+}
+
+impl fmt::Display for OperatorRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The parsed head of an `OPERATOR_API_KEYS` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyHead<'a> {
+    pub name: &'a str,
+    pub role: OperatorRole,
+    /// The key works until this instant (the end of the `expires` day, UTC).
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+/// Parses `name[;role=R][;expires=YYYY-MM-DD]`. A key without a role is an
+/// admin, which is what every key was before roles existed. A misspelt or
+/// unknown attribute is an error, never ignored: a typo must not quietly
+/// hand out more access than meant.
+pub fn parse_key_head(head: &str) -> Result<KeyHead<'_>, AppError> {
+    let mut parts = head.split(';').map(str::trim);
+    let name = parts.next().unwrap_or("");
+    if !is_valid_operator_name(name) {
+        return Err(AppError::Config(format!(
+            "OPERATOR_API_KEYS: {name:?} is not a valid operator name"
+        )));
+    }
+    let mut role = None;
+    let mut expires_at = None;
+    for part in parts {
+        let bad = |why: &str| {
+            AppError::Config(format!(
+                "OPERATOR_API_KEYS entry for {name:?}: {why} in {part:?}"
+            ))
+        };
+        let (attr, value) = part
+            .split_once('=')
+            .map(|(a, v)| (a.trim(), v.trim()))
+            .ok_or_else(|| bad("expected attr=value"))?;
+        match attr {
+            "role" => {
+                if role.is_some() {
+                    return Err(bad("role is given twice"));
+                }
+                role = Some(
+                    OperatorRole::parse(value)
+                        .ok_or_else(|| bad("the role must be viewer, dispatcher or admin"))?,
+                );
+            }
+            "expires" => {
+                if expires_at.is_some() {
+                    return Err(bad("expires is given twice"));
+                }
+                let day = NaiveDate::parse_from_str(value, "%Y-%m-%d")
+                    .map_err(|_| bad("expires must be a date, YYYY-MM-DD"))?;
+                let end = day
+                    .succ_opt()
+                    .and_then(|next| next.and_hms_opt(0, 0, 0))
+                    .ok_or_else(|| bad("the date is out of range"))?;
+                expires_at = Some(end.and_utc());
+            }
+            _ => return Err(bad("unknown attribute (expected role or expires)")),
+        }
+    }
+    Ok(KeyHead {
+        name,
+        role: role.unwrap_or(OperatorRole::Admin),
+        expires_at,
+    })
+}
+
 #[derive(Clone)]
 struct OperatorKey {
     name: String,
+    role: OperatorRole,
+    expires_at: Option<DateTime<Utc>>,
     secret: Vec<u8>,
 }
 
+/// The operator a presented key belongs to, with what the key allows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyMatch<'a> {
+    pub name: &'a str,
+    pub role: OperatorRole,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+impl KeyMatch<'_> {
+    /// True once the key's expiry has passed.
+    pub fn is_expired(&self, now: DateTime<Utc>) -> bool {
+        self.expires_at.is_some_and(|at| now >= at)
+    }
+}
+
 /// The operator API keys (sent as the `X-API-Key` header), each tied to an
-/// operator name so every privileged action can be attributed.
+/// operator name so every privileged action can be attributed, and to a
+/// role that limits what it may do.
 ///
-/// `OPERATOR_API_KEYS` is a comma-separated list of `name:key` entries. A
-/// key without a name is called `operator-N`, N being its position in the
-/// list (1-based), so existing configurations keep working.
+/// `OPERATOR_API_KEYS` is a comma-separated list of entries:
+/// `name[;role=viewer|dispatcher|admin][;expires=YYYY-MM-DD]:key`. A key
+/// without a name is called `operator-N`, N being its position in the list
+/// (1-based); a key without a role is an admin; a key without an expiry
+/// never expires. So configurations written before roles keep working.
 ///
 /// An empty set rejects everything: operator endpoints are closed unless a
 /// key is configured.
@@ -218,16 +354,31 @@ impl ApiKeys {
                 continue;
             }
             position += 1;
-            let (name, key) = split_key_entry(raw);
+            let (head, key) = split_key_entry(raw);
             validate_secret_strength("OPERATOR_API_KEYS entry", key, production)?;
-            let name = name.map_or_else(|| format!("operator-{position}"), str::to_owned);
+            let (name, role, expires_at) = match head {
+                Some(head) => {
+                    let head = parse_key_head(head)?;
+                    (head.name.to_owned(), head.role, head.expires_at)
+                }
+                None => (format!("operator-{position}"), OperatorRole::Admin, None),
+            };
             if keys.iter().any(|k| k.secret == key.as_bytes()) {
                 return Err(AppError::Config(format!(
                     "OPERATOR_API_KEYS gives operator {name:?} a key that is already in use"
                 )));
             }
+            if let Some(other) = keys.iter().find(|k| k.name == name && k.role != role) {
+                return Err(AppError::Config(format!(
+                    "OPERATOR_API_KEYS gives operator {name:?} two roles ({} and {role}); \
+                     a name has one role",
+                    other.role
+                )));
+            }
             keys.push(OperatorKey {
                 name,
+                role,
+                expires_at,
                 secret: key.as_bytes().to_vec(),
             });
         }
@@ -251,11 +402,46 @@ impl ApiKeys {
         names
     }
 
+    /// For each operator whose keys all expire, the last of those expiries:
+    /// the moment the operator is locked out unless a new key is added.
+    /// Operators holding a key that never expires are left out. Sorted by
+    /// name. While a key is being rotated the old key's expiry does not
+    /// count, because the newer one is later.
+    pub fn lockout_times(&self) -> Vec<(&str, DateTime<Utc>)> {
+        let mut out: Vec<(&str, DateTime<Utc>)> = Vec::new();
+        for name in self.operator_names() {
+            let mut latest = None;
+            let mut never = false;
+            for key in self.keys.iter().filter(|k| k.name == name) {
+                match key.expires_at {
+                    None => never = true,
+                    Some(at) => latest = latest.max(Some(at)),
+                }
+            }
+            if let (false, Some(at)) = (never, latest) {
+                out.push((name, at));
+            }
+        }
+        out
+    }
+
+    /// Every key that expires, with its operator, soonest first.
+    pub fn expiries(&self) -> Vec<(&str, DateTime<Utc>)> {
+        let mut out: Vec<(&str, DateTime<Utc>)> = self
+            .keys
+            .iter()
+            .filter_map(|k| k.expires_at.map(|at| (k.name.as_str(), at)))
+            .collect();
+        out.sort_by_key(|&(name, at)| (at, name));
+        out
+    }
+
     /// The operator a presented key belongs to. Every configured key is
     /// compared in constant time and the loop never exits early, so the
     /// response time does not reveal which key matched (or how many exist
-    /// before it).
-    pub fn identify(&self, presented: &str) -> Option<&str> {
+    /// before it). Expiry is not checked here: the caller decides what an
+    /// expired key gets (see [`KeyMatch::is_expired`]).
+    pub fn identify(&self, presented: &str) -> Option<KeyMatch<'_>> {
         let presented = presented.as_bytes();
         // 0 means "no match"; otherwise the 1-based index of the key.
         let mut found = 0u64;
@@ -265,13 +451,26 @@ impl ApiKeys {
         }
         match found {
             0 => None,
-            n => Some(self.keys[(n - 1) as usize].name.as_str()),
+            n => {
+                let key = &self.keys[(n - 1) as usize];
+                Some(KeyMatch {
+                    name: key.name.as_str(),
+                    role: key.role,
+                    expires_at: key.expires_at,
+                })
+            }
         }
     }
 
-    /// True when the presented key belongs to some operator.
+    /// True when the presented key belongs to some operator and has not
+    /// expired at `now`.
+    pub fn verify_at(&self, presented: &str, now: DateTime<Utc>) -> bool {
+        self.identify(presented).is_some_and(|m| !m.is_expired(now))
+    }
+
+    /// [`Self::verify_at`] the current time.
     pub fn verify(&self, presented: &str) -> bool {
-        self.identify(presented).is_some()
+        self.verify_at(presented, Utc::now())
     }
 }
 
@@ -413,20 +612,23 @@ mod tests {
     #[test]
     fn named_keys_identify_their_operator() {
         let keys = ApiKeys::from_csv("alice:key-a, bob : key-b ,plain-key", false).unwrap();
-        assert_eq!(keys.identify("key-a"), Some("alice"));
-        assert_eq!(keys.identify("key-b"), Some("bob"));
-        assert_eq!(keys.identify("plain-key"), Some("operator-3"));
-        assert_eq!(keys.identify("alice:key-a"), None);
-        assert_eq!(keys.identify("alice"), None);
-        assert_eq!(keys.identify(""), None);
+        assert_eq!(keys.identify("key-a").map(|m| m.name), Some("alice"));
+        assert_eq!(keys.identify("key-b").map(|m| m.name), Some("bob"));
+        assert_eq!(
+            keys.identify("plain-key").map(|m| m.name),
+            Some("operator-3")
+        );
+        assert_eq!(keys.identify("alice:key-a").map(|m| m.name), None);
+        assert_eq!(keys.identify("alice").map(|m| m.name), None);
+        assert_eq!(keys.identify("").map(|m| m.name), None);
         assert_eq!(keys.operator_names(), ["alice", "bob", "operator-3"]);
     }
 
     #[test]
     fn unnamed_keys_are_numbered_by_position_ignoring_blanks() {
         let keys = ApiKeys::from_csv(",first,, second", false).unwrap();
-        assert_eq!(keys.identify("first"), Some("operator-1"));
-        assert_eq!(keys.identify("second"), Some("operator-2"));
+        assert_eq!(keys.identify("first").map(|m| m.name), Some("operator-1"));
+        assert_eq!(keys.identify("second").map(|m| m.name), Some("operator-2"));
     }
 
     #[test]
@@ -452,8 +654,8 @@ mod tests {
     #[test]
     fn one_operator_may_hold_two_keys_while_rotating() {
         let keys = ApiKeys::from_csv("alice:old-key,alice:new-key,bob:b-key", false).unwrap();
-        assert_eq!(keys.identify("old-key"), Some("alice"));
-        assert_eq!(keys.identify("new-key"), Some("alice"));
+        assert_eq!(keys.identify("old-key").map(|m| m.name), Some("alice"));
+        assert_eq!(keys.identify("new-key").map(|m| m.name), Some("alice"));
         assert_eq!(keys.operator_names(), ["alice", "bob"]);
     }
 
@@ -475,6 +677,121 @@ mod tests {
         let strong = "k".repeat(40);
         assert!(ApiKeys::from_csv(&format!("alice:{strong}"), true).is_ok());
         assert!(ApiKeys::from_csv("a-long-operator-name-here-xxxxxxxx:short", true).is_err());
+    }
+
+    fn day(s: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    #[test]
+    fn heads_carry_a_role_and_an_expiry() {
+        let head = parse_key_head("alice;role=viewer;expires=2027-03-31").unwrap();
+        assert_eq!(head.name, "alice");
+        assert_eq!(head.role, OperatorRole::Viewer);
+        // Valid through the whole of that day, UTC.
+        assert_eq!(head.expires_at, Some(day("2027-04-01T00:00:00Z")));
+
+        let head = parse_key_head(" ci ; expires = 2027-01-01 ; role = dispatcher ").unwrap();
+        assert_eq!(head.name, "ci");
+        assert_eq!(head.role, OperatorRole::Dispatcher);
+
+        // No role means admin: what every key was before roles existed.
+        let head = parse_key_head("bob").unwrap();
+        assert_eq!((head.role, head.expires_at), (OperatorRole::Admin, None));
+    }
+
+    #[test]
+    fn bad_heads_are_errors_not_bare_keys() {
+        for head in [
+            "alice;role=veiwer",
+            "alice;role=",
+            "alice;role=admin;role=viewer",
+            "alice;expires=2027-13-01",
+            "alice;expires=31/03/2027",
+            "alice;expires=2027-01-01;expires=2027-02-01",
+            "alice;colour=blue",
+            "alice;viewer",
+            "alice;",
+        ] {
+            assert!(
+                matches!(parse_key_head(head), Err(AppError::Config(_))),
+                "{head:?} was accepted"
+            );
+            // ...and the whole list is refused, rather than the entry being
+            // read as a bare admin key.
+            assert!(ApiKeys::from_csv(&format!("{head}:a-secret"), false).is_err());
+        }
+    }
+
+    #[test]
+    fn roles_are_ordered() {
+        use OperatorRole::*;
+        assert!(Admin.allows(Dispatcher) && Admin.allows(Viewer) && Admin.allows(Admin));
+        assert!(Dispatcher.allows(Viewer) && !Dispatcher.allows(Admin));
+        assert!(!Viewer.allows(Dispatcher) && Viewer.allows(Viewer));
+        for role in OperatorRole::ALL {
+            assert_eq!(OperatorRole::parse(role.as_str()), Some(role));
+            assert_eq!(role.to_string(), role.as_str());
+        }
+        assert_eq!(OperatorRole::parse("Admin"), None);
+    }
+
+    #[test]
+    fn identify_reports_role_and_expiry() {
+        let keys = ApiKeys::from_csv(
+            "ana;role=viewer:k-view, dan;role=dispatcher;expires=2027-01-31:k-disp, old-key",
+            false,
+        )
+        .unwrap();
+        let m = keys.identify("k-view").unwrap();
+        assert_eq!(
+            (m.name, m.role, m.expires_at),
+            ("ana", OperatorRole::Viewer, None)
+        );
+        let m = keys.identify("k-disp").unwrap();
+        assert_eq!(m.role, OperatorRole::Dispatcher);
+        assert!(!m.is_expired(day("2027-01-31T23:59:59Z")));
+        assert!(m.is_expired(day("2027-02-01T00:00:00Z")));
+        let m = keys.identify("old-key").unwrap();
+        assert_eq!((m.name, m.role), ("operator-3", OperatorRole::Admin));
+    }
+
+    #[test]
+    fn expired_keys_do_not_verify() {
+        let keys = ApiKeys::from_csv("ana;expires=2027-01-31:k1", false).unwrap();
+        assert!(keys.verify_at("k1", day("2027-01-31T12:00:00Z")));
+        assert!(!keys.verify_at("k1", day("2027-02-01T00:00:01Z")));
+    }
+
+    #[test]
+    fn one_name_has_one_role() {
+        assert!(ApiKeys::from_csv("ana;role=viewer:k1,ana;role=admin:k2", false).is_err());
+        assert!(ApiKeys::from_csv("ana;role=viewer:k1,ana;role=viewer:k2", false).is_ok());
+        // No role is admin, so it clashes with an explicit viewer too.
+        assert!(ApiKeys::from_csv("ana;role=viewer:k1,ana:k2", false).is_err());
+    }
+
+    #[test]
+    fn lockout_is_the_latest_expiry_of_an_operator() {
+        let keys = ApiKeys::from_csv(
+            "ana;expires=2027-01-31:a1, ana;expires=2027-06-30:a2,              bob;expires=2027-01-31:b1, bob:b2, carl:c1",
+            false,
+        )
+        .unwrap();
+        // bob and carl hold a key that never expires.
+        assert_eq!(keys.lockout_times(), [("ana", day("2027-07-01T00:00:00Z"))]);
+    }
+
+    #[test]
+    fn a_head_is_only_a_head_when_it_starts_with_a_name() {
+        assert_eq!(
+            split_key_entry("ana;role=viewer:k-1"),
+            (Some("ana;role=viewer"), "k-1")
+        );
+        assert_eq!(
+            split_key_entry(";role=viewer:k-1"),
+            (None, ";role=viewer:k-1")
+        );
     }
 
     #[test]

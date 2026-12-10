@@ -10,12 +10,7 @@ async fn main() -> anyhow::Result<()> {
     install_crypto_provider();
 
     tracing::info!(environment = ?config.environment, "starting api-coordinator");
-    if config.operator_keys.is_empty() {
-        tracing::warn!("OPERATOR_API_KEYS is empty: POST /alerts will reject every request");
-    } else {
-        let operators = config.operator_keys.operator_names().join(", ");
-        tracing::info!(%operators, "operator keys loaded");
-    }
+    infra::operator_keys::log_operator_keys(&config.operator_keys, "the operator endpoints");
     if config.rate_limits.disabled {
         tracing::warn!("rate limiting is DISABLED (RATE_LIMIT_DISABLED=true)");
     }

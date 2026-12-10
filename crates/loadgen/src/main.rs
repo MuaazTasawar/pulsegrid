@@ -119,17 +119,22 @@ fn new_hist() -> Result<Histogram<u64>> {
     Ok(Histogram::new_with_bounds(1, 120_000_000, 3)?)
 }
 
+/// The first key in an `OPERATOR_API_KEYS` value that may dispatch alerts.
+/// Entries may be `name[;role=...][;expires=...]:key`; only the key is sent,
+/// and viewer keys are skipped because they cannot send alerts.
 fn first_key(value: &str) -> Option<String> {
+    use domain::auth::{parse_key_head, split_key_entry};
+    use domain::OperatorRole;
     value
         .split(',')
-        .next()
-        // Entries may be `name:key`; only the key is sent.
-        .map(|k| {
-            domain::auth::split_key_entry(k.trim().trim_matches('"'))
-                .1
-                .to_owned()
+        .map(|entry| split_key_entry(entry.trim().trim_matches('"')))
+        .find(|(head, key)| {
+            !key.is_empty()
+                && head.is_none_or(|h| {
+                    parse_key_head(h).is_ok_and(|h| h.role.allows(OperatorRole::Dispatcher))
+                })
         })
-        .filter(|k| !k.is_empty())
+        .map(|(_, key)| key.to_owned())
 }
 
 fn find_operator_key(arg: Option<String>) -> Result<String> {
@@ -602,4 +607,22 @@ async fn main() -> Result<()> {
         bail!("no measured delivery arrived");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::first_key;
+
+    #[test]
+    fn the_first_key_that_may_dispatch_is_used() {
+        assert_eq!(first_key("plain").as_deref(), Some("plain"));
+        assert_eq!(first_key("ana:k-ana,bob:k-bob").as_deref(), Some("k-ana"));
+        assert_eq!(
+            first_key("ana;role=viewer:k-view, bob;role=dispatcher;expires=2027-01-01:k-disp")
+                .as_deref(),
+            Some("k-disp")
+        );
+        assert_eq!(first_key("ana;role=viewer:k-view"), None);
+        assert_eq!(first_key(""), None);
+    }
 }

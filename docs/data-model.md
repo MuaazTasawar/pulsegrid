@@ -42,9 +42,10 @@ erDiagram
         bigserial id PK
         timestamptz at
         varchar operator "name tied to the API key"
-        varchar action "alert.dispatch / device.revoke / device.delete"
-        text target "alert id or device id"
-        varchar outcome "ok / partial"
+        varchar role "viewer / dispatcher / admin"
+        varchar action "alert.dispatch / device.revoke / device.delete / access.denied"
+        text target "alert id, device id, or method and path"
+        varchar outcome "ok / partial / expired / forbidden"
         text request_id "X-Request-Id of the call"
     }
     ALERTS ||--o{ ALERT_DELIVERIES : "published to"
@@ -54,7 +55,7 @@ erDiagram
 
 **`alert_deliveries` is the delivery record.** One row per shard an alert was *successfully published to*, written idempotently, with the device count at publish time. A statement like "this alert hit N shards covering M devices" should be computed by aggregating this table, not by trusting in-memory state. Shards that failed to publish get **no** row. Deleting an alert (retention) cascades to its rows.
 
-**`operator_actions` records who did what.** Every privileged change made through the API (dispatching an alert, revoking a device, deleting a device) gets a row naming the operator whose key was used, the target, the outcome and the request id, which links the row to that request's log lines. Only changes that happened are recorded: a refused key or a failed call (for example `404`) leaves no row. The row is written after the change; if that write fails, the change stands, the full record goes to the log at `ERROR` and `pulsegrid_audit_write_failures_total` is incremented. Rows older than `AUDIT_RETENTION_DAYS` are deleted by the retention sweep. Read it with [`GET /admin/audit`](api.md#admin-endpoints).
+**`operator_actions` records who did what.** Every privileged change made through the API (dispatching an alert, revoking a device, deleting a device) gets a row naming the operator whose key was used, the target, the outcome and the request id, which links the row to that request's log lines. Only changes that happened are recorded, plus refusals of known operators: an expired key or a role too low gets an `access.denied` row whose target is the method and path. An unknown key or a failed call (for example `404`) leaves no row. The `role` column (migration 0005) is empty for rows written before roles existed. The row is written after the change; if that write fails, the change stands, the full record goes to the log at `ERROR` and `pulsegrid_audit_write_failures_total` is incremented. Rows older than `AUDIT_RETENTION_DAYS` are deleted by the retention sweep. Read it with [`GET /admin/audit`](api.md#admin-endpoints).
 
 **Revocations are stored twice.** Redis holds the revocation list that every device request checks, because that check must be fast. `devices.revoked_at` is the durable record: every device endpoint reads the device row anyway and refuses a revoked one, so a revoked device stays locked out even if Redis loses its data (covered by `outage_test`).
 

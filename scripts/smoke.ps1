@@ -32,8 +32,9 @@ $envFile = Join-Path $root '.env'
 if (-not (Test-Path $envFile)) { Fail ".env not found. Run .\scripts\gen-secrets.ps1 first." }
 $match = Select-String -Path $envFile -Pattern '^OPERATOR_API_KEYS=(.+)$' | Select-Object -First 1
 if (-not $match) { Fail "OPERATOR_API_KEYS is not set in .env. Run .\scripts\gen-secrets.ps1." }
-$operatorKey = ($match.Matches[0].Groups[1].Value -split ',')[0].Trim()
-$operatorKey = $operatorKey -replace '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}:(?=.)', ''  # entries may be name:key; only the key is sent
+# Viewer keys cannot send alerts, so the first key with another role is used.
+$operatorKey = $match.Matches[0].Groups[1].Value -split ',' | ForEach-Object { $_.Trim().Trim('"').Trim("'") } | Where-Object { $_ -and $_ -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,63};[^:]*role\s*=\s*viewer\b[^:]*:' } | Select-Object -First 1
+$operatorKey = "$operatorKey" -replace '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}(;[^:]*)?:(?=.)', ''  # entries may be name[;role=...][;expires=...]:key; only the key is sent
 
 $ws = $null
 $deviceAuth = $null

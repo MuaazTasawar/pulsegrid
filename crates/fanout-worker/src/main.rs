@@ -22,9 +22,7 @@ async fn main() -> anyhow::Result<()> {
         shards = ?config.owned_prefixes,
         "starting fanout-worker"
     );
-    if config.operator_keys.is_empty() {
-        tracing::warn!("OPERATOR_API_KEYS is empty: /admin endpoints will reject every request");
-    }
+    infra::operator_keys::log_operator_keys(&config.operator_keys, "the /admin endpoints");
     if config.rate_limit_disabled {
         tracing::warn!("rate limiting is DISABLED (RATE_LIMIT_DISABLED=true)");
     }

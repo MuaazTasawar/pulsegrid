@@ -56,7 +56,9 @@ Structured `tracing` logs, controlled by `RUST_LOG` (default `info`); `LOG_FORMA
 | worker | `closing a silent connection`, `connection refused` | `device_id`, reason |
 | worker | `starting fanout-worker`, `shard leases acquired`, `shard leases released` | `instance_id`, `shards`, `url`, `ttl_secs` |
 | coordinator | one access-log line per request at `INFO` | `method`, `path`, `request_id`, `operator` (operator endpoints), `latency`, `status` |
-| coordinator | `operator action` (and `operator action NOT written to the audit trail` at `ERROR`) | `operator`, `action`, `target`, `outcome` |
+| coordinator | `operator action` (and `operator action NOT written to the audit trail` at `ERROR`) | `operator`, `role`, `action`, `target`, `outcome` |
+| coordinator | `operator request refused` at `WARN` (expired key, or role too low) | `operator`, `role`, `required`, `target`, `outcome` |
+| both | `operator keys loaded`; at startup an `ERROR` per expired key and a `WARN` per key expiring within 14 days | `operators`, `operator`, `expired_at` / `expires_at` |
 | coordinator | `subscribed to delivery telemetry`, `retention sweep` | |
 | both | warnings for degraded dependencies (presence, cursor writes, slow database pool) | error details |
 
@@ -75,6 +77,7 @@ Both binaries serve `/metrics`. Metrics are hand-rolled (`crates/infra/src/metri
 | `pulsegrid_alerts_dispatched_total`, `pulsegrid_alerts_partial_total` | coordinator | counter | Alerts sent, and those that missed at least one shard |
 | `pulsegrid_alert_shards_published_total`, `pulsegrid_alert_shard_failures_total{shard}` | coordinator | counter | Shard publishes acknowledged, and failed ones by shard |
 | `pulsegrid_audit_entries_written_total`, `pulsegrid_audit_write_failures_total` | coordinator | counter | Audit trail writes; failures should stay at zero |
+| `pulsegrid_operator_key_lockout_timestamp_seconds{operator}` | coordinator | gauge | When an operator's last key expires (Unix time); operators with a key that never expires are not listed |
 | devices, tickets, revocations, retention | coordinator | counter | `pulsegrid_devices_registered_total`, `pulsegrid_ws_tickets_issued_total`, `pulsegrid_admin_revocations_total`, `pulsegrid_retention_*` |
 | `pulsegrid_ws_connections_current`, `pulsegrid_ws_connections_by_shard{shard}` | worker | gauge | Open WebSockets, in total and per shard |
 | `pulsegrid_ws_connects_total`, `pulsegrid_ws_rejects_total{reason}` | worker | counter | Accepted and refused connections |

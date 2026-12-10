@@ -33,9 +33,21 @@ use uuid::Uuid;
 pub const OPERATOR_KEY: &str = "e2e-operator-key";
 /// A second operator, `bob`, for tests about who did what.
 pub const SECOND_OPERATOR_KEY: &str = "e2e-operator-key-bob";
-/// `OPERATOR_API_KEYS` for both services: named keys.
+/// `vera`, who may only read.
+pub const VIEWER_KEY: &str = "e2e-viewer-key";
+/// `dan`, who may also send alerts.
+pub const DISPATCHER_KEY: &str = "e2e-dispatcher-key";
+/// `olga`, an admin whose key expired long ago.
+pub const EXPIRED_KEY: &str = "e2e-expired-key";
+/// `OPERATOR_API_KEYS` for both services: alice and bob have no role, so
+/// they are admins, as every key was before roles existed.
 fn operator_keys() -> String {
-    format!("alice:{OPERATOR_KEY},bob:{SECOND_OPERATOR_KEY}")
+    format!(
+        "alice:{OPERATOR_KEY},bob:{SECOND_OPERATOR_KEY},\
+         vera;role=viewer:{VIEWER_KEY},\
+         dan;role=dispatcher;expires=2999-12-31:{DISPATCHER_KEY},\
+         olga;role=admin;expires=2020-01-31:{EXPIRED_KEY}"
+    )
 }
 pub const SHARD_PREFIXES: &str = "tkrt,tkrw,tkrs,tkrv";
 

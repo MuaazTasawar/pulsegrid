@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{Stack, OPERATOR_KEY, SECOND_OPERATOR_KEY};
+use common::{Stack, EXPIRED_KEY, OPERATOR_KEY, SECOND_OPERATOR_KEY, VIEWER_KEY};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -196,4 +196,110 @@ async fn refused_and_failed_actions_leave_no_audit_entry() {
             .expect("request");
         assert_eq!(response.status().as_u16(), 400, "{query}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn known_operators_who_are_refused_are_recorded_with_their_role() {
+    let stack = Stack::start().await;
+    let device = stack.register(CENTER.0, CENTER.1).await;
+    let revoke_path = format!("/admin/devices/{}/revoke", device.id);
+
+    // vera may only read.
+    let status = admin_call(
+        &stack,
+        reqwest::Method::POST,
+        &revoke_path,
+        VIEWER_KEY,
+        "denied-1",
+    )
+    .await;
+    assert_eq!(status, 403);
+    // olga's key has expired.
+    let status = admin_call(
+        &stack,
+        reqwest::Method::GET,
+        "/admin/audit",
+        EXPIRED_KEY,
+        "denied-2",
+    )
+    .await;
+    assert_eq!(status, 401);
+    // A stranger is refused too, but there is no one to record.
+    let status = admin_call(
+        &stack,
+        reqwest::Method::GET,
+        "/admin/audit",
+        "not-a-key",
+        "denied-3",
+    )
+    .await;
+    assert_eq!(status, 401);
+    // alice (no role in her entry, so an admin) does the revoke.
+    let status = admin_call(
+        &stack,
+        reqwest::Method::POST,
+        &revoke_path,
+        OPERATOR_KEY,
+        "allowed-1",
+    )
+    .await;
+    assert_eq!(status, 204);
+
+    let entries = audit(&stack, "").await;
+    let got: Vec<_> = entries
+        .iter()
+        .map(|e| {
+            (
+                e["operator"].as_str().unwrap_or_default().to_owned(),
+                e["role"].as_str().unwrap_or_default().to_owned(),
+                e["action"].as_str().unwrap_or_default().to_owned(),
+                e["target"].as_str().unwrap_or_default().to_owned(),
+                e["outcome"].as_str().unwrap_or_default().to_owned(),
+                e["request_id"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    let row = |op: &str, role: &str, action: &str, target: &str, outcome: &str, rid: &str| {
+        (
+            op.to_owned(),
+            role.to_owned(),
+            action.to_owned(),
+            target.to_owned(),
+            outcome.to_owned(),
+            rid.to_owned(),
+        )
+    };
+    assert_eq!(
+        got,
+        [
+            row(
+                "alice",
+                "admin",
+                "device.revoke",
+                &device.id.to_string(),
+                "ok",
+                "allowed-1"
+            ),
+            row(
+                "olga",
+                "admin",
+                "access.denied",
+                "GET /admin/audit",
+                "expired",
+                "denied-2"
+            ),
+            row(
+                "vera",
+                "viewer",
+                "access.denied",
+                &format!("POST {revoke_path}"),
+                "forbidden",
+                "denied-1"
+            ),
+        ]
+    );
+
+    // Refusals can be listed on their own.
+    let denied = audit(&stack, "?action=access.denied").await;
+    assert_eq!(denied.len(), 2);
 }

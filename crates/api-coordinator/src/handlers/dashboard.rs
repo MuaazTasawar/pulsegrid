@@ -18,6 +18,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use validator::Validate;
 
 use crate::errors::ApiError;
+use crate::extractors::operator_auth::Operator;
 use crate::AppState;
 
 const INDEX_HTML: &str = include_str!("../../dashboard/index.html");
@@ -152,6 +153,17 @@ pub async fn devices(
         devices: found,
         truncated,
         limit,
+    }))
+}
+
+/// `GET /dashboard/whoami` (any role): who the presented key belongs to,
+/// its role and when it expires, so the page can show it and hide what the
+/// role may not do.
+pub async fn whoami(operator: Operator) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "operator": &*operator.name,
+        "role": operator.role,
+        "expires_at": operator.expires_at,
     }))
 }
 

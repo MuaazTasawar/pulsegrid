@@ -1,6 +1,7 @@
 pub mod db;
 pub mod metrics;
 pub mod nats;
+pub mod operator_keys;
 pub mod redis;
 
 pub use db::{

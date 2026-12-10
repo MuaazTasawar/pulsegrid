@@ -4,7 +4,10 @@ mod common;
 
 use std::time::Duration;
 
-use common::{connect_with_ticket, http_status, Frame, Stack, OPERATOR_KEY};
+use common::{
+    connect_with_ticket, http_status, Frame, Stack, DISPATCHER_KEY, EXPIRED_KEY, OPERATOR_KEY,
+    VIEWER_KEY,
+};
 use reqwest::Method;
 use serde_json::json;
 use uuid::Uuid;
@@ -53,6 +56,88 @@ async fn operator_endpoints_refuse_requests_without_a_valid_key() {
             );
         }
     }
+}
+
+/// Each operator route against each role. A refused request must be 403
+/// for a role that is too low, and an expired key must be 401 everywhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_role_reaches_only_its_own_routes() {
+    let stack = Stack::start().await;
+    let id = Uuid::new_v4();
+    let alert = json!({
+        "lat": CENTER.0, "lon": CENTER.1, "radius_meters": 1000,
+        "severity": "info", "title": "roles", "message": "m",
+    });
+    // (method, path, least role: 0 viewer, 1 dispatcher, 2 admin)
+    let routes: Vec<(Method, String, u8)> = vec![
+        (Method::GET, "/alerts".to_owned(), 0),
+        (Method::GET, format!("/alerts/{id}"), 0),
+        (
+            Method::GET,
+            "/dashboard/devices?lat=1&lon=1&radius_meters=1000".to_owned(),
+            0,
+        ),
+        (Method::GET, "/dashboard/whoami".to_owned(), 0),
+        (Method::POST, "/alerts".to_owned(), 1),
+        (Method::POST, format!("/admin/devices/{id}/revoke"), 2),
+        (Method::DELETE, format!("/admin/devices/{id}"), 2),
+        (Method::GET, "/admin/audit".to_owned(), 2),
+    ];
+    let keys = [(VIEWER_KEY, 0u8), (DISPATCHER_KEY, 1), (OPERATOR_KEY, 2)];
+
+    for (method, path, least) in &routes {
+        for (key, level) in keys {
+            let status = stack
+                .http
+                .request(method.clone(), stack.url(path))
+                .header("X-API-Key", key)
+                .json(&alert)
+                .send()
+                .await
+                .expect("request")
+                .status()
+                .as_u16();
+            if level < *least {
+                assert_eq!(status, 403, "{method} {path} as level {level}");
+            } else {
+                // Let through: whatever the handler answers, it is not a
+                // refusal (the device ids do not exist, so 404 is fine).
+                assert!(
+                    !refused(status),
+                    "{method} {path} as level {level}: {status}"
+                );
+            }
+        }
+        let status = stack
+            .http
+            .request(method.clone(), stack.url(path))
+            .header("X-API-Key", EXPIRED_KEY)
+            .json(&alert)
+            .send()
+            .await
+            .expect("request")
+            .status()
+            .as_u16();
+        assert_eq!(status, 401, "{method} {path} with an expired key");
+    }
+
+    // The page learns who it is talking to.
+    let me: serde_json::Value = stack
+        .http
+        .get(stack.url("/dashboard/whoami"))
+        .header("X-API-Key", DISPATCHER_KEY)
+        .send()
+        .await
+        .expect("whoami")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(me["operator"], "dan");
+    assert_eq!(me["role"], "dispatcher");
+    assert!(me["expires_at"]
+        .as_str()
+        .unwrap_or("")
+        .starts_with("3000-01-01"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

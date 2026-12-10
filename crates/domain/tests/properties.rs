@@ -7,7 +7,9 @@
 
 use std::collections::BTreeSet;
 
-use domain::auth::{split_key_entry, ApiKeys, TokenSigner, TokenVerifier};
+use domain::auth::{
+    parse_key_head, split_key_entry, ApiKeys, OperatorRole, TokenSigner, TokenVerifier,
+};
 use domain::geo::{
     bounding_boxes, cell_bounds, distance_meters, encode_location, haversine_distance_meters,
     shard_prefix_of, shard_prefixes_for_radius, SHARD_PREFIX_LENGTH,
@@ -261,10 +263,10 @@ proptest! {
         let csv = entries.iter().map(|(n, k)| format!("{n}:{k}")).collect::<Vec<_>>().join(",");
         let keys = ApiKeys::from_csv(&csv, false).expect("valid list");
         for (name, key) in &entries {
-            prop_assert_eq!(keys.identify(key), Some(name.as_str()));
+            prop_assert_eq!(keys.identify(key).map(|m| m.name), Some(name.as_str()));
         }
         if !unique_keys.contains(&stranger) {
-            prop_assert_eq!(keys.identify(&stranger), None);
+            prop_assert_eq!(keys.identify(&stranger).map(|m| m.name), None);
         }
     }
 
@@ -278,6 +280,37 @@ proptest! {
                 let listed = csv.split(',').any(|entry| split_key_entry(entry).1 == probe);
                 prop_assert!(listed, "{probe:?} matched but is not in {csv:?}");
             }
+        }
+    }
+
+    /// A role and an expiry written into an entry come back out of
+    /// `identify` unchanged, and the key works through the last second of
+    /// its expiry day and not after.
+    #[test]
+    fn roles_and_expiries_survive_parsing(
+        name in "[a-z][a-z0-9_-]{0,10}",
+        key in "[A-Za-z0-9]{8,40}",
+        role in proptest::sample::select(OperatorRole::ALL.to_vec()),
+        days in 0i64..40_000,
+        with_expiry in any::<bool>(),
+    ) {
+        let date = chrono::NaiveDate::from_ymd_opt(2000, 1, 1).unwrap() + chrono::Days::new(days as u64);
+        let head = if with_expiry {
+            format!("{name};role={role};expires={date}")
+        } else {
+            format!("{name};role={role}")
+        };
+        let keys = ApiKeys::from_csv(&format!("{head}:{key}"), false).expect("valid entry");
+        let found = keys.identify(&key).expect("matches");
+        prop_assert_eq!(found.name, name.as_str());
+        prop_assert_eq!(found.role, role);
+        prop_assert_eq!(parse_key_head(&head).expect("parses").role, role);
+        if with_expiry {
+            let last = date.and_hms_opt(23, 59, 59).unwrap().and_utc();
+            prop_assert!(!found.is_expired(last));
+            prop_assert!(found.is_expired(last + chrono::Duration::seconds(1)));
+        } else {
+            prop_assert_eq!(found.expires_at, None);
         }
     }
 

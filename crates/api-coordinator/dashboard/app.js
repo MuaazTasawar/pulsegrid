@@ -17,6 +17,8 @@ const els = {
   key: $('key'),
   connect: $('connect'),
   status: $('status'),
+  identity: $('identity'),
+  sendNote: $('send-note'),
   center: $('center'),
   radius: $('radius'),
   radiusLabel: $('radius-label'),
@@ -228,7 +230,7 @@ async function sendAlert() {
   } catch (error) {
     els.result.textContent = 'Could not send: ' + error.message;
   } finally {
-    els.send.disabled = false;
+    els.send.disabled = !els.sendNote.hidden;
   }
 }
 els.send.addEventListener('click', sendAlert);
@@ -317,10 +319,34 @@ async function readEvents(body, signal) {
 
 function setStatus(text) { els.status.textContent = text; }
 
+// Shows who the key belongs to and its role, and turns off sending for a
+// viewer key. The server checks the role on every request anyway; this only
+// saves the operator a refused click.
+async function showIdentity(key) {
+  els.identity.textContent = '';
+  els.sendNote.hidden = true;
+  els.send.disabled = false;
+  try {
+    const response = await fetch('/dashboard/whoami', { headers: { 'X-API-Key': key } });
+    if (!response.ok) return;
+    const me = await response.json();
+    let text = 'Signed in as ' + me.operator + ' (' + me.role + ')';
+    if (me.expires_at) text += '; key expires ' + new Date(me.expires_at).toLocaleString();
+    els.identity.textContent = text + '.';
+    if (me.role === 'viewer') {
+      els.sendNote.hidden = false;
+      els.send.disabled = true;
+    }
+  } catch (_) {
+    // The stream reports connection problems; nothing to add here.
+  }
+}
+
 async function connectStream() {
   const key = els.key.value.trim();
   if (!key) { setStatus('Enter the operator key first.'); return; }
 
+  showIdentity(key);
   if (streamAbort) streamAbort.abort();
   streamAbort = new AbortController();
   const signal = streamAbort.signal;
@@ -333,7 +359,7 @@ async function connectStream() {
         signal,
       });
       if (response.status === 401 || response.status === 403) {
-        setStatus('The operator key was rejected.');
+        setStatus('The operator key was rejected (unknown or expired).');
         return;
       }
       if (!response.ok || !response.body) throw new Error('HTTP ' + response.status);

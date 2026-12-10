@@ -782,3 +782,47 @@ tests:
             exp_annotations:
               summary: "The server's disk is getting full"
               description: "Only 10% of the disk is free. Dumps, the database and logs all live on it."
+
+  # time() starts at 0, so a lockout at 10 days is 10 days away.
+  - name: an operator whose keys all expire within 14 days is warned about
+    interval: 1h
+    input_series:
+      - series: 'pulsegrid_operator_key_lockout_timestamp_seconds{job="api-coordinator", instance="a:8080", operator="ana"}'
+        values: "864000x48"
+      - series: 'pulsegrid_operator_key_lockout_timestamp_seconds{job="api-coordinator", instance="b:8080", operator="ana"}'
+        values: "864000x48"
+      # Thirty days away: nothing to say yet.
+      - series: 'pulsegrid_operator_key_lockout_timestamp_seconds{job="api-coordinator", instance="a:8080", operator="bob"}'
+        values: "2592000x48"
+    alert_rule_test:
+      - eval_time: 2h
+        alertname: OperatorKeyExpiringSoon
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              operator: ana
+            exp_annotations:
+              summary: "An operator's API keys expire soon"
+              description: "Every key of operator ana expires within 9d 22h 0m 0s. Add a new key under the same name in OPERATOR_API_KEYS and move the operator to it."
+      - eval_time: 2h
+        alertname: OperatorKeysExpired
+        exp_alerts: []
+
+  - name: an operator whose keys have all expired is reported
+    interval: 1h
+    input_series:
+      - series: 'pulsegrid_operator_key_lockout_timestamp_seconds{job="api-coordinator", instance="a:8080", operator="ana"}'
+        values: "3600x10"
+    alert_rule_test:
+      - eval_time: 3h
+        alertname: OperatorKeysExpired
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              operator: ana
+            exp_annotations:
+              summary: "An operator's API keys have all expired"
+              description: "Every key of operator ana has expired, so their requests are refused. Give them a new key, or remove the name from OPERATOR_API_KEYS if they no longer need access."
+      - eval_time: 3h
+        alertname: OperatorKeyExpiringSoon
+        exp_alerts: []

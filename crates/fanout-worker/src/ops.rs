@@ -75,7 +75,8 @@ pub async fn metrics(State(state): State<WorkerState>) -> Response {
         .into_response()
 }
 
-/// Requires a valid operator key in the `X-API-Key` header.
+/// Requires a valid, unexpired operator key in the `X-API-Key` header. The
+/// worker only offers reads, so any role will do.
 pub async fn require_operator(
     State(keys): State<ApiKeys>,
     request: Request,
@@ -162,5 +163,14 @@ mod tests {
             StatusCode::UNAUTHORIZED
         );
         assert_eq!(status(&closed, None).await, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn any_role_may_read_but_an_expired_key_may_not() {
+        let app = protected(
+            ApiKeys::from_csv("v;role=viewer:k-view,old;expires=2020-01-01:k-old", false).unwrap(),
+        );
+        assert_eq!(status(&app, Some("k-view")).await, StatusCode::OK);
+        assert_eq!(status(&app, Some("k-old")).await, StatusCode::UNAUTHORIZED);
     }
 }

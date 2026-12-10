@@ -222,6 +222,30 @@ groups:
           summary: "The backup service is not running"
           description: "Prometheus cannot reach the backup container, so no backups are being made."
 
+  - name: pulsegrid-access
+    rules:
+      # The metric is the moment an operator's last key expires; operators
+      # with a key that never expires have no series. While a key is being
+      # rotated the newer key's expiry counts, so rotating does not fire this.
+      # min by (operator) keeps several coordinator replicas from doubling it.
+      - alert: OperatorKeyExpiringSoon
+        expr: (min by (operator) (pulsegrid_operator_key_lockout_timestamp_seconds) - time()) < 14 * 86400 > 0
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "An operator's API keys expire soon"
+          description: "Every key of operator {{ $labels.operator }} expires within {{ $value | humanizeDuration }}. Add a new key under the same name in OPERATOR_API_KEYS and move the operator to it."
+
+      - alert: OperatorKeysExpired
+        expr: (min by (operator) (pulsegrid_operator_key_lockout_timestamp_seconds) - time()) <= 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "An operator's API keys have all expired"
+          description: "Every key of operator {{ $labels.operator }} has expired, so their requests are refused. Give them a new key, or remove the name from OPERATOR_API_KEYS if they no longer need access."
+
   - name: pulsegrid-infrastructure
     rules:
       - alert: ExporterDown

@@ -308,7 +308,7 @@ These are listed so no one mistakes the system for something it isn't.
 6. **No exactly-once guarantee** ([Reliability & Failure Behavior](docs/operations.md#reliability--failure-behavior)).
 7. **`total_devices_notified` in the dispatch response is a Postgres count** of registered devices, not a count of live deliveries ([POST /alerts](docs/api.md#post-alerts)). Use the telemetry or `GET /alerts/{id}` for live numbers.
 8. **After a worker crash, tickets name the dead worker until its lease expires** (default 30 s).
-9. **Operator identity is a name tied to a static key** ([What is not covered](docs/security.md#what-is-not-covered)): changes are audited per operator, but there is no login, no roles and no expiry, and registration is open (rate limited only).
+9. **Operator identity is a name tied to a static key** ([What is not covered](docs/security.md#what-is-not-covered)): changes are audited per operator and keys have a role and an optional expiry, but there is no login or single sign-on, and registration is open (rate limited only).
 10. **TLS comes only from the production overlay** (Caddy, [`deploy/PRODUCTION.md`](deploy/PRODUCTION.md)), and Postgres, Redis and NATS are single instances in Compose, including in production.
 11. **The dashboard shows real device positions** to anyone with an operator key (capped at 500 per request) and needs internet access for Leaflet and map tiles.
 
@@ -343,9 +343,10 @@ These are listed so no one mistakes the system for something it isn't.
 - [x] Exact shard routing (distance from the center to the nearest point of each cell)
 - [x] TLS termination for a single-server deployment (Caddy with automatic certificates), with Prometheus, Alertmanager and backups
 - [x] Per-route, per-shard and end-to-end delivery metrics, process metrics, a Grafana dashboard, and alert rules that are all tested and checked against the code
+- [x] Operator roles (viewer, dispatcher, admin) and key expiry, with refusals audited and an alert before an operator is locked out
 
 **Next**
-- [ ] Operator roles (read-only versus dispatch), key expiry, and single sign-on for the dashboard
+- [ ] Single sign-on for the dashboard
 - [ ] Kubernetes / Helm manifests; worker autoscaling by connection count
 - [ ] Benchmarks at higher device counts, and on separate hosts
 - [ ] High-availability setups for Postgres, Redis and NATS

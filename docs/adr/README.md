@@ -15,6 +15,7 @@ Each record explains one decision that shapes the system: the problem, what was 
 | [0007](0007-pure-domain-crate-and-services-as-libraries.md) | A pure `domain` crate, and services built as libraries | Accepted |
 | [0008](0008-named-operator-keys-and-audit-trail.md) | Named operator keys and an audit trail of privileged actions | Accepted |
 | [0009](0009-revocations-in-postgres-and-redis.md) | Revocations are kept in Postgres as well as Redis | Accepted |
+| [0010](0010-operator-roles-and-key-expiry.md) | Three fixed operator roles and key expiry, in the key list | Accepted |
 
 To add one, copy the shape of an existing record (Context, Decision, Consequences, Alternatives), give it the next number, and add it to this table.
 

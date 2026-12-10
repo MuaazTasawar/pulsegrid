@@ -71,8 +71,9 @@ $dockerEnv = Join-Path $root '.env.docker'
 if (-not (Test-Path $dockerEnv)) { Fail ".env.docker not found. Run .\scripts\gen-secrets.ps1 -Docker first (the containers read their secrets from it)." }
 $keyLine = Get-Content $dockerEnv | Where-Object { $_ -match '^\s*OPERATOR_API_KEYS\s*=' } | Select-Object -First 1
 if (-not $keyLine) { Fail "OPERATOR_API_KEYS is not set in .env.docker. Run .\scripts\gen-secrets.ps1 -Docker." }
-$operatorKey = (($keyLine -replace '^\s*OPERATOR_API_KEYS\s*=\s*', '') -split ',')[0].Trim().Trim('"').Trim("'")
-$operatorKey = $operatorKey -replace '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}:(?=.)', ''  # entries may be name:key; only the key is sent
+# Viewer keys cannot send alerts, so the first key with another role is used.
+$operatorKey = ($keyLine -replace '^\s*OPERATOR_API_KEYS\s*=\s*', '') -split ',' | ForEach-Object { $_.Trim().Trim('"').Trim("'") } | Where-Object { $_ -and $_ -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,63};[^:]*role\s*=\s*viewer\b[^:]*:' } | Select-Object -First 1
+$operatorKey = "$operatorKey" -replace '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}(;[^:]*)?:(?=.)', ''  # entries may be name[;role=...][;expires=...]:key; only the key is sent
 if (-not $operatorKey) { Fail "OPERATOR_API_KEYS in .env.docker is empty." }
 
 if (-not $UseRunningStack) {
