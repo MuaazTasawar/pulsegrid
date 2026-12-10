@@ -159,6 +159,122 @@ jobs:
             -v "$PWD/deploy/secrets/telegram_bot_token:/run/secrets/telegram_bot_token:ro" \
             --entrypoint amtool "$ALERTMANAGER_IMAGE" check-config /c/alertmanager.yml
 
+  helm:
+    name: Helm chart in kind
+    # Builds the image, installs the chart in a throwaway kind cluster with
+    # in-cluster Postgres, Redis and NATS, and checks the release end to end:
+    # `helm test`, then scripts/smoke.ps1 (register, WebSocket, alert,
+    # delivery) through port-forwards, then a worker restart that must hand
+    # its shard leases over cleanly.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CHART: deploy/helm/pulsegrid
+      RELEASE: pg
+      # Helm and kind come from their release downloads, pinned by SHA-256
+      # like Trivy below. To update, change a version and its hash together.
+      HELM_VERSION: "3.22.2"
+      HELM_SHA256: "ceb5ab7ba9f8e973a79c23fe68b5932dbf4f943cb2de0679aaf54e68794a9ffd"
+      KIND_VERSION: "0.33.0"
+      KIND_SHA256: "aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d"
+      KIND_NODE_IMAGE: "kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Helm and kind
+        run: |
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/helm.tgz" \
+            "https://get.helm.sh/helm-v${HELM_VERSION}-linux-amd64.tar.gz"
+          echo "${HELM_SHA256}  $RUNNER_TEMP/helm.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/helm.tgz" -C "$RUNNER_TEMP" linux-amd64/helm
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/kind" \
+            "https://github.com/kubernetes-sigs/kind/releases/download/v${KIND_VERSION}/kind-linux-amd64"
+          echo "${KIND_SHA256}  $RUNNER_TEMP/kind" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          install -m 0755 "$RUNNER_TEMP/linux-amd64/helm" "$RUNNER_TEMP/kind" "$RUNNER_TEMP/bin/"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Lint the chart
+        run: |
+          helm lint --strict "$CHART" -f "$CHART/ci/kind-values.yaml"
+          helm lint --strict "$CHART" \
+            --set secrets.jwtSecret=x --set secrets.databaseUrl=postgres://db \
+            --set secrets.redisUrl=redis://r --set secrets.natsUrl=nats://n \
+            --set ingress.enabled=true --set ingress.tls=true \
+            --set serviceMonitor.enabled=true --set coordinator.autoscaling.enabled=true
+      - name: Values that do not fit together are refused
+        run: |
+          # refused <text the error must contain> <helm arguments...>
+          refused() {
+            want=$1; shift
+            if out=$(helm template t "$CHART" "$@" 2>&1); then
+              echo "accepted, but should not be: $*"; exit 1
+            fi
+            if ! grep -qF -- "$want" <<<"$out"; then
+              echo "refused, but not because of \"$want\":"; echo "$out"; exit 1
+            fi
+            echo "refused as expected: $want"
+          }
+          refused "secrets.jwtSecret is required"
+          refused 'shard "tkrt" is in group "a" and group "b"' \
+            -f "$CHART/ci/kind-values.yaml" --set 'workers.groups[1].shards={tkrt}'
+          refused "does not match pattern" \
+            -f "$CHART/ci/kind-values.yaml" --set 'workers.groups[0].shards={tkra}'
+          refused "value must be one of" \
+            -f "$CHART/ci/kind-values.yaml" --set environment=staging
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # Reuses the layer cache the docker job writes on main, so only the
+      # application crates are compiled again.
+      - name: Build the image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          push: false
+          tags: pulsegrid:ci
+          build-args: |
+            PULSEGRID_COMMIT=${{ github.sha }}
+          cache-from: type=gha
+      - name: Create the kind cluster and load the image
+        run: |
+          kind create cluster --name pulsegrid --image "$KIND_NODE_IMAGE" --wait 120s
+          kind load docker-image pulsegrid:ci --name pulsegrid
+      - name: Install the chart
+        run: |
+          helm install "$RELEASE" "$CHART" -f "$CHART/ci/kind-values.yaml" \
+            --wait --timeout 6m
+          kubectl get pods -o wide
+      - name: helm test
+        run: helm test "$RELEASE" --logs --timeout 2m
+      - name: End to end through port-forwards (scripts/smoke.ps1)
+        shell: bash
+        run: |
+          kubectl port-forward "svc/$RELEASE-pulsegrid-coordinator" 8090:8090 >"$RUNNER_TEMP/pf-c.log" 2>&1 &
+          kubectl port-forward "svc/$RELEASE-pulsegrid-worker-a" 18081:8081 >"$RUNNER_TEMP/pf-a.log" 2>&1 &
+          kubectl port-forward "svc/$RELEASE-pulsegrid-worker-b" 18082:8081 >"$RUNNER_TEMP/pf-b.log" 2>&1 &
+          for port in 8090 18081 18082; do
+            for _ in $(seq 1 30); do
+              curl -fsS "http://localhost:$port/health" >/dev/null 2>&1 && break
+              sleep 1
+            done
+          done
+          # smoke.ps1 reads the operator key from .env, as it does locally.
+          echo "OPERATOR_API_KEYS=ci;role=dispatcher:ci-operator-key" > .env
+          pwsh -NoProfile -File scripts/smoke.ps1 -Coordinator http://localhost:8090
+      - name: A restarted worker hands its shards over
+        run: |
+          kubectl rollout restart "deployment/$RELEASE-pulsegrid-worker-a"
+          kubectl rollout status "deployment/$RELEASE-pulsegrid-worker-a" --timeout 3m
+          helm test "$RELEASE" --logs --timeout 2m
+      - name: Show the cluster state
+        if: failure()
+        run: |
+          kubectl get pods,svc,events -o wide || true
+          for pod in $(kubectl get pods -o name); do
+            echo "===== $pod"
+            kubectl describe "$pod" | tail -30 || true
+            kubectl logs "$pod" --all-containers --tail 80 || true
+            kubectl logs "$pod" --all-containers --previous --tail 40 2>/dev/null || true
+          done
+
   docker:
     name: Docker image builds
     # A release build takes many minutes, so it runs on main only. It also

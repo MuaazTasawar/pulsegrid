@@ -1,0 +1,187 @@
+# Default values for the PulseGrid chart. See docs/kubernetes.md.
+
+image:
+  repository: ghcr.io/muaaztasawar/pulsegrid
+  # Empty means the chart's appVersion (latest). Pin sha-<short commit> in
+  # production so every pod runs the same build and a rollback is a tag.
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+# dev or production. production refuses placeholder or short secrets and
+# needs at least one operator key (the services check this at startup).
+environment: production
+
+# Secrets. Either name an existing Secret, or give the values here and the
+# chart creates one. An existing Secret must have the keys below that the
+# services need: jwt-secret, operator-api-keys, database-url, redis-url and
+# nats-url (database-url only for the coordinator).
+secrets:
+  existingSecret: ""
+  jwtSecret: ""
+  # name[;role=viewer|dispatcher|admin][;expires=YYYY-MM-DD]:key, comma
+  # separated. See docs/configuration.md.
+  operatorApiKeys: ""
+  # Leave the three URLs empty when devDependencies.enabled is true: the chart
+  # then points them at the in-cluster Postgres, Redis and NATS.
+  databaseUrl: ""
+  redisUrl: ""
+  natsUrl: ""
+
+# Settings shared by both services. Values are passed as environment
+# variables; see docs/configuration.md for what each one does.
+config:
+  logFormat: json
+  rustLog: info
+  rateLimitDisabled: false
+  deviceTokenTtlHours: 720
+  wsTicketTtlSecs: 30
+  extraEnv: {}
+
+coordinator:
+  replicas: 2
+  port: 8090
+  # Set to true when an ingress or load balancer in front sets
+  # X-Forwarded-For; otherwise every client looks like the ingress and
+  # shares one rate limit.
+  trustProxyHeaders: false
+  # Rate limits are per pod, so the real limit is this times the replicas.
+  rateLimits:
+    registerPerSec: 5
+    registerBurst: 10
+    locationPerSec: 10
+    locationBurst: 20
+    alertsPerSec: 2
+    alertsBurst: 5
+  retention:
+    deviceDays: 90
+    alertDays: 365
+    auditDays: 730
+    sweepIntervalMinutes: 60
+  alertStreamMaxAgeSecs: 3600
+  extraEnv: {}
+  resources:
+    requests:
+      cpu: 100m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 6
+    targetCPUUtilizationPercentage: 70
+  service:
+    type: ClusterIP
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+# Fanout workers. Each group is one pod that holds its shard prefixes
+# exclusively (a lease in Redis), so groups must not share a prefix and each
+# group runs exactly one replica. To add capacity, split the prefixes into
+# more groups. A device's shard is the 4-character geohash prefix of its
+# position.
+workers:
+  port: 8081
+  shardLeaseTtlSecs: 30
+  wsConnectRatePerSec: 50
+  wsConnectBurst: 100
+  replayMaxAlerts: 50
+  extraEnv: {}
+  resources:
+    requests:
+      cpu: 100m
+      memory: 64Mi
+    limits:
+      memory: 512Mi
+  # How long a stopping worker has to close its sockets and release its
+  # leases before it is killed.
+  terminationGracePeriodSeconds: 30
+  service:
+    type: ClusterIP
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  groups:
+    - name: a
+      shards: [tkrt, tkrw, tkrs, tkrv]
+      # The address devices are told to connect to (ws:// or wss://). Empty
+      # means the group's in-cluster Service, which only works for clients
+      # inside the cluster. With ingress.enabled, the ingress host is used.
+      publicUrl: ""
+
+# Optional ingress: one host for the coordinator, and one host per worker
+# group (devices connect to their shard's worker directly).
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  # Used for the worker public URLs: wss:// when true.
+  tls: false
+  tlsSecretName: ""
+  coordinatorHost: api.example.com
+  # Each group gets <group>.<workerHostSuffix>, e.g. a.ws.example.com.
+  workerHostSuffix: ws.example.com
+
+# Prometheus Operator ServiceMonitor for both services. Without the operator,
+# the pods carry prometheus.io/scrape annotations instead.
+serviceMonitor:
+  enabled: false
+  interval: 30s
+  labels: {}
+
+podAnnotations: {}
+podLabels: {}
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+# Applied to every PulseGrid pod. The image runs as the unprivileged user
+# 10001 and writes nothing to disk.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
+
+# Single-pod Postgres, Redis and NATS (JetStream) inside the release, with no
+# persistence: for development and CI only. In production use managed or
+# separately operated services and set the URLs in secrets.
+devDependencies:
+  enabled: false
+  postgres:
+    image: postgres:16-alpine
+    password: pulsegrid
+  redis:
+    image: redis:7-alpine
+  nats:
+    image: nats:2-alpine
+
+# `helm test`: checks that the coordinator and every worker are ready,
+# registers a device, asks for a WebSocket ticket (which needs a worker
+# holding the device's shard) and deregisters the device again.
+tests:
+  image: curlimages/curl:8.11.1
+  # Somewhere inside a shard that a worker group holds.
+  lat: 24.8607
+  lon: 67.0011
+  # Also send a 100 m info alert at that point. Off by default: on a live
+  # release it would reach any real device standing there. The first entry
+  # of OPERATOR_API_KEYS must be allowed to dispatch.
+  dispatchAlert: false

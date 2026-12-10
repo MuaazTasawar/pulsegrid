@@ -510,8 +510,10 @@ survive all of this. Do not run `$COMPOSE down -v`: it deletes the data,
 including the certificates.
 
 A database migration that has already run is not undone by an older image.
-Before rolling back across a release that added a migration, check what it
-changed; the backup the script took first is your way back.
+The older image still starts (it ignores migrations it does not know, which is
+safe because migrations only add), but before rolling back across a release
+that added a migration, check what it changed; the backup the script took
+first is your way back.
 
 CI checks all of these deployment files on every push (job "Deployment
 files"): shell scripts with shellcheck, the deploy script against a fake

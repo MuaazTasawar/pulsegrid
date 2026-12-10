@@ -1,0 +1,148 @@
+{{- $w := .Values.workers -}}
+{{- range $group := $w.groups }}
+{{- $name := include "pulsegrid.workerName" (dict "ctx" $ "group" $group) }}
+{{- $component := printf "worker-%s" $group.name }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "pulsegrid.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $component }}
+    pulsegrid.io/role: worker
+spec:
+  # One pod per group: it holds the group's shard leases, and a second pod
+  # would be refused them.
+  replicas: 1
+  # The old pod must release its leases before the new one asks for them.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "pulsegrid.selectorLabels" (dict "ctx" $ "component" $component) | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "pulsegrid.selectorLabels" (dict "ctx" $ "component" $component) | nindent 8 }}
+        pulsegrid.io/role: worker
+        {{- with $.Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") $ | sha256sum }}
+        {{- if not $.Values.serviceMonitor.enabled }}
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ $w.port | quote }}
+        prometheus.io/path: /metrics
+        {{- end }}
+        {{- with $.Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "pulsegrid.serviceAccountName" $ }}
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ $w.terminationGracePeriodSeconds }}
+      {{- with $.Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml $.Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: worker
+          image: {{ include "pulsegrid.image" $ }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          command: ["fanout-worker"]
+          ports:
+            - name: http
+              containerPort: {{ $w.port }}
+          env:
+            - name: PULSEGRID_ENV
+              value: {{ $.Values.environment | quote }}
+            - name: FANOUT_WORKER_PORT
+              value: {{ $w.port | quote }}
+            - name: FANOUT_WORKER_SHARD_PREFIXES
+              value: {{ join "," $group.shards | quote }}
+            - name: WORKER_PUBLIC_URL
+              value: {{ include "pulsegrid.workerPublicUrl" (dict "ctx" $ "group" $group) | quote }}
+            - name: LOG_FORMAT
+              value: {{ $.Values.config.logFormat | quote }}
+            - name: RUST_LOG
+              value: {{ $.Values.config.rustLog | quote }}
+            - name: RATE_LIMIT_DISABLED
+              value: {{ $.Values.config.rateLimitDisabled | quote }}
+            - name: TRUST_PROXY_HEADERS
+              value: {{ $.Values.ingress.enabled | quote }}
+            - name: SHARD_LEASE_TTL_SECS
+              value: {{ $w.shardLeaseTtlSecs | quote }}
+            - name: WS_CONNECT_RATE_PER_SEC
+              value: {{ $w.wsConnectRatePerSec | quote }}
+            - name: WS_CONNECT_BURST
+              value: {{ $w.wsConnectBurst | quote }}
+            - name: REPLAY_MAX_ALERTS
+              value: {{ $w.replayMaxAlerts | quote }}
+            - name: ALERT_STREAM_MAX_AGE_SECS
+              value: {{ $.Values.coordinator.alertStreamMaxAgeSecs | quote }}
+            {{- include "pulsegrid.secretEnv" (dict "ctx" $ "name" "REDIS_URL" "key" "redis-url") | nindent 12 }}
+            {{- include "pulsegrid.secretEnv" (dict "ctx" $ "name" "NATS_URL" "key" "nats-url") | nindent 12 }}
+            {{- include "pulsegrid.secretEnv" (dict "ctx" $ "name" "OPERATOR_API_KEYS" "key" "operator-api-keys") | nindent 12 }}
+            {{- include "pulsegrid.extraEnv" $.Values.config.extraEnv | nindent 12 }}
+            {{- include "pulsegrid.extraEnv" $w.extraEnv | nindent 12 }}
+          # After a crash the old leases live for SHARD_LEASE_TTL_SECS, and
+          # the worker refuses to start until they are gone; the restart and
+          # this probe's two minutes cover that.
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 2
+            failureThreshold: 60
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+          # Not ready while it does not hold its leases or is not subscribed
+          # to every shard.
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            periodSeconds: 5
+            failureThreshold: 2
+          resources:
+            {{- toYaml $w.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml $.Values.securityContext | nindent 12 }}
+      {{- with $w.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $w.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $w.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "pulsegrid.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $component }}
+    pulsegrid.io/role: worker
+spec:
+  type: {{ $w.service.type }}
+  selector:
+    {{- include "pulsegrid.selectorLabels" (dict "ctx" $ "component" $component) | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ $w.port }}
+      targetPort: http
+{{- end }}

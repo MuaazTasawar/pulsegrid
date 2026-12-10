@@ -30,4 +30,5 @@ Choices that matter but do not need a full record.
 | **One isolated stack per end-to-end test** | Tests cannot interfere with each other | Slower; at most two stacks run at once |
 | **Pinned Rust toolchain** | Reproducible builds and no surprise lints in CI | Upgrades are manual |
 | **Hand-rolled Prometheus metrics** | Fewer dependencies | Minimal metrics until expanded |
+| **Worker groups in the Helm chart: one pod each, `Recreate`** | A shard is held by one worker through a lease, so a group cannot have replicas, and the old pod must release its leases before the new one starts | A group restart disconnects its devices for a few seconds; capacity grows by splitting shards over more groups |
 | **Exact `f64` JSON round trip (`serde_json` `float_roundtrip`)** | A position sent between processes arrives unchanged; a property test found the difference | Slightly slower float parsing |

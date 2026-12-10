@@ -1,0 +1,2 @@
+{{- /* Renders nothing; fails the install when the values do not fit together. */ -}}
+{{- include "pulsegrid.validate" . -}}

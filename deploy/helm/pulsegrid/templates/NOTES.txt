@@ -1,0 +1,26 @@
+PulseGrid {{ include "pulsegrid.tag" . }} is installed as release {{ .Release.Name }}.
+
+Coordinator (API and dashboard):
+{{- if .Values.ingress.enabled }}
+  {{ ternary "https" "http" .Values.ingress.tls }}://{{ .Values.ingress.coordinatorHost }}
+{{- else }}
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "pulsegrid.coordinatorName" . }} {{ .Values.coordinator.port }}
+  then open http://localhost:{{ .Values.coordinator.port }}/dashboard
+{{- end }}
+
+Worker groups (devices are sent to the worker that holds their shard):
+{{- range .Values.workers.groups }}
+  {{ .name }}: {{ join "," .shards }} -> {{ include "pulsegrid.workerPublicUrl" (dict "ctx" $ "group" .) }}
+{{- end }}
+{{- if and (not .Values.ingress.enabled) (not (include "pulsegrid.hasPublicUrls" .)) }}
+
+The worker URLs above are cluster-internal: devices outside the cluster
+cannot reach them. Enable the ingress or set workers.groups[].publicUrl.
+{{- end }}
+{{- if .Values.devDependencies.enabled }}
+
+devDependencies is on: Postgres, Redis and NATS run inside the release with
+no persistence. Data is lost when their pods restart. Not for production.
+{{- end }}
+
+Check the release with:  helm test {{ .Release.Name }} -n {{ .Release.Namespace }}

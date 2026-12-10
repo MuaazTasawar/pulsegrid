@@ -21,6 +21,7 @@ flowchart LR
     P --> I["integration + end-to-end<br/>testcontainers (Docker)"]
     P --> F["fuzzing<br/>nightly, 1 min per target"]
     P --> X["deployment files<br/>shellcheck, script tests,<br/>config validation"]
+    P --> K["helm chart in kind<br/>lint, install,<br/>helm test, smoke test"]
     L --> D["docker image<br/>build, Trivy scan, push<br/>(pushes to main only)"]
     U --> D
     I --> D
@@ -33,6 +34,7 @@ flowchart LR
 | **Integration and end-to-end tests** | `cargo test -p integration-tests` on GitHub's Ubuntu runners, which have Docker; each test starts its own containers, so this is the slowest job |
 | **Fuzzing** | Builds the targets in `fuzz/` with a pinned nightly toolchain (cargo-fuzz needs one) and runs each for 60 seconds, starting from its seeds in `fuzz/seeds/`. If a target crashes, the job fails and prints the crashing input in base64 |
 | **Deployment files** | `shellcheck` on the deploy and backup scripts; the tests of `deploy/deploy.sh` (against a fake `docker`) and of the backup and restore scripts (against fake Postgres tools); `docker compose config` for the base file and both overlays; `caddy validate` on the Caddyfile; `promtool check config` and `promtool test rules` for Prometheus and its alert rules; `amtool check-config` for Alertmanager |
+| **Helm chart in kind** | Installs Helm and kind (pinned by SHA-256), lints the chart, checks that bad values are refused for the right reason, builds the image, installs the chart in a kind cluster with two coordinators, two worker groups and in-cluster dependencies, runs `helm test`, runs `scripts/smoke.ps1` through port-forwards, then restarts a worker group and tests again. See [Kubernetes](kubernetes.md#how-ci-tests-the-chart) |
 | **Docker image** | Pushes to `main` only, after lint, unit and integration have passed. Builds the image, scans it with Trivy, and only then pushes it to the GitHub Container Registry |
 
 **The image is scanned before it is published.** The build is loaded locally, saved to a tar file and scanned with [Trivy](https://trivy.dev) for HIGH and CRITICAL vulnerabilities that have a fix (`--ignore-unfixed`). A finding fails the job, so an image with a known fixable vulnerability never becomes `latest`. Trivy is downloaded from its release page and checked against a pinned SHA-256 rather than run through a third-party action. A finding that does not apply goes in `.trivyignore`, with the reason written above it. The push step then rebuilds from the cache, so what is pushed is what was scanned.

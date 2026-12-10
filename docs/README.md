@@ -22,6 +22,7 @@ The [README](../README.md) explains what PulseGrid is and how to run it. These p
 | [Security](security.md) | Device and operator authentication, and what is not covered |
 | [Operations](operations.md) | Failure behavior, logs, metrics, health, and running several workers |
 | [Production deployment](../deploy/PRODUCTION.md) | A single server with TLS, Prometheus, Alertmanager and backups |
+| [Kubernetes](kubernetes.md) | The Helm chart: worker groups, ingress, secrets, `helm test`, and how CI tests it in kind |
 | [Troubleshooting](troubleshooting.md) | Symptoms, causes and fixes |
 
 **Work on it**

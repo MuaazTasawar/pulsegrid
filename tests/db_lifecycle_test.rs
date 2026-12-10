@@ -322,3 +322,23 @@ async fn ping_succeeds_against_a_live_database() {
         .await
         .unwrap();
 }
+
+/// A rollback runs an older build against a database a newer build has
+/// already migrated. Its migrator meets a migration it does not know, and
+/// must start anyway instead of refusing.
+#[tokio::test]
+async fn an_older_build_starts_after_a_newer_one_migrated() {
+    let db = test_db().await;
+    // Pretend a newer build applied migration 9999.
+    sqlx::query(
+        "INSERT INTO _sqlx_migrations \
+         (version, description, success, checksum, execution_time) \
+         VALUES (9999, 'from a newer build', TRUE, '\\x00'::bytea, 0)",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("record a future migration");
+    infra::db::run_migrations(&db.pool)
+        .await
+        .expect("the known migrations still run (all already applied)");
+}

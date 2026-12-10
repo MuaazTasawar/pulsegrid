@@ -264,6 +264,7 @@ docker compose up -d --build
 - **Run the tests:** `cargo test --workspace --exclude integration-tests` (no Docker), then `cargo test -p integration-tests` (needs Docker). See [Testing](docs/testing.md).
 - **Load-test it:** `.\scripts\bench.ps1 -Devices 500 -Alerts 30` runs the two-worker benchmark. See [Benchmarks](docs/benchmarks.md).
 - **Deploy it on one server with TLS:** [`deploy/PRODUCTION.md`](deploy/PRODUCTION.md).
+- **Deploy it on Kubernetes:** the Helm chart in [`deploy/helm/pulsegrid`](deploy/helm/pulsegrid); see [Kubernetes](docs/kubernetes.md).
 - **Something does not work:** [Troubleshooting](docs/troubleshooting.md).
 
 ---
@@ -285,6 +286,7 @@ docker compose up -d --build
 | [Troubleshooting](docs/troubleshooting.md) | Symptoms, causes and fixes |
 | [Decision records](docs/adr/README.md) | Why the main design choices were made, and what they cost |
 | [Production deployment](deploy/PRODUCTION.md) | One server with TLS, Prometheus, Alertmanager and backups |
+| [Kubernetes](docs/kubernetes.md) | Helm chart, worker groups, ingress, `helm test`, CI in kind |
 | [Contributing](CONTRIBUTING.md) | Setting up, required checks, conventions |
 | [Security policy](SECURITY.md) | How to report a vulnerability, and what is in scope |
 | [Changelog](CHANGELOG.md) | What changed, milestone by milestone |
@@ -309,7 +311,7 @@ These are listed so no one mistakes the system for something it isn't.
 7. **`total_devices_notified` in the dispatch response is a Postgres count** of registered devices, not a count of live deliveries ([POST /alerts](docs/api.md#post-alerts)). Use the telemetry or `GET /alerts/{id}` for live numbers.
 8. **After a worker crash, tickets name the dead worker until its lease expires** (default 30 s).
 9. **Operator identity is a name tied to a static key** ([What is not covered](docs/security.md#what-is-not-covered)): changes are audited per operator and keys have a role and an optional expiry, but there is no login or single sign-on, and registration is open (rate limited only).
-10. **TLS comes only from the production overlay** (Caddy, [`deploy/PRODUCTION.md`](deploy/PRODUCTION.md)), and Postgres, Redis and NATS are single instances in Compose, including in production.
+10. **TLS comes only from the production overlay** (Caddy, [`deploy/PRODUCTION.md`](deploy/PRODUCTION.md)) or your Kubernetes ingress, and Postgres, Redis and NATS are single instances in Compose, including in production. The Helm chart expects them to be run separately.
 11. **The dashboard shows real device positions** to anyone with an operator key (capped at 500 per request) and needs internet access for Leaflet and map tiles.
 
 **Operations**
@@ -344,10 +346,11 @@ These are listed so no one mistakes the system for something it isn't.
 - [x] TLS termination for a single-server deployment (Caddy with automatic certificates), with Prometheus, Alertmanager and backups
 - [x] Per-route, per-shard and end-to-end delivery metrics, process metrics, a Grafana dashboard, and alert rules that are all tested and checked against the code
 - [x] Operator roles (viewer, dispatcher, admin) and key expiry, with refusals audited and an alert before an operator is locked out
+- [x] Helm chart with worker groups, ingress, ServiceMonitor and `helm test`, installed and tested end to end in kind on every push
 
 **Next**
 - [ ] Single sign-on for the dashboard
-- [ ] Kubernetes / Helm manifests; worker autoscaling by connection count
+- [ ] Automatic shard assignment; worker autoscaling by connection count
 - [ ] Benchmarks at higher device counts, and on separate hosts
 - [ ] High-availability setups for Postgres, Redis and NATS
 

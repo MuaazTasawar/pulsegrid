@@ -30,8 +30,16 @@ pub async fn connect(database_url: &str) -> Result<PgPool, AppError> {
         .map_err(db_err)
 }
 
+/// Applies the migrations this build knows that the database does not have
+/// yet. Migrations the database has but this build does not know are
+/// ignored: they come from a newer build, and an older one must still start
+/// after a rollback. That is safe because every migration only adds (tables,
+/// columns that may be empty, indexes), so an older build never meets
+/// anything it cannot handle.
 pub async fn run_migrations(pool: &PgPool) -> Result<(), AppError> {
-    sqlx::migrate!("../../migrations")
+    let mut migrator = sqlx::migrate!("../../migrations");
+    migrator.set_ignore_missing(true);
+    migrator
         .run(pool)
         .await
         .map_err(|e| AppError::Database(e.to_string()))

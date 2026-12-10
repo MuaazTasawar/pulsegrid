@@ -1,0 +1,19 @@
+apiVersion: v2
+name: pulsegrid
+description: Geo-targeted real-time alerts over WebSockets - the coordinator API and sharded fanout workers.
+type: application
+# The chart's own version. Bump it when a template or a default changes.
+version: 0.1.0
+# The image tag used when image.tag is empty. main is published as
+# sha-<short commit> and latest; pin a sha-<commit> tag in production.
+appVersion: "latest"
+kubeVersion: ">=1.27.0-0"
+home: https://github.com/MuaazTasawar/pulsegrid
+sources:
+  - https://github.com/MuaazTasawar/pulsegrid
+license: MIT
+keywords:
+  - websocket
+  - alerts
+  - geohash
+  - rust

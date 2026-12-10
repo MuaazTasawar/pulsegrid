@@ -1,0 +1,191 @@
+{{- $name := include "pulsegrid.coordinatorName" . -}}
+{{- $c := .Values.coordinator -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "pulsegrid.labels" . | nindent 4 }}
+    app.kubernetes.io/component: coordinator
+spec:
+  {{- if not $c.autoscaling.enabled }}
+  replicas: {{ $c.replicas }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "pulsegrid.selectorLabels" (dict "ctx" . "component" "coordinator") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "pulsegrid.selectorLabels" (dict "ctx" . "component" "coordinator") | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        # A changed secret restarts the pods, so they pick it up.
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        {{- if not .Values.serviceMonitor.enabled }}
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ $c.port | quote }}
+        prometheus.io/path: /metrics
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "pulsegrid.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: coordinator
+          image: {{ include "pulsegrid.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["api-coordinator"]
+          ports:
+            - name: http
+              containerPort: {{ $c.port }}
+          env:
+            - name: PULSEGRID_ENV
+              value: {{ .Values.environment | quote }}
+            - name: COORDINATOR_PORT
+              value: {{ $c.port | quote }}
+            - name: LOG_FORMAT
+              value: {{ .Values.config.logFormat | quote }}
+            - name: RUST_LOG
+              value: {{ .Values.config.rustLog | quote }}
+            - name: RATE_LIMIT_DISABLED
+              value: {{ .Values.config.rateLimitDisabled | quote }}
+            - name: TRUST_PROXY_HEADERS
+              value: {{ $c.trustProxyHeaders | quote }}
+            - name: DEVICE_TOKEN_TTL_HOURS
+              value: {{ .Values.config.deviceTokenTtlHours | quote }}
+            - name: WS_TICKET_TTL_SECS
+              value: {{ .Values.config.wsTicketTtlSecs | quote }}
+            - name: RATE_LIMIT_REGISTER_PER_SEC
+              value: {{ $c.rateLimits.registerPerSec | quote }}
+            - name: RATE_LIMIT_REGISTER_BURST
+              value: {{ $c.rateLimits.registerBurst | quote }}
+            - name: RATE_LIMIT_LOCATION_PER_SEC
+              value: {{ $c.rateLimits.locationPerSec | quote }}
+            - name: RATE_LIMIT_LOCATION_BURST
+              value: {{ $c.rateLimits.locationBurst | quote }}
+            - name: RATE_LIMIT_ALERTS_PER_SEC
+              value: {{ $c.rateLimits.alertsPerSec | quote }}
+            - name: RATE_LIMIT_ALERTS_BURST
+              value: {{ $c.rateLimits.alertsBurst | quote }}
+            - name: DEVICE_RETENTION_DAYS
+              value: {{ $c.retention.deviceDays | quote }}
+            - name: ALERT_RETENTION_DAYS
+              value: {{ $c.retention.alertDays | quote }}
+            - name: AUDIT_RETENTION_DAYS
+              value: {{ $c.retention.auditDays | quote }}
+            - name: RETENTION_SWEEP_INTERVAL_MINUTES
+              value: {{ $c.retention.sweepIntervalMinutes | quote }}
+            - name: ALERT_STREAM_MAX_AGE_SECS
+              value: {{ $c.alertStreamMaxAgeSecs | quote }}
+            {{- include "pulsegrid.secretEnv" (dict "ctx" . "name" "DATABASE_URL" "key" "database-url") | nindent 12 }}
+            {{- include "pulsegrid.secretEnv" (dict "ctx" . "name" "REDIS_URL" "key" "redis-url") | nindent 12 }}
+            {{- include "pulsegrid.secretEnv" (dict "ctx" . "name" "NATS_URL" "key" "nats-url") | nindent 12 }}
+            {{- include "pulsegrid.secretEnv" (dict "ctx" . "name" "JWT_SECRET" "key" "jwt-secret") | nindent 12 }}
+            {{- include "pulsegrid.secretEnv" (dict "ctx" . "name" "OPERATOR_API_KEYS" "key" "operator-api-keys") | nindent 12 }}
+            {{- include "pulsegrid.extraEnv" .Values.config.extraEnv | nindent 12 }}
+            {{- include "pulsegrid.extraEnv" $c.extraEnv | nindent 12 }}
+          # The process exits when Postgres, Redis or NATS cannot be reached
+          # at startup, and Kubernetes starts it again. Two minutes of
+          # startup probe cover dependencies that are still starting.
+          # (Migrations run at startup; sqlx takes a lock, so replicas
+          # starting together do not race.)
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 2
+            failureThreshold: 60
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            periodSeconds: 5
+            failureThreshold: 2
+          resources:
+            {{- toYaml $c.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+      {{- with $c.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $c.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $c.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "pulsegrid.labels" . | nindent 4 }}
+    app.kubernetes.io/component: coordinator
+spec:
+  type: {{ $c.service.type }}
+  selector:
+    {{- include "pulsegrid.selectorLabels" (dict "ctx" . "component" "coordinator") | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ $c.port }}
+      targetPort: http
+{{- if $c.podDisruptionBudget.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "pulsegrid.labels" . | nindent 4 }}
+    app.kubernetes.io/component: coordinator
+spec:
+  minAvailable: {{ $c.podDisruptionBudget.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "pulsegrid.selectorLabels" (dict "ctx" . "component" "coordinator") | nindent 6 }}
+{{- end }}
+{{- if $c.autoscaling.enabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "pulsegrid.labels" . | nindent 4 }}
+    app.kubernetes.io/component: coordinator
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ $name }}
+  minReplicas: {{ $c.autoscaling.minReplicas }}
+  maxReplicas: {{ $c.autoscaling.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ $c.autoscaling.targetCPUUtilizationPercentage }}
+{{- end }}

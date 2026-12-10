@@ -1,0 +1,38 @@
+# Values for the CI install in kind (.github/workflows/ci.yml, job "helm").
+# The image is built in the job and loaded into kind, never pulled.
+image:
+  repository: pulsegrid
+  tag: ci
+  pullPolicy: Never
+environment: dev
+secrets:
+  jwtSecret: ci-jwt-secret-not-for-production
+  operatorApiKeys: "ci;role=dispatcher:ci-operator-key,viewer;role=viewer:ci-viewer-key"
+devDependencies:
+  enabled: true
+config:
+  logFormat: pretty
+  # The smoke test registers devices and sends alerts from one address.
+  rateLimitDisabled: true
+coordinator:
+  replicas: 2
+  resources:
+    requests:
+      cpu: 50m
+      memory: 32Mi
+workers:
+  resources:
+    requests:
+      cpu: 50m
+      memory: 32Mi
+  # Two groups, so routing across workers is exercised. The public URLs are
+  # what the job port-forwards each worker to, for scripts/smoke.ps1.
+  groups:
+    - name: a
+      shards: [tkrt, tkrw]
+      publicUrl: ws://localhost:18081
+    - name: b
+      shards: [tkrs, tkrv]
+      publicUrl: ws://localhost:18082
+tests:
+  dispatchAlert: true

@@ -1,0 +1,80 @@
+{{- if .Values.devDependencies.enabled }}
+{{- $base := include "pulsegrid.fullname" . -}}
+{{- $d := .Values.devDependencies -}}
+# Development and CI only: one pod each, no persistence, no authentication
+# beyond the Postgres password. Do not use in production.
+{{- range $dep := list
+  (dict "name" "postgres" "image" $d.postgres.image "port" 5432 "args" (list))
+  (dict "name" "redis" "image" $d.redis.image "port" 6379 "args" (list))
+  (dict "name" "nats" "image" $d.nats.image "port" 4222 "args" (list "-js" "-sd" "/data")) }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ printf "%s-%s" $base $dep.name }}
+  labels:
+    {{- include "pulsegrid.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ printf "dev-%s" $dep.name }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "pulsegrid.selectorLabels" (dict "ctx" $ "component" (printf "dev-%s" $dep.name)) | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "pulsegrid.selectorLabels" (dict "ctx" $ "component" (printf "dev-%s" $dep.name)) | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: {{ $dep.name }}
+          image: {{ $dep.image }}
+          {{- with $dep.args }}
+          args:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            - name: tcp
+              containerPort: {{ $dep.port }}
+          {{- if eq $dep.name "postgres" }}
+          env:
+            - name: POSTGRES_USER
+              value: pulsegrid
+            - name: POSTGRES_PASSWORD
+              value: {{ $d.postgres.password | quote }}
+            - name: POSTGRES_DB
+              value: pulsegrid
+          readinessProbe:
+            exec:
+              # -h 127.0.0.1: the first-start server only listens on a socket.
+              command: ["pg_isready", "-h", "127.0.0.1", "-U", "pulsegrid", "-d", "pulsegrid"]
+            periodSeconds: 2
+          {{- else }}
+          readinessProbe:
+            tcpSocket:
+              port: tcp
+            periodSeconds: 2
+          {{- end }}
+          volumeMounts:
+            - name: data
+              mountPath: {{ ternary "/var/lib/postgresql/data" "/data" (eq $dep.name "postgres") }}
+      volumes:
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ printf "%s-%s" $base $dep.name }}
+  labels:
+    {{- include "pulsegrid.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ printf "dev-%s" $dep.name }}
+spec:
+  selector:
+    {{- include "pulsegrid.selectorLabels" (dict "ctx" $ "component" (printf "dev-%s" $dep.name)) | nindent 4 }}
+  ports:
+    - name: tcp
+      port: {{ $dep.port }}
+      targetPort: tcp
+{{- end }}
+{{- end }}

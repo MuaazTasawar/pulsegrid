@@ -1,0 +1,97 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "pulsegrid.fullname" . }}-smoke-test
+  labels:
+    {{- include "pulsegrid.labels" . | nindent 4 }}
+    app.kubernetes.io/component: test
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: smoke
+      image: {{ .Values.tests.image }}
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: [ALL]
+      env:
+        - name: COORDINATOR
+          value: {{ printf "http://%s:%v" (include "pulsegrid.coordinatorName" .) .Values.coordinator.port | quote }}
+        - name: WORKERS
+          value: {{ include "pulsegrid.testWorkerUrls" . | quote }}
+        - name: LAT
+          value: {{ .Values.tests.lat | quote }}
+        - name: LON
+          value: {{ .Values.tests.lon | quote }}
+        - name: DISPATCH_ALERT
+          value: {{ .Values.tests.dispatchAlert | quote }}
+        {{- if .Values.tests.dispatchAlert }}
+        {{- include "pulsegrid.secretEnv" (dict "ctx" . "name" "OPERATOR_API_KEYS" "key" "operator-api-keys") | nindent 8 }}
+        {{- end }}
+      command: ["/bin/sh", "-c"]
+      args:
+        - |
+          set -eu
+          fail() { echo "FAILED: $*"; exit 1; }
+          field() { sed -n "s/.*\"$1\":\"\{0,1\}\([^\",}]*\).*/\1/p"; }
+
+          echo "-> coordinator ready"
+          curl -fsS --max-time 5 "$COORDINATOR/ready" || fail "coordinator is not ready"
+          echo
+          for w in $WORKERS; do
+            echo "-> worker $w ready"
+            curl -fsS --max-time 5 "$w/ready" || fail "worker $w is not ready"
+            echo
+          done
+
+          echo "-> registering a device at ($LAT, $LON)"
+          device=$(curl -fsS --max-time 5 -X POST "$COORDINATOR/devices/register" \
+            -H 'Content-Type: application/json' -d "{\"lat\":$LAT,\"lon\":$LON}") \
+            || fail "registration refused"
+          token=$(echo "$device" | field token)
+          shard=$(echo "$device" | field shard_prefix)
+          [ -n "$token" ] || fail "no token in $device"
+          echo "   shard $shard"
+
+          cleanup() {
+            curl -fsS --max-time 5 -X DELETE "$COORDINATOR/devices/me" \
+              -H "Authorization: Bearer $token" >/dev/null || true
+          }
+          trap cleanup EXIT
+
+          echo "-> asking for a WebSocket ticket"
+          ticket=$(curl -fsS --max-time 5 -X POST "$COORDINATOR/devices/ws-ticket" \
+            -H "Authorization: Bearer $token") || fail "ticket refused"
+          url=$(echo "$ticket" | field ws_url)
+          [ -n "$url" ] && [ "$url" != "null" ] || fail "no worker holds shard $shard: $ticket"
+          echo "   worker $url"
+
+          if [ "$DISPATCH_ALERT" = "true" ]; then
+            key=$(echo "$OPERATOR_API_KEYS" | cut -d, -f1 | tr -d ' ' \
+              | sed -E 's/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}(;[^:]*)?://')
+            echo "-> dispatching a 100 m alert at the device"
+            status=$(curl -sS --max-time 10 -o /tmp/alert.json -w '%{http_code}' \
+              -X POST "$COORDINATOR/alerts" -H "X-API-Key: $key" \
+              -H 'Content-Type: application/json' \
+              -d "{\"lat\":$LAT,\"lon\":$LON,\"radius_meters\":100,\"severity\":\"info\",\"title\":\"helm test\",\"message\":\"release check\"}" \
+              ) || fail "alert request failed"
+            [ "$status" = "200" ] || fail "alert answered $status: $(cat /tmp/alert.json)"
+            echo "   $(cat /tmp/alert.json)"
+          fi
+          echo "OK"
+      volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+  volumes:
+    - name: tmp
+      emptyDir: {}
