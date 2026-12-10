@@ -783,17 +783,19 @@ tests:
               summary: "The server's disk is getting full"
               description: "Only 10% of the disk is free. Dumps, the database and logs all live on it."
 
-  # time() starts at 0, so a lockout at 10 days is 10 days away.
+  # time() starts at 0, so a lockout at 10 days is 10 days away. One sample a
+  # minute: Prometheus looks back only 5 minutes for a sample, so sparser
+  # data would vanish between samples and restart the rules' `for`.
   - name: an operator whose keys all expire within 14 days is warned about
-    interval: 1h
+    interval: 1m
     input_series:
       - series: 'pulsegrid_operator_key_lockout_timestamp_seconds{job="api-coordinator", instance="a:8080", operator="ana"}'
-        values: "864000x48"
+        values: "864000x180"
       - series: 'pulsegrid_operator_key_lockout_timestamp_seconds{job="api-coordinator", instance="b:8080", operator="ana"}'
-        values: "864000x48"
+        values: "864000x180"
       # Thirty days away: nothing to say yet.
       - series: 'pulsegrid_operator_key_lockout_timestamp_seconds{job="api-coordinator", instance="a:8080", operator="bob"}'
-        values: "2592000x48"
+        values: "2592000x180"
     alert_rule_test:
       - eval_time: 2h
         alertname: OperatorKeyExpiringSoon
@@ -809,10 +811,10 @@ tests:
         exp_alerts: []
 
   - name: an operator whose keys have all expired is reported
-    interval: 1h
+    interval: 1m
     input_series:
       - series: 'pulsegrid_operator_key_lockout_timestamp_seconds{job="api-coordinator", instance="a:8080", operator="ana"}'
-        values: "3600x10"
+        values: "3600x240"
     alert_rule_test:
       - eval_time: 3h
         alertname: OperatorKeysExpired
