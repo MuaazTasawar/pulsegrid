@@ -71,19 +71,31 @@ try {
     Write-Host "   alert $($alert.alert_id): $($alert.shards_published)/$($alert.shards_targeted) shards published, $($alert.devices_in_radius) registered device(s) in the circle"
 
     Step "waiting for the alert on the WebSocket"
+    # A new device is first replayed the recent alerts of its area (another
+    # smoke test, `helm test`), then sent replay_complete as a text frame.
+    # Those are skipped; only this run's alert counts.
     $buffer = New-Object byte[] 16384
     $segment = [System.ArraySegment[byte]]::new($buffer)
-    $text = ''
-    do {
-        $received = $ws.ReceiveAsync($segment, $cts.Token).GetAwaiter().GetResult()
-        if ($received.MessageType -eq [System.Net.WebSockets.WebSocketMessageType]::Close) {
-            Fail "the server closed the connection before an alert arrived"
-        }
-        $text += [Text.Encoding]::UTF8.GetString($buffer, 0, $received.Count)
-    } until ($received.EndOfMessage)
+    $pushed = $null
+    while (-not $pushed) {
+        $text = ''
+        do {
+            $received = $ws.ReceiveAsync($segment, $cts.Token).GetAwaiter().GetResult()
+            if ($received.MessageType -eq [System.Net.WebSockets.WebSocketMessageType]::Close) {
+                Fail "the server closed the connection before the alert arrived"
+            }
+            $text += [Text.Encoding]::UTF8.GetString($buffer, 0, $received.Count)
+        } until ($received.EndOfMessage)
 
-    $pushed = $text | ConvertFrom-Json
-    if ($pushed.id -ne $alert.alert_id) { Fail "received a different alert ($($pushed.id))" }
+        $frame = $text | ConvertFrom-Json
+        if ($received.MessageType -eq [System.Net.WebSockets.WebSocketMessageType]::Text) {
+            Write-Host "   (control message: $($frame.type))"
+        } elseif ($frame.id -ne $alert.alert_id) {
+            Write-Host "   (an earlier alert of this area, replayed: $($frame.id))"
+        } else {
+            $pushed = $frame
+        }
+    }
     $elapsed = [int]([DateTime]::UtcNow - $sent).TotalMilliseconds
     Write-Host "   received '$($pushed.title)' (severity: $($pushed.severity)); $elapsed ms since the request was sent, including the HTTP call" -ForegroundColor Green
 
