@@ -10,6 +10,6 @@ pub use db::{
 };
 pub use redis::{
     AckCursorStore, AlertStatsStore, DeviceLocationStore, PresenceRegistry, RevocationStore,
-    ShardRegistry, WsTicketStore,
+    ShardRegistry, WorkerPoolRegistry, WsTicketStore,
 };
 pub use sqlx::PgPool;

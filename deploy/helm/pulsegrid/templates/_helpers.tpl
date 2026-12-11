@@ -73,6 +73,34 @@ app.kubernetes.io/component: {{ .component }}
 {{- end -}}
 {{- end -}}
 
+{{- define "pulsegrid.poolName" -}}
+{{- printf "%s-pool-%s" (include "pulsegrid.fullname" .ctx) .pool.name -}}
+{{- end -}}
+
+{{/*
+The URL a pool's workers give out. `{hostname}` is replaced by each worker
+with its pod name, so every pod has its own address.
+*/}}
+{{- define "pulsegrid.poolPublicUrl" -}}
+{{- $ctx := .ctx -}}
+{{- if .pool.publicUrl -}}
+{{- .pool.publicUrl -}}
+{{- else if $ctx.Values.ingress.enabled -}}
+{{- printf "%s://{hostname}.%s" (ternary "wss" "ws" $ctx.Values.ingress.tls) $ctx.Values.ingress.workerHostSuffix -}}
+{{- else -}}
+{{- printf "ws://{hostname}.%s.%s.svc:%v" (include "pulsegrid.poolName" .) $ctx.Release.Namespace $ctx.Values.workers.port -}}
+{{- end -}}
+{{- end -}}
+
+{{/* The most pods a pool can have. */}}
+{{- define "pulsegrid.poolMaxReplicas" -}}
+{{- if and .autoscaling .autoscaling.enabled -}}
+{{- .autoscaling.maxReplicas -}}
+{{- else -}}
+{{- .replicas -}}
+{{- end -}}
+{{- end -}}
+
 {{/* Connection URLs of the in-cluster dependencies (devDependencies). */}}
 {{- define "pulsegrid.dev.databaseUrl" -}}
 {{- printf "postgres://pulsegrid:%s@%s-postgres:5432/pulsegrid" .Values.devDependencies.postgres.password (include "pulsegrid.fullname" .) -}}
@@ -121,6 +149,50 @@ shard prefix or a name, and secrets must be given one way or another.
 {{- $_ := set $seen . $group -}}
 {{- end -}}
 {{- end -}}
+{{- if not (or .Values.workers.groups .Values.workers.pools) -}}
+{{- fail "workers: list at least one group or pool" -}}
+{{- end -}}
+{{- /* A pool entry of n characters stands for 32^(4-n) shards. */ -}}
+{{- $sizes := dict "1" 32768 "2" 1024 "3" 32 "4" 1 -}}
+{{- $pools := dict -}}
+{{- $poolEntries := list -}}
+{{- range .Values.workers.pools -}}
+{{- if hasKey $pools .name -}}
+{{- fail (printf "workers.pools: the name %q is used twice" .name) -}}
+{{- end -}}
+{{- $_ := set $pools .name true -}}
+{{- $pool := . -}}
+{{- $count := 0 -}}
+{{- range .shards -}}
+{{- $count = add $count (get $sizes (toString (len .))) -}}
+{{- $entry := . -}}
+{{- range $shard, $group := $seen -}}
+{{- if hasPrefix $entry $shard -}}
+{{- fail (printf "workers.pools: %q of pool %q covers shard %q of group %q; a shard is held by one worker" $entry $pool.name $shard $group) -}}
+{{- end -}}
+{{- end -}}
+{{- range $poolEntries -}}
+{{- if or (hasPrefix $entry .entry) (hasPrefix .entry $entry) -}}
+{{- fail (printf "workers.pools: %q of pool %q overlaps %q of pool %q" $entry $pool.name .entry .pool) -}}
+{{- end -}}
+{{- end -}}
+{{- $poolEntries = append $poolEntries (dict "entry" $entry "pool" $pool.name) -}}
+{{- end -}}
+{{- if gt (int $count) 1024 -}}
+{{- fail (printf "workers.pools: pool %q has %d shards, more than 1024; use longer prefixes" .name (int $count)) -}}
+{{- end -}}
+{{- if and .autoscaling .autoscaling.enabled -}}
+{{- if not .autoscaling.prometheusServerAddress -}}
+{{- fail (printf "workers.pools: pool %q scales automatically, so autoscaling.prometheusServerAddress is required" .name) -}}
+{{- end -}}
+{{- if gt (int .autoscaling.minReplicas) (int .autoscaling.maxReplicas) -}}
+{{- fail (printf "workers.pools: pool %q has autoscaling.minReplicas above maxReplicas" .name) -}}
+{{- end -}}
+{{- end -}}
+{{- if and .publicUrl (not (contains "{hostname}" .publicUrl)) -}}
+{{- fail (printf "workers.pools: the publicUrl of pool %q must contain {hostname}, so each worker has its own address" .name) -}}
+{{- end -}}
+{{- end -}}
 {{- if not .Values.secrets.existingSecret -}}
 {{- if not .Values.secrets.jwtSecret -}}
 {{- fail "secrets.jwtSecret is required (or set secrets.existingSecret)" -}}
@@ -139,6 +211,9 @@ shard prefix or a name, and secrets must be given one way or another.
 {{- range .Values.workers.groups -}}
 {{- if not .publicUrl -}}{{- $all = false -}}{{- end -}}
 {{- end -}}
+{{- range .Values.workers.pools -}}
+{{- if not .publicUrl -}}{{- $all = false -}}{{- end -}}
+{{- end -}}
 {{- if $all -}}true{{- end -}}
 {{- end -}}
 
@@ -147,6 +222,10 @@ shard prefix or a name, and secrets must be given one way or another.
 {{- $urls := list -}}
 {{- range .Values.workers.groups -}}
 {{- $urls = append $urls (printf "http://%s:%v" (include "pulsegrid.workerName" (dict "ctx" $ "group" .)) $.Values.workers.port) -}}
+{{- end -}}
+{{- /* A pool's headless Service answers with one of its pods. */ -}}
+{{- range .Values.workers.pools -}}
+{{- $urls = append $urls (printf "http://%s:%v" (include "pulsegrid.poolName" (dict "ctx" $ "pool" .)) $.Values.workers.port) -}}
 {{- end -}}
 {{- join " " $urls -}}
 {{- end -}}

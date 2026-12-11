@@ -3,7 +3,6 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use domain::{Alert, DeliveryTelemetry};
 use futures_util::StreamExt;
-use tokio::task::JoinHandle;
 
 use crate::connection_registry::{BroadcastResult, ConnectionRegistry};
 use crate::WorkerState;
@@ -35,29 +34,29 @@ pub fn fanout(
     })
 }
 
-/// Subscribes to `alerts.geo.<prefix>` for every shard this worker owns and
-/// keeps each subscription alive (resubscribing if it ever ends).
-pub fn spawn_shard_subscribers(state: &WorkerState) -> Vec<JoinHandle<()>> {
-    state
-        .config
-        .owned_prefixes
-        .iter()
-        .cloned()
-        .map(|prefix| tokio::spawn(run_shard(state.clone(), prefix)))
-        .collect()
-}
-
-async fn run_shard(state: WorkerState, prefix: String) {
+/// Subscribes to `alerts.geo.<prefix>` and keeps the subscription alive
+/// (resubscribing if it ever ends) until the task is aborted, which is how a
+/// shard that moved to another worker is let go. `ready` is told once the
+/// first subscription is live.
+pub async fn run_shard(
+    state: WorkerState,
+    prefix: String,
+    mut ready: Option<tokio::sync::oneshot::Sender<()>>,
+) {
     let subject = Alert::nats_subject_for_prefix(&prefix);
     loop {
         match state.nats.subscribe(subject.clone()).await {
             Ok(mut subscription) => {
-                state.health.subscription_up();
+                // Counted while live; the guard also uncounts it when the
+                // task is aborted mid-subscription.
+                let _up = state.health.subscription_guard();
+                if let Some(tx) = ready.take() {
+                    let _ = tx.send(());
+                }
                 tracing::info!(shard = %prefix, %subject, "subscribed to alerts");
                 while let Some(message) = subscription.next().await {
                     on_alert(&state, &prefix, message.payload);
                 }
-                state.health.subscription_down();
                 tracing::warn!(shard = %prefix, "alert subscription ended; resubscribing");
             }
             Err(e) => {

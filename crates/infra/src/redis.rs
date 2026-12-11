@@ -148,6 +148,66 @@ end
 return 0
 "#;
 
+/// Renews one member of a worker pool and returns every live member.
+/// Scores are expiry times in milliseconds on the Redis server's clock, so
+/// the workers' own clocks never matter. Members whose time ran out are
+/// removed first. KEYS[1] = the pool's set, ARGV = member, ttl in ms.
+const POOL_HEARTBEAT_LUA: &str = r#"
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)
+redis.call('ZADD', KEYS[1], now + tonumber(ARGV[2]), ARGV[1])
+redis.call('PEXPIRE', KEYS[1], tonumber(ARGV[2]) * 10)
+return redis.call('ZRANGE', KEYS[1], 0, -1)
+"#;
+
+/// The members of a pool of workers that share their shards out among
+/// themselves (`FANOUT_WORKER_SHARD_POOL`). A member is a worker's public
+/// URL; it stays in the set while the worker keeps calling `heartbeat`.
+#[derive(Clone)]
+pub struct WorkerPoolRegistry {
+    pool: Pool,
+}
+
+impl WorkerPoolRegistry {
+    pub fn new(pool: Pool) -> Self {
+        Self { pool }
+    }
+
+    fn key(pool_name: &str) -> String {
+        format!("worker-pool:{pool_name}:members")
+    }
+
+    /// Keeps `member` in the pool for another `ttl_secs` and returns the
+    /// live members, sorted, so every worker sees the same list.
+    pub async fn heartbeat(
+        &self,
+        pool_name: &str,
+        member: &str,
+        ttl_secs: u64,
+    ) -> Result<Vec<String>, AppError> {
+        let mut members: Vec<String> = eval(
+            &self.pool,
+            POOL_HEARTBEAT_LUA,
+            Self::key(pool_name),
+            &[member.to_string(), (ttl_secs * 1000).to_string()],
+        )
+        .await?;
+        members.sort();
+        Ok(members)
+    }
+
+    /// Takes `member` out of the pool at once (a graceful shutdown), so the
+    /// others take its shards without waiting for it to expire.
+    pub async fn leave(&self, pool_name: &str, member: &str) -> Result<(), AppError> {
+        let mut c = conn(&self.pool).await?;
+        c.zrem::<_, _, ()>(Self::key(pool_name), member)
+            .await
+            .map_err(cache_err)?;
+        Ok(())
+    }
+}
+
 /// Maps a geohash shard prefix to the base WebSocket URL of the
 /// fanout-worker instance that currently owns it. Ownership is a lease:
 /// the owner refreshes it periodically (`claim_shard`) and releases it on

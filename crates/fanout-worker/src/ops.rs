@@ -16,15 +16,16 @@ pub async fn health() -> &'static str {
     "ok"
 }
 
-/// Readiness: the worker holds its shard leases, is subscribed to every shard,
-/// and can reach Redis and NATS. A worker that is not ready is not doing its
+/// Readiness: the worker holds its shard leases (in a pool: every shard
+/// assigned to it), is subscribed to every shard it holds, and can reach
+/// Redis and NATS. A worker that is not ready is not doing its
 /// job, so an orchestrator should stop sending it traffic (or restart it).
 pub async fn ready(State(state): State<WorkerState>) -> Response {
     let redis_ok = infra::redis::ping(&state.redis).await.is_ok();
     let nats_ok = infra::nats::is_connected(&state.nats);
-    let lease_ok = state.lease.is_healthy();
+    let lease_ok = state.ownership.is_healthy();
     let subscriptions = state.health.subscriptions_up.load(Ordering::Relaxed);
-    let subscriptions_ok = subscriptions >= state.health.expected_subscriptions;
+    let subscriptions_ok = subscriptions >= state.held.len();
     let all_ok = redis_ok && nats_ok && lease_ok && subscriptions_ok;
 
     let word = |ok: bool| if ok { "ok" } else { "unavailable" };
@@ -44,6 +45,15 @@ pub async fn ready(State(state): State<WorkerState>) -> Response {
                 "subscriptions": word(subscriptions_ok),
             },
             "connections": state.registry.connection_count(),
+            "shards": state.held.snapshot(),
+            "pool": match &state.ownership {
+                crate::ownership::Ownership::Pool(pool) => json!({
+                    "name": pool.name(),
+                    "members": pool.member_count(),
+                    "shards": pool.shard_count(),
+                }),
+                crate::ownership::Ownership::Fixed(_) => serde_json::Value::Null,
+            },
         })),
     )
         .into_response()
@@ -59,7 +69,15 @@ pub async fn metrics(State(state): State<WorkerState>) -> Response {
     state
         .metrics
         .lease_healthy
-        .set(i64::from(state.lease.is_healthy()));
+        .set(i64::from(state.ownership.is_healthy()));
+    state.metrics.shards_held.set(state.held.len() as i64);
+    if let crate::ownership::Ownership::Pool(pool) = &state.ownership {
+        state
+            .metrics
+            .pool_connections
+            .with(&[pool.name()])
+            .set(state.registry.connection_count() as i64);
+    }
     state
         .metrics
         .subscriptions_up

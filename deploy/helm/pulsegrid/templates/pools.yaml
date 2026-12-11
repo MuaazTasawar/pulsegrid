@@ -1,0 +1,228 @@
+{{- $w := .Values.workers -}}
+{{- range $pool := $w.pools }}
+{{- $name := include "pulsegrid.poolName" (dict "ctx" $ "pool" $pool) }}
+{{- $component := printf "pool-%s" $pool.name }}
+{{- $auto := $pool.autoscaling | default dict }}
+---
+# Workers of pool {{ $pool.name }}: they share the pool's shards out among
+# themselves and rebalance when one joins or leaves. A StatefulSet gives each
+# pod a stable name, which is its name in the pool, so a restarted pod takes
+# back the same shards.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "pulsegrid.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $component }}
+    pulsegrid.io/role: worker
+spec:
+  serviceName: {{ $name }}
+  {{- if not $auto.enabled }}
+  replicas: {{ $pool.replicas }}
+  {{- end }}
+  # Pods start and stop independently: the pool sorts the shards out.
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      {{- include "pulsegrid.selectorLabels" (dict "ctx" $ "component" $component) | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "pulsegrid.selectorLabels" (dict "ctx" $ "component" $component) | nindent 8 }}
+        pulsegrid.io/role: worker
+        {{- with $.Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") $ | sha256sum }}
+        {{- if not $.Values.serviceMonitor.enabled }}
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ $w.port | quote }}
+        prometheus.io/path: /metrics
+        {{- end }}
+        {{- with $.Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "pulsegrid.serviceAccountName" $ }}
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ $w.terminationGracePeriodSeconds }}
+      {{- with $.Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml $.Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: worker
+          image: {{ include "pulsegrid.image" $ }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          command: ["fanout-worker"]
+          ports:
+            - name: http
+              containerPort: {{ $w.port }}
+          env:
+            - name: PULSEGRID_ENV
+              value: {{ $.Values.environment | quote }}
+            - name: FANOUT_WORKER_PORT
+              value: {{ $w.port | quote }}
+            - name: FANOUT_WORKER_SHARD_POOL
+              value: {{ join "," $pool.shards | quote }}
+            - name: FANOUT_WORKER_POOL_NAME
+              value: {{ $pool.name | quote }}
+            # HOSTNAME is the pod name; the worker puts it in the URL.
+            - name: WORKER_PUBLIC_URL
+              value: {{ include "pulsegrid.poolPublicUrl" (dict "ctx" $ "pool" $pool) | quote }}
+            - name: LOG_FORMAT
+              value: {{ $.Values.config.logFormat | quote }}
+            - name: RUST_LOG
+              value: {{ $.Values.config.rustLog | quote }}
+            - name: RATE_LIMIT_DISABLED
+              value: {{ $.Values.config.rateLimitDisabled | quote }}
+            - name: TRUST_PROXY_HEADERS
+              value: {{ $.Values.ingress.enabled | quote }}
+            - name: SHARD_LEASE_TTL_SECS
+              value: {{ $w.shardLeaseTtlSecs | quote }}
+            - name: WS_CONNECT_RATE_PER_SEC
+              value: {{ $w.wsConnectRatePerSec | quote }}
+            - name: WS_CONNECT_BURST
+              value: {{ $w.wsConnectBurst | quote }}
+            - name: REPLAY_MAX_ALERTS
+              value: {{ $w.replayMaxAlerts | quote }}
+            - name: ALERT_STREAM_MAX_AGE_SECS
+              value: {{ $.Values.coordinator.alertStreamMaxAgeSecs | quote }}
+            {{- include "pulsegrid.secretEnv" (dict "ctx" $ "name" "REDIS_URL" "key" "redis-url") | nindent 12 }}
+            {{- include "pulsegrid.secretEnv" (dict "ctx" $ "name" "NATS_URL" "key" "nats-url") | nindent 12 }}
+            {{- include "pulsegrid.secretEnv" (dict "ctx" $ "name" "OPERATOR_API_KEYS" "key" "operator-api-keys") | nindent 12 }}
+            {{- include "pulsegrid.extraEnv" $.Values.config.extraEnv | nindent 12 }}
+            {{- include "pulsegrid.extraEnv" $w.extraEnv | nindent 12 }}
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 2
+            failureThreshold: 60
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+          # Not ready until it holds every shard assigned to it (a shard
+          # another member still holds is handed over within a few seconds)
+          # and is subscribed to each.
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            periodSeconds: 5
+            failureThreshold: 2
+          resources:
+            {{- toYaml $w.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml $.Values.securityContext | nindent 12 }}
+      {{- with $w.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $w.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $w.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+# Gives every pod of the pool a DNS name, <pod>.{{ $name }}, which is the
+# default address devices are sent to.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "pulsegrid.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $component }}
+    pulsegrid.io/role: worker
+spec:
+  clusterIP: None
+  # A pod is in the lease registry before it is ready; its name must
+  # resolve by then.
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "pulsegrid.selectorLabels" (dict "ctx" $ "component" $component) | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ $w.port }}
+      targetPort: http
+{{- if $.Values.ingress.enabled }}
+{{- range $i := until (int (include "pulsegrid.poolMaxReplicas" $pool)) }}
+---
+# One Service per possible pod, so the ingress can send each pod's host to
+# that pod alone.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ printf "%s-%d" $name $i }}
+  labels:
+    {{- include "pulsegrid.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $component }}
+    pulsegrid.io/role: worker
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "pulsegrid.selectorLabels" (dict "ctx" $ "component" $component) | nindent 4 }}
+    statefulset.kubernetes.io/pod-name: {{ printf "%s-%d" $name $i }}
+  ports:
+    - name: http
+      port: {{ $w.port }}
+      targetPort: http
+{{- end }}
+{{- end }}
+{{- if $auto.enabled }}
+---
+# Scales the pool on the connections its workers hold. Needs KEDA in the
+# cluster and a Prometheus that scrapes the workers.
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "pulsegrid.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $component }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: StatefulSet
+    name: {{ $name }}
+  minReplicaCount: {{ $auto.minReplicas }}
+  maxReplicaCount: {{ $auto.maxReplicas }}
+  pollingInterval: {{ $auto.pollingIntervalSecs | default 30 }}
+  cooldownPeriod: {{ $auto.cooldownPeriodSecs | default 300 }}
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        # Every scale step moves shards and reconnects their devices, so
+        # scale down slowly and one pod at a time.
+        scaleDown:
+          stabilizationWindowSeconds: {{ $auto.scaleDownStabilizationSecs | default 600 }}
+          policies:
+            - type: Pods
+              value: 1
+              periodSeconds: 120
+        scaleUp:
+          stabilizationWindowSeconds: 60
+          policies:
+            - type: Pods
+              value: 2
+              periodSeconds: 60
+  triggers:
+    - type: prometheus
+      metadata:
+        serverAddress: {{ $auto.prometheusServerAddress | quote }}
+        query: {{ $auto.query | default (printf "sum(pulsegrid_worker_pool_connections{pool=%q})" $pool.name) | quote }}
+        # The target per pod: KEDA divides the query's value by it.
+        threshold: {{ $auto.connectionsPerPod | quote }}
+{{- end }}
+{{- end }}

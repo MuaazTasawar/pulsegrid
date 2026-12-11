@@ -12,10 +12,14 @@ Worker groups (devices are sent to the worker that holds their shard):
 {{- range .Values.workers.groups }}
   {{ .name }}: {{ join "," .shards }} -> {{ include "pulsegrid.workerPublicUrl" (dict "ctx" $ "group" .) }}
 {{- end }}
+{{- range .Values.workers.pools }}
+  pool {{ .name }}: {{ join "," .shards }} shared by {{ if and .autoscaling .autoscaling.enabled }}{{ .autoscaling.minReplicas }}-{{ .autoscaling.maxReplicas }} (KEDA){{ else }}{{ .replicas }}{{ end }} pods -> {{ include "pulsegrid.poolPublicUrl" (dict "ctx" $ "pool" .) }}
+{{- end }}
 {{- if and (not .Values.ingress.enabled) (not (include "pulsegrid.hasPublicUrls" .)) }}
 
 The worker URLs above are cluster-internal: devices outside the cluster
-cannot reach them. Enable the ingress or set workers.groups[].publicUrl.
+cannot reach them. Enable the ingress or set workers.groups[].publicUrl
+(workers.pools[].publicUrl, with {hostname}).
 {{- end }}
 {{- if .Values.devDependencies.enabled }}
 

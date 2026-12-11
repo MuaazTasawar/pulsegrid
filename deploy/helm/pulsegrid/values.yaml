@@ -83,10 +83,10 @@ coordinator:
   tolerations: []
   affinity: {}
 
-# Fanout workers. Each group is one pod that holds its shard prefixes
-# exclusively (a lease in Redis), so groups must not share a prefix and each
-# group runs exactly one replica. To add capacity, split the prefixes into
-# more groups. A device's shard is the 4-character geohash prefix of its
+# Fanout workers, as groups and/or pools. Each group is one pod that holds
+# its shard prefixes exclusively (a lease in Redis), so groups must not share
+# a prefix and each group runs exactly one replica. To add capacity, split
+# the prefixes into more groups, or use a pool (below). A device's shard is the 4-character geohash prefix of its
 # position.
 workers:
   port: 8081
@@ -116,9 +116,38 @@ workers:
       # means the group's in-cluster Service, which only works for clients
       # inside the cluster. With ingress.enabled, the ingress host is used.
       publicUrl: ""
+  # Pools: workers that share a set of shards out among themselves and
+  # rebalance when one is added or removed, so a pool can be scaled (by hand
+  # or by KEDA) without listing shards per pod. Each pool is a StatefulSet.
+  # A pool's shards must not overlap a group's or another pool's.
+  pools: []
+  # - name: p
+  #   # Geohash prefixes of 1 to 4 characters; a shorter one stands for
+  #   # every shard under it ("tkr" = the 32 shards tkr0..tkrz). At most
+  #   # 1024 shards per pool.
+  #   shards: [tkr, tks]
+  #   replicas: 2
+  #   # Must contain {hostname} (each pod's name). Empty means the pod's
+  #   # in-cluster name, or <pod>.<ingress.workerHostSuffix> with the ingress.
+  #   publicUrl: ""
+  #   # Scales the pool on its connections with KEDA (needs KEDA and a
+  #   # Prometheus that scrapes the workers); replicas is then ignored.
+  #   autoscaling:
+  #     enabled: false
+  #     minReplicas: 2
+  #     maxReplicas: 10
+  #     connectionsPerPod: 5000
+  #     prometheusServerAddress: http://prometheus.monitoring:9090
+  #     # Optional: a different query; the default sums
+  #     # pulsegrid_worker_pool_connections of the pool.
+  #     query: ""
+  #     pollingIntervalSecs: 30
+  #     cooldownPeriodSecs: 300
+  #     scaleDownStabilizationSecs: 600
 
-# Optional ingress: one host for the coordinator, and one host per worker
-# group (devices connect to their shard's worker directly).
+# Optional ingress: one host for the coordinator, one host per worker group
+# and one per possible pod of each pool (devices connect to their shard's
+# worker directly).
 ingress:
   enabled: false
   className: ""

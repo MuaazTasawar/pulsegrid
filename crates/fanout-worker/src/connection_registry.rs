@@ -191,6 +191,27 @@ impl ConnectionRegistry {
             .map(|c| c.sender.clone())
     }
 
+    /// Sends `text` to every connection of `shard_prefix` and closes them
+    /// (the shard moved to another worker). Returns how many there were.
+    pub fn close_shard(&self, shard_prefix: &str, text: &str) -> usize {
+        let Some((_, shard)) = self.inner.by_shard.remove(shard_prefix) else {
+            return 0;
+        };
+        let mut closed = 0;
+        for entry in shard.iter() {
+            let conn = entry.value();
+            self.inner
+                .by_device
+                .remove_if(entry.key(), |_, c| c.id == conn.id);
+            let _ = conn.sender.try_send(Outbound::Control {
+                text: text.to_string(),
+                close: true,
+            });
+            closed += 1;
+        }
+        closed
+    }
+
     /// Closes every connection (used when the worker shuts down).
     pub fn close_all(&self) {
         for entry in self.inner.by_device.iter() {

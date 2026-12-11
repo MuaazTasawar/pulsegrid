@@ -157,7 +157,7 @@ pub async fn authorize(
         )
     })?;
 
-    if !state.owned.contains(&record.shard_prefix) {
+    if !state.held.contains(&record.shard_prefix) {
         let mut rejection = Rejection::new(
             StatusCode::MISDIRECTED_REQUEST,
             "wrong_shard",

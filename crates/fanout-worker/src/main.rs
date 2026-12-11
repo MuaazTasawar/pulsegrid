@@ -19,7 +19,7 @@ async fn main() -> anyhow::Result<()> {
 
     tracing::info!(
         instance_id = %config.instance_id,
-        shards = ?config.owned_prefixes,
+        shards = ?config.shards,
         "starting fanout-worker"
     );
     infra::operator_keys::log_operator_keys(&config.operator_keys, "the /admin endpoints");
@@ -45,6 +45,9 @@ async fn main() -> anyhow::Result<()> {
     )
     .with_graceful_shutdown(async move {
         shutdown_signal().await;
+        // A pool member leaves the pool first, so its devices are told their
+        // shard moved before the sockets close.
+        closing.ownership.leave_pool(&closing).await;
         // Open WebSockets would keep a graceful shutdown waiting forever.
         closing.registry.close_all();
         let _ = signalled_tx.send(());
@@ -65,7 +68,8 @@ async fn main() -> anyhow::Result<()> {
     for task in tasks {
         task.abort();
     }
-    state.lease.release_all().await;
+    state.subscriptions.stop_all();
+    state.ownership.release_all(&state).await;
     tracing::info!("shard leases released; bye");
     Ok(())
 }

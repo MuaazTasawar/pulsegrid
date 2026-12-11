@@ -60,7 +60,7 @@ pub fn handle_control(registry: &ConnectionRegistry, subject: &str, payload: &[u
             }
         }
         // Produced by workers for devices, never meant to arrive here.
-        ServerMessage::ReplayComplete { .. } => Handled::Ignored,
+        ServerMessage::ReplayComplete { .. } | ServerMessage::ShardMoved { .. } => Handled::Ignored,
     }
 }
 

@@ -1,0 +1,22 @@
+# Lint-only values (.github/workflows/ci.yml, job "helm"): a pool scaled by
+# KEDA behind the ingress, so the ScaledObject and the per-pod hosts render.
+secrets:
+  jwtSecret: x
+  databaseUrl: postgres://db
+  redisUrl: redis://r
+  natsUrl: nats://n
+ingress:
+  enabled: true
+  tls: true
+workers:
+  groups: []
+  pools:
+    - name: p
+      shards: [tkr, tks]
+      replicas: 2
+      autoscaling:
+        enabled: true
+        minReplicas: 2
+        maxReplicas: 4
+        connectionsPerPod: 5000
+        prometheusServerAddress: http://prometheus.monitoring:9090

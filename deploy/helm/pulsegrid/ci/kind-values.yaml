@@ -34,5 +34,11 @@ workers:
     - name: b
       shards: [tkrs, tkrv]
       publicUrl: ws://localhost:18082
+  # A pool of 32 shards (tkq0..tkqz) shared by two pods; the job scales it
+  # and checks that every shard is held exactly once at each size.
+  pools:
+    - name: p
+      shards: [tkq]
+      replicas: 2
 tests:
   dispatchAlert: true

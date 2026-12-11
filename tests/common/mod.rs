@@ -316,17 +316,23 @@ pub struct Worker {
 }
 
 impl Worker {
-    async fn shutdown(&mut self) {
+    /// Stops the worker the way a deploy would: sockets closed, leases
+    /// released, and (in a pool) the pool left.
+    pub async fn shutdown(&mut self) {
+        // The same order as the binary.
+        self.state.ownership.leave_pool(&self.state).await;
         self.state.registry.close_all();
         for task in &self.tasks {
             task.abort();
         }
-        self.state.lease.release_all().await;
+        self.state.subscriptions.stop_all();
+        self.state.ownership.release_all(&self.state).await;
     }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        self.state.subscriptions.stop_all();
         for task in &self.tasks {
             task.abort();
         }
@@ -376,6 +382,35 @@ async fn spawn_coordinator(database_url: &str, redis_url: &str, nats_url: &str) 
 }
 
 async fn spawn_worker(redis_url: &str, nats_url: &str) -> Worker {
+    spawn_worker_with(
+        redis_url,
+        nats_url,
+        ("FANOUT_WORKER_SHARD_PREFIXES", SHARD_PREFIXES),
+        None,
+    )
+    .await
+}
+
+/// Starts a worker of the pool `pool` that shares `shards` (a
+/// FANOUT_WORKER_SHARD_POOL value) with the pool's other members. Returns
+/// once it holds every shard assigned to it (the others have handed theirs
+/// over) and is subscribed to each.
+pub async fn spawn_pool_worker(stack: &Stack, pool: &str, shards: &str) -> Worker {
+    spawn_worker_with(
+        &stack.redis_url,
+        &stack.nats_url,
+        ("FANOUT_WORKER_SHARD_POOL", shards),
+        Some(pool),
+    )
+    .await
+}
+
+async fn spawn_worker_with(
+    redis_url: &str,
+    nats_url: &str,
+    shards: (&str, &str),
+    pool: Option<&str>,
+) -> Worker {
     fanout_worker::install_crypto_provider();
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local addr");
@@ -384,7 +419,11 @@ async fn spawn_worker(redis_url: &str, nats_url: &str) -> Worker {
     let vars = lookup(&[
         ("REDIS_URL", redis_url.to_owned()),
         ("NATS_URL", nats_url.to_owned()),
-        ("FANOUT_WORKER_SHARD_PREFIXES", SHARD_PREFIXES.to_owned()),
+        (shards.0, shards.1.to_owned()),
+        (
+            "FANOUT_WORKER_POOL_NAME",
+            pool.unwrap_or_default().to_owned(),
+        ),
         ("FANOUT_WORKER_PORT", addr.port().to_string()),
         ("WORKER_PUBLIC_URL", ws_url.clone()),
         ("OPERATOR_API_KEYS", operator_keys()),
@@ -406,10 +445,20 @@ async fn spawn_worker(redis_url: &str, nats_url: &str) -> Worker {
     }));
 
     // Wait until every shard subscription is live, or alerts could be missed.
+    // A pool member waits until a round has ended with every shard assigned
+    // to it held (the same condition as its readiness).
     let deadline = Instant::now() + Duration::from_secs(15);
-    while state.health.subscriptions_up.load(Ordering::Relaxed)
-        < state.health.expected_subscriptions
-    {
+    let settled = |state: &fanout_worker::WorkerState| match &state.ownership {
+        fanout_worker::ownership::Ownership::Pool(_) => {
+            state.ownership.is_healthy()
+                && state.health.subscriptions_up.load(Ordering::Relaxed) >= state.held.len()
+        }
+        fanout_worker::ownership::Ownership::Fixed(_) => {
+            !state.held.is_empty()
+                && state.health.subscriptions_up.load(Ordering::Relaxed) >= state.held.len()
+        }
+    };
+    while !settled(&state) {
         assert!(
             Instant::now() < deadline,
             "the worker's shard subscriptions never came up"

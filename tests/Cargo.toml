@@ -62,5 +62,9 @@ name = "audit_test"
 path = "audit_test.rs"
 
 [[test]]
+name = "pool_test"
+path = "pool_test.rs"
+
+[[test]]
 name = "metrics_contract_test"
 path = "metrics_contract_test.rs"

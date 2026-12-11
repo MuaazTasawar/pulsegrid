@@ -347,10 +347,10 @@ These are listed so no one mistakes the system for something it isn't.
 - [x] Per-route, per-shard and end-to-end delivery metrics, process metrics, a Grafana dashboard, and alert rules that are all tested and checked against the code
 - [x] Operator roles (viewer, dispatcher, admin) and key expiry, with refusals audited and an alert before an operator is locked out
 - [x] Helm chart with worker groups, ingress, ServiceMonitor and `helm test`, installed and tested end to end in kind on every push
+- [x] Worker pools: shards shared out automatically (rendezvous hashing) and handed over when a worker joins or leaves; scaled by KEDA on connection count
 
 **Next**
 - [ ] Single sign-on for the dashboard
-- [ ] Automatic shard assignment; worker autoscaling by connection count
 - [ ] Benchmarks at higher device counts, and on separate hosts
 - [ ] High-availability setups for Postgres, Redis and NATS
 

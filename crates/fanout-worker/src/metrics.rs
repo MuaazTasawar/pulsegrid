@@ -22,6 +22,12 @@ pub struct WorkerMetrics {
     pub control_messages: Arc<CounterVec>,
     pub lease_healthy: Arc<Gauge>,
     pub subscriptions_up: Arc<Gauge>,
+    pub shards_held: Arc<Gauge>,
+    pub pool_shards: Arc<Family<Gauge>>,
+    pub pool_shards_held: Arc<Family<Gauge>>,
+    pub pool_members: Arc<Family<Gauge>>,
+    pub pool_connections: Arc<Family<Gauge>>,
+    pub shard_handoffs: Arc<CounterVec>,
 }
 
 impl WorkerMetrics {
@@ -94,6 +100,35 @@ impl WorkerMetrics {
             subscriptions_up: registry.gauge(
                 "pulsegrid_worker_subscriptions_up",
                 "Shard subscriptions currently active.",
+            ),
+            shards_held: registry.gauge(
+                "pulsegrid_worker_shards_held",
+                "Shards this worker holds right now.",
+            ),
+            pool_shards: registry.gauge_family(
+                "pulsegrid_worker_pool_shards",
+                "Shards the pool serves in total (pool mode only).",
+                &["pool"],
+            ),
+            pool_shards_held: registry.gauge_family(
+                "pulsegrid_worker_pool_shards_held",
+                "Shards of the pool this worker holds (pool mode only). Summed over the pool's workers it should equal pulsegrid_worker_pool_shards.",
+                &["pool"],
+            ),
+            pool_members: registry.gauge_family(
+                "pulsegrid_worker_pool_members",
+                "Live members of the pool as this worker last saw them (pool mode only).",
+                &["pool"],
+            ),
+            pool_connections: registry.gauge_family(
+                "pulsegrid_worker_pool_connections",
+                "WebSocket connections held by this worker, labelled with its pool (pool mode only). The default autoscaling query sums it over the pool.",
+                &["pool"],
+            ),
+            shard_handoffs: registry.counter_vec(
+                "pulsegrid_worker_shard_handoffs_total",
+                "Shards this worker claimed, released to another member, or lost, in pool mode.",
+                "event",
             ),
             registry,
         })

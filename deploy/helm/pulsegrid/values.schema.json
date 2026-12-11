@@ -213,9 +213,7 @@
     "workers": {
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "groups"
-      ],
+      "required": [],
       "properties": {
         "port": {
           "type": "integer",
@@ -270,7 +268,7 @@
         },
         "groups": {
           "type": "array",
-          "minItems": 1,
+          "minItems": 0,
           "items": {
             "type": "object",
             "additionalProperties": false,
@@ -297,6 +295,102 @@
               "publicUrl": {
                 "type": "string",
                 "pattern": "^(wss?://.+)?$"
+              }
+            }
+          }
+        },
+        "pools": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "shards",
+              "replicas"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[a-z0-9]([a-z0-9-]{0,14}[a-z0-9])?$",
+                "description": "Lowercase letters, digits and -, at most 16 characters: it ends up in pod and host names."
+              },
+              "shards": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "pattern": "^[0-9b-hjkmnp-z]{1,4}$",
+                  "description": "A geohash prefix of 1 to 4 characters (0-9 and b-z without a, i, l, o); shorter ones stand for every shard under them."
+                }
+              },
+              "replicas": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 100
+              },
+              "publicUrl": {
+                "type": "string",
+                "pattern": "^(wss?://.+)?$"
+              },
+              "autoscaling": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "minReplicas": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "maxReplicas": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100
+                  },
+                  "connectionsPerPod": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "prometheusServerAddress": {
+                    "type": "string"
+                  },
+                  "query": {
+                    "type": "string"
+                  },
+                  "pollingIntervalSecs": {
+                    "type": "integer",
+                    "minimum": 5
+                  },
+                  "cooldownPeriodSecs": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "scaleDownStabilizationSecs": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "if": {
+                  "properties": {
+                    "enabled": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "enabled"
+                  ]
+                },
+                "then": {
+                  "required": [
+                    "minReplicas",
+                    "maxReplicas",
+                    "connectionsPerPod",
+                    "prometheusServerAddress"
+                  ]
+                }
               }
             }
           }

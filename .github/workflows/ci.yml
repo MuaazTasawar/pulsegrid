@@ -165,7 +165,8 @@ jobs:
     # in-cluster Postgres, Redis and NATS, and checks the release end to end:
     # `helm test`, then scripts/smoke.ps1 (register, WebSocket, alert,
     # delivery) through port-forwards, then a worker restart that must hand
-    # its shard leases over cleanly.
+    # its shard leases over cleanly, then a worker pool scaled up and down
+    # that must keep every shard held exactly once.
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -200,6 +201,9 @@ jobs:
             --set secrets.redisUrl=redis://r --set secrets.natsUrl=nats://n \
             --set ingress.enabled=true --set ingress.tls=true \
             --set serviceMonitor.enabled=true --set coordinator.autoscaling.enabled=true
+          helm lint --strict "$CHART" -f "$CHART/ci/autoscaling-values.yaml"
+          helm template t "$CHART" -f "$CHART/ci/autoscaling-values.yaml" \
+            | grep -q "kind: ScaledObject"
       - name: Values that do not fit together are refused
         run: |
           # refused <text the error must contain> <helm arguments...>
@@ -220,6 +224,17 @@ jobs:
             -f "$CHART/ci/kind-values.yaml" --set 'workers.groups[0].shards={tkra}'
           refused "value must be one of" \
             -f "$CHART/ci/kind-values.yaml" --set environment=staging
+          refused 'covers shard "tkrs" of group "b"' \
+            -f "$CHART/ci/kind-values.yaml" --set 'workers.pools[0].shards={tkr}'
+          refused "more than 1024" \
+            -f "$CHART/ci/kind-values.yaml" --set 'workers.pools[0].shards={tj,th}'
+          refused "must contain {hostname}" \
+            -f "$CHART/ci/kind-values.yaml" --set 'workers.pools[0].publicUrl=ws://w:8081'
+          refused "prometheusServerAddress is required" \
+            -f "$CHART/ci/autoscaling-values.yaml" \
+            --set 'workers.pools[0].autoscaling.prometheusServerAddress='
+          refused "at least one group or pool" \
+            -f "$CHART/ci/kind-values.yaml" --set 'workers.groups=null' --set 'workers.pools=null'
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       # Reuses the layer cache the docker job writes on main, so only the
       # application crates are compiled again.
@@ -264,6 +279,20 @@ jobs:
           kubectl rollout restart "deployment/$RELEASE-pulsegrid-worker-a"
           kubectl rollout status "deployment/$RELEASE-pulsegrid-worker-a" --timeout 3m
           helm test "$RELEASE" --logs --timeout 2m
+      - name: A worker pool shares its shards at every size
+        run: |
+          pool="$RELEASE-pulsegrid-pool-p"
+          check() { bash "$CHART/ci/check-pool.sh" "$pool" "$1" 32; }
+          check 2
+          kubectl scale "statefulset/$pool" --replicas 3
+          check 3
+          kubectl scale "statefulset/$pool" --replicas 1
+          check 1
+          kubectl scale "statefulset/$pool" --replicas 2
+          check 2
+          # A restarted member takes its own shards back.
+          kubectl delete pod "$pool-1" --wait=false
+          check 2
       - name: Show the cluster state
         if: failure()
         run: |

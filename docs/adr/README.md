@@ -16,6 +16,7 @@ Each record explains one decision that shapes the system: the problem, what was 
 | [0008](0008-named-operator-keys-and-audit-trail.md) | Named operator keys and an audit trail of privileged actions | Accepted |
 | [0009](0009-revocations-in-postgres-and-redis.md) | Revocations are kept in Postgres as well as Redis | Accepted |
 | [0010](0010-operator-roles-and-key-expiry.md) | Three fixed operator roles and key expiry, in the key list | Accepted |
+| [0011](0011-worker-pools-with-rendezvous-hashing.md) | Worker pools: shards shared out by rendezvous hashing over a member list in Redis | Accepted |
 
 To add one, copy the shape of an existing record (Context, Decision, Consequences, Alternatives), give it the next number, and add it to this table.
 
@@ -30,5 +31,5 @@ Choices that matter but do not need a full record.
 | **One isolated stack per end-to-end test** | Tests cannot interfere with each other | Slower; at most two stacks run at once |
 | **Pinned Rust toolchain** | Reproducible builds and no surprise lints in CI | Upgrades are manual |
 | **Hand-rolled Prometheus metrics** | Fewer dependencies | Minimal metrics until expanded |
-| **Worker groups in the Helm chart: one pod each, `Recreate`** | A shard is held by one worker through a lease, so a group cannot have replicas, and the old pod must release its leases before the new one starts | A group restart disconnects its devices for a few seconds; capacity grows by splitting shards over more groups |
+| **Worker groups in the Helm chart: one pod each, `Recreate`** | A shard is held by one worker through a lease, so a group cannot have replicas, and the old pod must release its leases before the new one starts | A group restart disconnects its devices for a few seconds; capacity grows by splitting shards over more groups, or with a [pool](0011-worker-pools-with-rendezvous-hashing.md) |
 | **Exact `f64` JSON round trip (`serde_json` `float_roundtrip`)** | A position sent between processes arrives unchanged; a property test found the difference | Slightly slower float parsing |

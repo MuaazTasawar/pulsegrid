@@ -4,12 +4,12 @@ pub mod control;
 pub mod lease;
 pub mod metrics;
 pub mod ops;
+pub mod ownership;
 pub mod rate_limit;
 pub mod replay;
 pub mod subscriber;
 pub mod ws;
 
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,24 +21,32 @@ use tokio::signal;
 use tokio::task::JoinHandle;
 
 pub use config::Config;
+use config::ShardMode;
 use connection_registry::ConnectionRegistry;
-use lease::ShardLease;
 use metrics::WorkerMetrics;
+use ownership::{HeldShards, Ownership, Subscriptions};
 use replay::ReplayMetrics;
 
 /// Tracks how many shard subscriptions are live (for `/ready`).
+#[derive(Default)]
 pub struct Health {
     pub subscriptions_up: AtomicUsize,
-    pub expected_subscriptions: usize,
 }
 
 impl Health {
-    pub fn subscription_up(&self) {
+    /// Counts one live subscription until the guard is dropped.
+    pub fn subscription_guard(self: &Arc<Self>) -> SubscriptionGuard {
         self.subscriptions_up.fetch_add(1, Ordering::Relaxed);
+        SubscriptionGuard(self.clone())
     }
+}
 
-    pub fn subscription_down(&self) {
-        self.subscriptions_up.fetch_sub(1, Ordering::Relaxed);
+/// See [`Health::subscription_guard`].
+pub struct SubscriptionGuard(Arc<Health>);
+
+impl Drop for SubscriptionGuard {
+    fn drop(&mut self) {
+        self.0.subscriptions_up.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -55,12 +63,14 @@ pub struct WorkerState {
     pub shards: infra::ShardRegistry,
     pub redis: infra::redis::Pool,
     pub nats: infra::nats::Client,
-    pub lease: ShardLease,
+    /// How this worker holds its shards: fixed leases, or a pool.
+    pub ownership: Ownership,
+    /// The shards held right now.
+    pub held: HeldShards,
+    pub subscriptions: Subscriptions,
     pub health: Arc<Health>,
     pub metrics: Arc<WorkerMetrics>,
     pub replay_metrics: Arc<ReplayMetrics>,
-    /// The shard prefixes this worker owns.
-    pub owned: Arc<HashSet<String>>,
 }
 
 /// Installs the TLS crypto provider the NATS client needs. Safe to call more
@@ -83,9 +93,10 @@ pub fn init_tracing(json: bool) {
     let _ = result; // already initialised (for example in tests)
 }
 
-/// Connects to Redis and NATS, claims the shard leases (failing if another
-/// worker already owns one of them) and builds the shared state. Background
-/// tasks are started separately by `start_background_tasks`.
+/// Connects to Redis and NATS and builds the shared state. With fixed
+/// shards it claims their leases now, failing if another worker owns one of
+/// them; a pool member claims its shards in its first rebalancing round,
+/// started by `start_background_tasks`.
 pub async fn build_state(config: Config) -> Result<WorkerState, AppError> {
     let redis = infra::redis::build_pool(&config.redis_url)?;
     infra::redis::ping_with_timeout(&redis, Duration::from_secs(5)).await?;
@@ -97,22 +108,26 @@ pub async fn build_state(config: Config) -> Result<WorkerState, AppError> {
     tracing::info!("nats connected, alert stream ready");
 
     let shards = infra::ShardRegistry::new(redis.clone());
-    let lease = ShardLease::new(
+    let ownership = Ownership::new(
+        &config.shards,
         shards.clone(),
-        config.owned_prefixes.clone(),
-        config.public_url.clone(),
+        infra::WorkerPoolRegistry::new(redis.clone()),
+        &config.public_url,
         config.lease_ttl_secs,
     );
-    lease.acquire_all().await?;
-    tracing::info!(
-        shards = ?config.owned_prefixes,
-        url = %config.public_url,
-        ttl_secs = config.lease_ttl_secs,
-        "shard leases acquired"
-    );
-
-    let expected_subscriptions = config.owned_prefixes.len();
-    let owned: HashSet<String> = config.owned_prefixes.iter().cloned().collect();
+    let held = match (&ownership, &config.shards) {
+        (Ownership::Fixed(lease), ShardMode::Fixed(prefixes)) => {
+            lease.acquire_all().await?;
+            tracing::info!(
+                shards = ?prefixes,
+                url = %config.public_url,
+                ttl_secs = config.lease_ttl_secs,
+                "shard leases acquired"
+            );
+            HeldShards::new(prefixes.iter().cloned())
+        }
+        _ => HeldShards::default(),
+    };
 
     let metrics = WorkerMetrics::new();
     let replay_metrics = ReplayMetrics::new(&metrics.registry);
@@ -128,23 +143,34 @@ pub async fn build_state(config: Config) -> Result<WorkerState, AppError> {
         shards,
         redis,
         nats,
-        lease,
-        health: Arc::new(Health {
-            subscriptions_up: AtomicUsize::new(0),
-            expected_subscriptions,
-        }),
+        ownership,
+        held,
+        subscriptions: Subscriptions::default(),
+        health: Arc::new(Health::default()),
         metrics,
         replay_metrics,
-        owned: Arc::new(owned),
         config: Arc::new(config),
     })
 }
 
-/// Starts the lease renewal, the per-shard alert subscribers and the control
-/// message subscriber. Abort the handles to stop them.
+/// Starts the lease renewal (fixed shards) or the pool's rebalancing loop,
+/// the per-shard alert subscribers and the control message subscriber.
+/// Abort the handles to stop them; per-shard subscriptions are stopped with
+/// `state.subscriptions.stop_all()`.
 pub fn start_background_tasks(state: &WorkerState) -> Vec<JoinHandle<()>> {
-    let mut tasks = vec![state.lease.spawn_refresher()];
-    tasks.extend(subscriber::spawn_shard_subscribers(state));
+    let mut tasks = Vec::new();
+    match &state.ownership {
+        Ownership::Fixed(lease) => {
+            tasks.push(lease.spawn_refresher());
+            let state = state.clone();
+            tasks.push(tokio::spawn(async move {
+                for shard in state.held.snapshot() {
+                    state.subscriptions.start(&state, &shard).await;
+                }
+            }));
+        }
+        Ownership::Pool(pool) => tasks.push(pool.spawn(state)),
+    }
     tasks.push(control::spawn_control_subscriber(state));
     tasks
 }

@@ -56,6 +56,11 @@ pub enum ServerMessage {
     LocationUpdated { lat: f64, lon: f64 },
     /// Sent once after a reconnect replay finished.
     ReplayComplete { replayed: usize },
+    /// The device's shard moved to another worker (a pool rebalanced). The
+    /// connection is closed after this; ask the coordinator for a new
+    /// ticket, which names the new worker, and reconnect. Missed alerts are
+    /// replayed as after any reconnect.
+    ShardMoved { shard_prefix: String },
 }
 
 impl ServerMessage {

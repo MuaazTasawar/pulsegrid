@@ -87,6 +87,9 @@ Both binaries serve `/metrics`. Metrics are hand-rolled (`crates/infra/src/metri
 | `pulsegrid_worker_replay_duration_seconds` | worker | histogram | Time for a reconnect replay that completed |
 | `pulsegrid_worker_replays_total`, `pulsegrid_worker_replayed_alerts_total`, `pulsegrid_worker_replay_failures_total` | worker | counter | Replays, alerts they sent, and replays that could not finish |
 | `pulsegrid_worker_lease_healthy`, `pulsegrid_worker_subscriptions_up` | worker | gauge | Shard leases held, NATS subscriptions active |
+| `pulsegrid_worker_shards_held` | worker | gauge | Shards this worker holds right now |
+| `pulsegrid_worker_pool_shards`, `pulsegrid_worker_pool_shards_held`, `pulsegrid_worker_pool_members`, `pulsegrid_worker_pool_connections` | worker | gauge, by `pool` | Pool mode: the pool's size, the shards this worker holds of it, the live members it sees, and its connections (the default autoscaling input) |
+| `pulsegrid_worker_shard_handoffs_total` | worker | counter, by `event` | Pool mode: shards `claimed`, `released` to another member, or `lost` |
 | `pulsegrid_build_info{version, commit}` | both | gauge | Always 1; shows which build runs where |
 | `process_cpu_seconds_total`, `process_resident_memory_bytes`, `process_open_fds`, `process_threads`, `process_start_time_seconds` | both | | Standard process metrics, read from `/proc` (Linux only, except the start time) |
 

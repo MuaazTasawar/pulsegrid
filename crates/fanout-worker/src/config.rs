@@ -6,6 +6,44 @@ use uuid::Uuid;
 /// The characters a geohash may contain.
 const GEOHASH_ALPHABET: &str = "0123456789bcdefghjkmnpqrstuvwxyz";
 
+/// Which shards a worker serves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShardMode {
+    /// `FANOUT_WORKER_SHARD_PREFIXES`: exactly these shards, claimed at
+    /// startup, all or nothing. The worker refuses to start if another
+    /// worker holds one of them.
+    Fixed(Vec<String>),
+    /// `FANOUT_WORKER_SHARD_POOL`: the shards of a pool of workers, shared
+    /// out among the live members and rebalanced when one joins or leaves.
+    Pool { name: String, shards: Vec<String> },
+}
+
+impl ShardMode {
+    /// Every shard this worker may ever serve.
+    pub fn shards(&self) -> &[String] {
+        match self {
+            ShardMode::Fixed(shards) | ShardMode::Pool { shards, .. } => shards,
+        }
+    }
+
+    /// The pool's name, in pool mode.
+    pub fn pool_name(&self) -> Option<&str> {
+        match self {
+            ShardMode::Fixed(_) => None,
+            ShardMode::Pool { name, .. } => Some(name),
+        }
+    }
+}
+
+/// True for a pool name: lowercase letters, digits and `-`, 1 to 32
+/// characters. It is part of Redis keys and NATS subjects.
+pub fn is_valid_pool_name(name: &str) -> bool {
+    (1..=32).contains(&name.len())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
 /// A rate limit: `per_sec` requests per second per client with room for
 /// `burst` at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,11 +58,14 @@ pub struct Config {
     pub redis_url: String,
     pub nats_url: String,
     pub port: u16,
-    /// The shard prefixes this worker owns (validated, lowercase, no
-    /// duplicates). Only devices located in one of these shards may connect.
-    pub owned_prefixes: Vec<String>,
+    /// Which shards this worker serves. Only devices located in a shard it
+    /// holds at the moment may connect.
+    pub shards: ShardMode,
     /// The WebSocket address clients use to reach THIS worker. It is stored
-    /// in the shard registry so the coordinator can tell clients where to go.
+    /// in the shard registry so the coordinator can tell clients where to go,
+    /// and in pool mode it is also the worker's name in the pool, so it must
+    /// be different for every worker. `{hostname}` in `WORKER_PUBLIC_URL` is
+    /// replaced with `HOSTNAME` (the pod name in Kubernetes).
     pub public_url: String,
     /// How long the shard lease lasts without being refreshed.
     pub lease_ttl_secs: u64,
@@ -178,12 +219,56 @@ impl Config {
         };
 
         let port = parse_or(get, "FANOUT_WORKER_PORT", 8081u16)?;
-        let owned_prefixes = parse_prefixes(&required(get, "FANOUT_WORKER_SHARD_PREFIXES")?)?;
+        let fixed = get("FANOUT_WORKER_SHARD_PREFIXES").filter(|v| !v.trim().is_empty());
+        let pool = get("FANOUT_WORKER_SHARD_POOL").filter(|v| !v.trim().is_empty());
+        let shards = match (fixed, pool) {
+            (Some(fixed), None) => ShardMode::Fixed(parse_prefixes(&fixed)?),
+            (None, Some(pool)) => {
+                let name = get("FANOUT_WORKER_POOL_NAME")
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| "default".to_string());
+                if !is_valid_pool_name(&name) {
+                    return Err(cfg_err(format!(
+                        "FANOUT_WORKER_POOL_NAME must be 1-32 lowercase letters, digits or -, \
+                         got '{name}'"
+                    )));
+                }
+                ShardMode::Pool {
+                    name,
+                    shards: domain::assignment::expand_pool(&pool)?,
+                }
+            }
+            (Some(_), Some(_)) => {
+                return Err(cfg_err(
+                    "set either FANOUT_WORKER_SHARD_PREFIXES (fixed shards) or \
+                     FANOUT_WORKER_SHARD_POOL (shared shards), not both",
+                ))
+            }
+            (None, None) => {
+                return Err(cfg_err(
+                    "FANOUT_WORKER_SHARD_PREFIXES or FANOUT_WORKER_SHARD_POOL not set",
+                ))
+            }
+        };
 
         let public_url = get("WORKER_PUBLIC_URL")
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| format!("ws://localhost:{port}"));
-        let public_url = public_url.trim().trim_end_matches('/').to_string();
+        let mut public_url = public_url.trim().trim_end_matches('/').to_string();
+        if public_url.contains("{hostname}") {
+            let host = get("HOSTNAME")
+                .map(|h| h.trim().to_ascii_lowercase())
+                .filter(|h| {
+                    !h.is_empty()
+                        && h.chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+                })
+                .ok_or_else(|| {
+                    cfg_err("WORKER_PUBLIC_URL uses {hostname}, but HOSTNAME is not set or is not a host name")
+                })?;
+            public_url = public_url.replace("{hostname}", &host);
+        }
         if !(public_url.starts_with("ws://") || public_url.starts_with("wss://")) {
             return Err(cfg_err(format!(
                 "WORKER_PUBLIC_URL must start with ws:// or wss://, got '{public_url}'"
@@ -233,7 +318,7 @@ impl Config {
             redis_url: required(get, "REDIS_URL")?,
             nats_url: required(get, "NATS_URL")?,
             port,
-            owned_prefixes,
+            shards,
             public_url,
             lease_ttl_secs,
             connect_limit: Limit { per_sec, burst },
@@ -269,7 +354,10 @@ mod tests {
     fn defaults() {
         let c = load(&base()).unwrap();
         assert_eq!(c.port, 8081);
-        assert_eq!(c.owned_prefixes, ["tkrt", "tkrw"]);
+        assert_eq!(
+            c.shards,
+            ShardMode::Fixed(vec!["tkrt".into(), "tkrw".into()])
+        );
         assert_eq!(c.public_url, "ws://localhost:8081");
         assert_eq!(c.lease_ttl_secs, 30);
         assert_eq!(
@@ -333,6 +421,45 @@ mod tests {
             v.remove(name);
             assert!(load(&v).err().unwrap().to_string().contains(name));
         }
+    }
+
+    #[test]
+    fn a_pool_is_an_alternative_to_fixed_shards() {
+        let mut v = base();
+        v.remove("FANOUT_WORKER_SHARD_PREFIXES");
+        v.insert("FANOUT_WORKER_SHARD_POOL", "tkr, tkst");
+        let c = load(&v).unwrap();
+        assert_eq!(c.shards.pool_name(), Some("default"));
+        assert_eq!(c.shards.shards().len(), 33);
+
+        v.insert("FANOUT_WORKER_POOL_NAME", "karachi-1");
+        assert_eq!(load(&v).unwrap().shards.pool_name(), Some("karachi-1"));
+        let long = "x".repeat(33);
+        for bad in ["Karachi", "a b", long.as_str()] {
+            v.insert("FANOUT_WORKER_POOL_NAME", bad);
+            assert!(load(&v).is_err(), "{bad:?}");
+        }
+        v.remove("FANOUT_WORKER_POOL_NAME");
+
+        v.insert("FANOUT_WORKER_SHARD_PREFIXES", "tkrt");
+        assert!(load(&v).err().unwrap().to_string().contains("not both"));
+        v.remove("FANOUT_WORKER_SHARD_PREFIXES");
+        v.insert("FANOUT_WORKER_SHARD_POOL", "tkra");
+        assert!(load(&v).is_err());
+    }
+
+    #[test]
+    fn the_public_url_may_name_the_host() {
+        let mut v = base();
+        v.insert("WORKER_PUBLIC_URL", "ws://{hostname}.pg-workers:8081");
+        assert!(load(&v).is_err(), "HOSTNAME is required then");
+        v.insert("HOSTNAME", "PG-Pool-2");
+        assert_eq!(
+            load(&v).unwrap().public_url,
+            "ws://pg-pool-2.pg-workers:8081"
+        );
+        v.insert("HOSTNAME", "bad/host");
+        assert!(load(&v).is_err());
     }
 
     #[test]

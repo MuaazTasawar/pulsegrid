@@ -204,16 +204,18 @@ After the upgrade the worker first sends any replayed alerts as binary frames, t
 | Direction | Frame | Content |
 |---|---|---|
 | server → device | binary | One alert as UTF-8 JSON (`id`, `center`, `radius_meters`, `severity`, `title`, `message`, `created_at`) |
-| server → device | text | `{"type":"replay_complete","replayed":N}`, `{"type":"shard_changed","shard_prefix":"…","ws_url":"…"}`, `{"type":"revoked"}` |
+| server → device | text | `{"type":"replay_complete","replayed":N}`, `{"type":"shard_changed","shard_prefix":"…","ws_url":"…"}`, `{"type":"shard_moved","shard_prefix":"…"}`, `{"type":"revoked"}` |
 | device → server | text | `{"type":"ack","alert_id":"…","created_at":"…"}`: echo the alert's `id` and `created_at`; the worker stores `created_at` as the replay cursor |
 | both | ping / pong / close | The worker pings every 25 s, closes a connection silent for 90 s, and answers a client's close handshake |
+
+`shard_moved` means the device's shard was handed to another worker of a [pool](adr/0011-worker-pools-with-rendezvous-hashing.md) (a scale up or down). The connection is closed after it; request a new ticket, which names the new worker, and reconnect. If the ticket's `ws_url` is `null`, retry after a second or two: the new worker is claiming the shard. Alerts sent in between are replayed.
 
 ## Operational endpoints (both binaries)
 
 | Endpoint | Response |
 |---|---|
 | `GET /health` | Liveness: `200` while the process is up |
-| `GET /ready` | Readiness. The coordinator probes Postgres, Redis and NATS; the worker reports whether its shard subscriptions are up. Use it for load balancer and orchestrator checks. |
+| `GET /ready` | Readiness. The coordinator probes Postgres, Redis and NATS; the worker reports whether it holds its shard leases and its shard subscriptions are up, and lists its shards (and, in a pool, the pool's name, member count and size). Use it for load balancer and orchestrator checks. |
 | `GET /metrics` | Prometheus text format, see [Observability](operations.md#observability) |
 
 ## `GET /admin/presence/{device_id}` (worker)

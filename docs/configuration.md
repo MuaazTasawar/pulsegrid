@@ -30,8 +30,10 @@ All configuration is via environment variables (a `.env` file is loaded with `do
 | `RETENTION_SWEEP_INTERVAL_MINUTES` | coordinator | ❌ | `60` | How often the sweep runs. |
 | `ALERT_STREAM_MAX_AGE_SECS` | both | ❌ | `3600` | How long alerts stay in the JetStream stream, i.e. how far back a device can be replayed. |
 | `FANOUT_WORKER_PORT` | worker | ❌ | `8081` | HTTP/WS listen port. |
-| `FANOUT_WORKER_SHARD_PREFIXES` | worker | ✅ | none | Comma-separated 4-char geohash prefixes this instance leases. At least one. |
-| `WORKER_PUBLIC_URL` | worker | ❌ | `ws://localhost:<port>` | URL handed to clients in tickets (`ws://` or `wss://`). Set it to an address clients can reach. |
+| `FANOUT_WORKER_SHARD_PREFIXES` | worker | one of the two | none | Fixed shards: comma-separated 4-char geohash prefixes this instance leases, all or nothing. |
+| `FANOUT_WORKER_SHARD_POOL` | worker | one of the two | none | Pool mode: the shards a pool of workers shares out among its live members (geohash prefixes of 1 to 4 characters; `tkr` stands for `tkr0` to `tkrz`; at most 1024 shards). Every member of a pool must have the same value. See [ADR 0011](adr/0011-worker-pools-with-rendezvous-hashing.md). |
+| `FANOUT_WORKER_POOL_NAME` | worker | ❌ | `default` | The pool's name (lowercase letters, digits, `-`, at most 32). Workers with the same name and Redis form one pool. |
+| `WORKER_PUBLIC_URL` | worker | ❌ | `ws://localhost:<port>` | URL handed to clients in tickets (`ws://` or `wss://`). Set it to an address clients can reach. In a pool it is also the worker's name, so it must differ per worker; `{hostname}` in it is replaced with `HOSTNAME` (the pod name in Kubernetes). |
 | `SHARD_LEASE_TTL_SECS` | worker | ❌ | `30` | How long a worker's claim on its shards survives if the worker stops renewing it. |
 | `WS_CONNECT_RATE_PER_SEC` / `WS_CONNECT_BURST` | worker | ❌ | `50` / `100` | Limit on WebSocket connects per client IP. |
 | `REPLAY_MAX_ALERTS` | worker | ❌ | `50` | Most alerts replayed on one connect (1 to 500); the newest are kept. |

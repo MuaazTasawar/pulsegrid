@@ -1,4 +1,5 @@
 pub mod alert;
+pub mod assignment;
 pub mod auth;
 pub mod device;
 pub mod errors;

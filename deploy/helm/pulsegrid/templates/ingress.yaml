@@ -22,6 +22,12 @@ spec:
         {{- range .Values.workers.groups }}
         - {{ printf "%s.%s" .name $ing.workerHostSuffix | quote }}
         {{- end }}
+        {{- range $pool := .Values.workers.pools }}
+        {{- $name := include "pulsegrid.poolName" (dict "ctx" $ "pool" $pool) }}
+        {{- range $i := until (int (include "pulsegrid.poolMaxReplicas" $pool)) }}
+        - {{ printf "%s-%d.%s" $name $i $ing.workerHostSuffix | quote }}
+        {{- end }}
+        {{- end }}
   {{- end }}
   rules:
     - host: {{ $ing.coordinatorHost | quote }}
@@ -47,5 +53,22 @@ spec:
                 name: {{ include "pulsegrid.workerName" (dict "ctx" $ "group" $group) }}
                 port:
                   name: http
+    {{- end }}
+    {{- range $pool := .Values.workers.pools }}
+    {{- $name := include "pulsegrid.poolName" (dict "ctx" $ "pool" $pool) }}
+    {{- range $i := until (int (include "pulsegrid.poolMaxReplicas" $pool)) }}
+    # Pod {{ $i }} of pool {{ $pool.name }}: its host is its pod name, which is
+    # what the worker puts in its public URL.
+    - host: {{ printf "%s-%d.%s" $name $i $ing.workerHostSuffix | quote }}
+      http:
+        paths:
+          - path: /connect/
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ printf "%s-%d" $name $i }}
+                port:
+                  name: http
+    {{- end }}
     {{- end }}
 {{- end }}

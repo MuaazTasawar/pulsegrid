@@ -341,3 +341,62 @@ proptest! {
         ));
     }
 }
+
+// ------------------------------------------------------- shard assignment
+
+fn pool_and_members() -> impl Strategy<Value = (Vec<String>, Vec<String>)> {
+    (
+        proptest::sample::subsequence(
+            domain::assignment::expand_pool("tkr").expect("pool"),
+            1..=32,
+        ),
+        proptest::collection::btree_set("ws://w[a-z0-9]{1,8}:[0-9]{2,5}", 1..8),
+    )
+        .prop_map(|(pool, members)| (pool, members.into_iter().collect()))
+}
+
+proptest! {
+    /// Every shard of a pool is assigned to exactly one live member.
+    #[test]
+    fn every_shard_goes_to_exactly_one_member((pool, members) in pool_and_members()) {
+        let mut seen = BTreeSet::new();
+        for m in &members {
+            for shard in domain::assignment::shards_for(m, &pool, &members) {
+                prop_assert!(seen.insert(shard), "{} assigned twice", shard);
+            }
+        }
+        prop_assert_eq!(seen.len(), pool.len());
+    }
+
+    /// The order of the member list does not matter, so workers that read it
+    /// in different orders still agree.
+    #[test]
+    fn the_member_order_does_not_matter((pool, members) in pool_and_members()) {
+        let mut reversed = members.clone();
+        reversed.reverse();
+        for shard in &pool {
+            prop_assert_eq!(
+                domain::assignment::owner_of(shard, &members),
+                domain::assignment::owner_of(shard, &reversed)
+            );
+        }
+    }
+
+    /// When a member leaves, only its own shards move.
+    #[test]
+    fn a_leaving_member_only_moves_its_own_shards(
+        (pool, members) in pool_and_members(),
+        leaver in any::<proptest::sample::Index>(),
+    ) {
+        prop_assume!(members.len() > 1);
+        let gone = members[leaver.index(members.len())].clone();
+        let rest: Vec<String> = members.iter().filter(|m| **m != gone).cloned().collect();
+        for shard in &pool {
+            let before = domain::assignment::owner_of(shard, &members).expect("owner");
+            let after = domain::assignment::owner_of(shard, &rest).expect("owner");
+            if before != gone {
+                prop_assert_eq!(before, after, "{} moved without need", shard);
+            }
+        }
+    }
+}
