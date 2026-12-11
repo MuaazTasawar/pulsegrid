@@ -10,6 +10,7 @@ domain = { path = "../crates/domain" }
 infra = { path = "../crates/infra" }
 api-coordinator = { path = "../crates/api-coordinator" }
 fanout-worker = { path = "../crates/fanout-worker" }
+loadgen = { path = "../crates/loadgen" }
 axum = "0.8"
 tokio = { version = "1", features = ["full", "test-util"] }
 uuid = { version = "1", features = ["v4"] }
@@ -64,6 +65,10 @@ path = "audit_test.rs"
 [[test]]
 name = "pool_test"
 path = "pool_test.rs"
+
+[[test]]
+name = "loadgen_test"
+path = "loadgen_test.rs"
 
 [[test]]
 name = "metrics_contract_test"

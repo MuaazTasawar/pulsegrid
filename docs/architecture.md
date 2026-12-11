@@ -375,7 +375,7 @@ flowchart LR
     infra["infra<br/>(Postgres, Redis, NATS)"]
     api["api-coordinator<br/>(bin + lib)"]
     worker["fanout-worker<br/>(bin + lib)"]
-    loadgen["loadgen<br/>(bin)"]
+    loadgen["loadgen<br/>(bin + lib)"]
     tests["integration-tests"]
 
     infra --> domain
@@ -388,6 +388,7 @@ flowchart LR
     tests --> infra
     tests --> api
     tests --> worker
+    tests --> loadgen
 ```
 
 **Why `domain` is I/O-free:** both binaries and the test suite depend on it without pulling in Axum, sqlx, or NATS. Token logic, the NATS subject names and the WebSocket control messages (`domain::protocol`) live there on purpose, so the coordinator and the worker can never disagree about a token's shape, a subject name or a JSON message.
@@ -474,13 +475,15 @@ When the connection ends, the worker gives the writer up to 1 s to send its Clos
 | Frame | Content |
 |---|---|
 | Binary | One alert as UTF-8 JSON: `id`, `center` (`lat`, `lon`), `radius_meters`, `severity`, `title`, `message`, `created_at` |
-| Text | A control message: `{"type":"replay_complete","replayed":N}`, `{"type":"shard_changed","shard_prefix":"...","ws_url":"..."}` or `{"type":"revoked"}` |
+| Text | A control message: `{"type":"replay_complete","replayed":N}`, `{"type":"shard_changed","shard_prefix":"...","ws_url":"..."}`, `{"type":"shard_moved","shard_prefix":"..."}` or `{"type":"revoked"}` |
 
 **Graceful shutdown.** On SIGTERM or Ctrl+C the worker closes all sockets, waits up to 15 s for the server to finish, stops its tasks and **releases its shard leases**, so a replacement can claim the shards at once.
 
 ### `loadgen`: the load generator
 
 Registers N devices scattered uniformly over a disc around a center point, gets a ticket for each and connects to **the `ws_url` the coordinator names** (so several workers are used correctly). It waits until every device has finished its connect-time replay, sends warm-up alerts that are excluded from the statistics, then the measured alerts, one every `--interval-ms`. It reports delivery counts, duplicates, per-worker connection counts and latency percentiles (HdrHistogram), for delivery and for `POST /alerts` itself. Latency is the time from just before the alert request is sent to the moment the frame is decoded on the device's socket, all on one monotonic clock. With `--json` it prints a single JSON object, which `scripts/bench.ps1` saves.
+
+For runs larger than one machine, `loadgen agent` runs on each load machine and `loadgen conduct` drives them: every agent prepares its devices, they start together, each times only its own alerts on its own clock, and the conductor adds their HDR histograms and delivery counts together ([Across several machines](benchmarks.md#across-several-machines-10000-devices)). The crate is a library (`run`, `report`, `agent`, `conductor`) with a thin binary, so the end-to-end tests drive agents in process.
 
 ### The dashboard
 

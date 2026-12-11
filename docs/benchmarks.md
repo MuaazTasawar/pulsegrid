@@ -8,6 +8,7 @@ How to load-test PulseGrid, what was measured, and how far the numbers can be tr
 
 - [Run the load generator](#run-the-load-generator)
 - [Run the two-worker benchmark](#run-the-two-worker-benchmark)
+- [Across several machines (10,000+ devices)](#across-several-machines-10000-devices)
 - [Methodology](#methodology)
 - [The harness](#the-harness)
 - [Result](#result)
@@ -59,6 +60,86 @@ It saves every run under `bench-results\series-<timestamp>\`, restarts the coord
 .\scripts\bench-summary.ps1 -Path bench-results\series-20261208-101500
 ```
 
+## Across several machines (10,000+ devices)
+
+One machine runs out of CPU, sockets or ephemeral ports long before the services do, and it measures the services and itself at once. For larger runs, several **load machines** each run a `loadgen agent`, and one `loadgen conduct` drives them together.
+
+### How the numbers stay honest
+
+- **No clock is shared between machines.** Each agent times only the alerts it sent itself, from just before its own `POST /alerts` to the frame on its own devices, on its own monotonic clock. Machines with clocks seconds apart still report correct latency.
+- **Every delivery is counted.** Every alert covers every device of every machine (all agents get the same centre and radius), and each agent counts which alerts reached which of its devices, whoever sent them. The conductor expects each measured alert on every connected device.
+- **Percentiles are merged, not averaged.** Agents send their HDR histograms (V2, compressed, base64), and the conductor adds them: the merged p99 is the p99 of all samples. Each machine's own percentiles are reported too, so one slow load machine stands out.
+- **All machines start together**: the conductor waits until every agent has connected its devices and finished their replay, then starts them all. If one fails before the start, the others are reset (their devices deleted) and the run is abandoned.
+- The **window** (and so deliveries per second) is the longest of the agents' windows, which assumes they start within a few milliseconds of each other.
+
+### What each process needs
+
+| Process | Where | Command |
+|---|---|---|
+| Agent | each load machine | `loadgen agent --coordinator http://<coordinator>:8090 --operator-key <dispatcher key> --listen 0.0.0.0:9600` with `LOADGEN_TOKEN` set |
+| Conductor | any machine that reaches the agents (a load machine is fine) | `loadgen conduct --agent http://<load-1>:9600 --agent http://<load-2>:9600 --devices 5000 --alerts 30 --interval-ms 1000` with the same `LOADGEN_TOKEN` |
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `agent --listen` | `0.0.0.0:9600` | Where the agent listens for the conductor |
+| `agent --token` / `LOADGEN_TOKEN` | required | Shared secret, at least 16 characters, sent as `X-Loadgen-Token` |
+| `agent --name` | host name | The machine's name in reports |
+| `conduct --agent` | required, repeatable | Each agent's address |
+| `conduct --prepare-timeout-secs` | `900` | Longest wait for every agent to connect its devices |
+| run flags (`--devices`, `--alerts`, `--interval-ms`, ...) | as above | The same for every agent; **counts and rates are per agent** |
+
+The coordinator address and operator key are the agent's own settings: a conductor can choose how much load an agent makes, never where it goes. The agent's API is plain HTTP; run it on a private network, or behind an SSH tunnel, and allow port 9600 only from the conductor. Generate a token with `openssl rand -hex 24`.
+
+`.\scripts\bench-cluster.ps1 -Agents http://<load-1>:9600, http://<load-2>:9600 -Devices 5000` runs the conductor, prints the result and saves it under `bench-results\cluster-<timestamp>.json` in the same format as `bench.ps1`, so `bench-summary.ps1` summarises a series of cluster runs too.
+
+### Runbook: 10,000 devices and up
+
+**1. The services.** Run them on hosts of their own, away from the load machines.
+
+- Workers: a [pool](kubernetes.md#worker-pools-and-autoscaling) (or groups) whose shards cover the test area. The default centre `24.7852, 67.0011` with a 3 km spread falls in `tkrt` and `tkrs`; to spread devices over more workers, widen `--spread-meters` (and `--radius-meters`, at least 1/0.9 of it) or move the centre so the circle covers more shards ([Routing](routing.md)). A worker only parallelises across shards, so 10,000 devices in one shard all land on one worker.
+- `RATE_LIMIT_DISABLED=true` on the coordinator and the workers, or registration and connects are throttled per address (each load machine is one address).
+- The open-file limit of every worker and the coordinator must exceed its connections: `ulimit -n 65536`, or `nofile` in Docker / Kubernetes.
+- Postgres: registration writes one row per device, and each coordinator has a pool of 20 database connections. With many agents at `--setup-concurrency 128`, registration queues on that pool: run more coordinator replicas (and give Postgres the `max_connections` for them), or expect slow setup. Setup time is not part of the measured latency.
+
+**2. The load machines.** About 5,000 devices per machine is a comfortable start; each device is one WebSocket.
+
+- Linux: `ulimit -n 65536`, and `sysctl -w net.ipv4.ip_local_port_range="1024 65535"`, because each connection to one worker address uses one ephemeral port.
+- Windows: `netsh int ipv4 set dynamicport tcp start=10000 num=55535` (as administrator) for the same reason.
+- Build once: `cargo build --release -p loadgen`, and copy `target/release/loadgen` to each machine.
+
+**3. Start the agents** on every load machine:
+
+```bash
+export LOADGEN_TOKEN=<token>
+./loadgen agent --coordinator http://<coordinator>:8090 --operator-key <dispatcher key> --listen 0.0.0.0:9600
+```
+
+**4. A small run first**, to prove the wiring (every agent reaches the coordinator and the worker URLs in the tickets; the conductor reaches every agent):
+
+```bash
+loadgen conduct --agent http://<load-1>:9600 --agent http://<load-2>:9600 --devices 100 --alerts 5
+```
+
+The delivery ratio must be 100%. If a device cannot connect, the agent's errors name the reason (`no worker owns this device's shard`, refused registrations, connection errors).
+
+**5. Step up**, watching the services' dashboards (delivery lag, dropped alerts, connections by shard, CPU) between runs:
+
+| Step | Agents × devices | Total |
+|---|---|---|
+| 1 | 2 × 1,000 | 2,000 |
+| 2 | 2 × 5,000 | 10,000 |
+| 3 | 4 × 5,000 | 20,000 |
+
+Each alert reaches every device, so deliveries per second are about (agents × 1000 / `--interval-ms`) × total devices. At 2 × 5,000 devices and one alert per agent per second that is 20,000 deliveries a second: raise `--interval-ms` before raising devices if dropped alerts appear.
+
+**6. Read the result.**
+
+- A delivery ratio under 100% comes with `pulsegrid_worker_alerts_dropped_total` rising (a device's queue was full) or devices that disconnected; compare per worker.
+- A load machine whose own p99 is far above the others is overloaded itself; spread its devices over more machines rather than trusting its numbers.
+- Repeat each step a few times (`bench-cluster.ps1` with `-OutFile bench-results\series-x\run-N.json`, then `bench-summary.ps1 -Path bench-results\series-x`) before quoting it.
+
+No result at these sizes is published here yet: the tooling is in place and tested end to end with two agents, but numbers belong on this page only once they were measured on separate hosts.
+
 ## Methodology
 
 `loadgen` ([loadgen: the load generator](architecture.md#loadgen-the-load-generator)) registers N devices with real tokens, gets a ticket for each, connects them over WebSocket to the worker named in the ticket, waits until every device has finished its connect-time replay, sends 3 warm-up alerts (not counted) and then the measured alerts, one every 500 ms, each covering all devices. For every delivery it records the time from **just before the `POST /alerts` request is sent** to **the moment the frame is decoded on the device's socket**, on one monotonic clock in one process, so there is no clock skew. That includes the coordinator (HTTP, database, NATS publish) and the worker's fan-out. It does not include real networks.
@@ -100,7 +181,6 @@ The devices registered by earlier runs stay in Postgres. They are not connected,
 ## What this does not show
 
 - **Capacity.** One load level on one machine. Repeated runs show the variance at that level; they do not show where the system stops keeping up.
-- **Higher device counts.** Earlier versions of this README listed results up to 5,000 devices; they described a previous design (token in the URL, no replay) and are not repeated. To extend the measurement: `.\scripts\bench.ps1 -Devices 1500 -IntervalMs 250`.
-- **Separate hosts.** The load generator and the services shared one machine.
+- **Higher device counts and separate hosts.** Earlier versions of this README listed results up to 5,000 devices; they described a previous design (token in the URL, no replay) and are not repeated. The results here come from one machine; for larger runs on separate hosts use the [multi-machine runbook](#across-several-machines-10000-devices).
 - **Real networks or TLS**, or behavior under load while a dependency fails (the outage tests in [Testing](testing.md#testing) use a handful of devices).
 - **Registration speed.** Registering 64 devices at once took 0.6 to 2.5 s each on this machine, with sqlx warnings that waiting for a database connection exceeded two seconds. That is the setup path, not alert delivery, and it suggests a small database pool for a burst.

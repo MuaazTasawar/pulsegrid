@@ -1907,6 +1907,7 @@ dependencies = [
  "fanout-worker",
  "futures-util",
  "infra",
+ "loadgen",
  "reqwest",
  "serde_json",
  "sqlx",
@@ -2071,6 +2072,8 @@ name = "loadgen"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
+ "base64",
  "clap",
  "domain",
  "futures-util",
@@ -2079,6 +2082,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "subtle",
  "tokio",
  "tokio-tungstenite 0.30.0",
  "uuid",

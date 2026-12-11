@@ -46,7 +46,7 @@ It is built as a **Cargo workspace of six members** that compile to **three runn
 |---|---|---|
 | `api-coordinator` | `crates/api-coordinator` | Stateless HTTP API. Registers devices, issues tokens and one-time WebSocket tickets, accepts alerts from operators, resolves them to geohash shards, publishes them durably to NATS JetStream, serves the live dashboard. |
 | `fanout-worker` | `crates/fanout-worker` | Stateful WebSocket server. Holds a lease on a set of shards, holds device connections, subscribes to NATS, pushes each alert to the local sockets that are inside the alert circle, replays missed alerts on reconnect. |
-| `loadgen` | `crates/loadgen` | Load generator that registers devices, connects them through the ticket flow, fires alerts and measures end-to-end delivery latency. |
+| `loadgen` | `crates/loadgen` | Load generator that registers devices, connects them through the ticket flow, fires alerts and measures end-to-end delivery latency, on one machine or several driven together. |
 
 two **libraries** shared by those programs:
 
@@ -348,10 +348,11 @@ These are listed so no one mistakes the system for something it isn't.
 - [x] Operator roles (viewer, dispatcher, admin) and key expiry, with refusals audited and an alert before an operator is locked out
 - [x] Helm chart with worker groups, ingress, ServiceMonitor and `helm test`, installed and tested end to end in kind on every push
 - [x] Worker pools: shards shared out automatically (rendezvous hashing) and handed over when a worker joins or leaves; scaled by KEDA on connection count
+- [x] Load tests across several machines with merged HDR histograms and no shared clock, and a runbook for 10,000+ devices
 
 **Next**
 - [ ] Single sign-on for the dashboard
-- [ ] Benchmarks at higher device counts, and on separate hosts
+- [ ] Published benchmark results at 10,000+ devices on separate hosts
 - [ ] High-availability setups for Postgres, Redis and NATS
 
 ---
