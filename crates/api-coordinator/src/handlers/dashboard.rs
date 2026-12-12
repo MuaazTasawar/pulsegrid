@@ -189,6 +189,9 @@ mod tests {
         assert!(INDEX_HTML.contains("/dashboard/app.css"));
         assert!(APP_JS.contains("/dashboard/stream"));
         assert!(APP_JS.contains("/dashboard/devices"));
+        assert!(APP_JS.contains("/dashboard/logout"));
+        assert!(APP_JS.contains("X-PulseGrid-CSRF"));
+        assert!(INDEX_HTML.contains("/dashboard/login"));
         assert!(!APP_CSS.is_empty());
         // The only scripts allowed are our own file and the pinned Leaflet.
         assert!(!INDEX_HTML.contains("<script>"));

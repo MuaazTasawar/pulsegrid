@@ -126,8 +126,13 @@ Either give the values (`secrets.*`) and the chart creates a `Secret`, or create
 | `operator-api-keys` | both ([format and roles](configuration.md)) |
 | `database-url` | coordinator |
 | `redis-url`, `nats-url` | both |
+| `oidc-client-secret` | coordinator, only with `coordinator.sso.enabled` |
 
 A changed chart-managed `Secret` restarts the pods (a checksum annotation), so they pick it up. With an existing `Secret`, restart them yourself: `kubectl rollout restart deployment -l app.kubernetes.io/instance=<release>`.
+
+## Dashboard sign-in
+
+Set `coordinator.sso.enabled=true` with `issuerUrl`, `clientId`, `redirectUrl` (`https://<dashboard host>/dashboard/auth/callback`, registered at the provider) and `roleMap` (`pg-ops=dispatcher,pg-admins=admin`), and the client secret in `secrets.oidcClientSecret`. The chart refuses to render if one of them is missing. Sessions are in Redis, so every coordinator replica accepts every session. What the settings mean is in [Configuration](configuration.md), and how sign-in is secured is in [Security](security.md).
 
 ## Checking a release
 

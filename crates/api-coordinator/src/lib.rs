@@ -6,6 +6,7 @@ pub mod metrics;
 pub mod middleware;
 pub mod routes;
 pub mod services;
+pub mod sso;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -39,6 +40,8 @@ pub struct AppState {
     pub revocation_store: infra::RevocationStore,
     pub verifier: TokenVerifier,
     pub operator_keys: ApiKeys,
+    /// Dashboard sign-in, when `OIDC_ISSUER_URL` is set.
+    pub sso: Option<sso::Sso>,
     pub pool: infra::PgPool,
     pub redis: infra::redis::Pool,
     pub nats: infra::nats::Client,
@@ -52,8 +55,13 @@ impl AppState {
         &self,
         required: domain::OperatorRole,
     ) -> extractors::operator_auth::OperatorGate {
-        extractors::operator_auth::OperatorGate::new(self.operator_keys.clone(), required)
-            .with_audit(self.audit.clone())
+        let gate =
+            extractors::operator_auth::OperatorGate::new(self.operator_keys.clone(), required)
+                .with_audit(self.audit.clone());
+        match &self.sso {
+            Some(sso) => gate.with_sso(sso.clone()),
+            None => gate,
+        }
     }
 }
 
@@ -180,6 +188,10 @@ pub async fn build_state(config: &Config) -> Result<AppState, AppError> {
         revocation_store,
         verifier,
         operator_keys: config.operator_keys.clone(),
+        sso: config.sso.clone().map(|c| {
+            tracing::info!(issuer = %c.issuer, roles = ?c.role_map, "dashboard sign-in is on");
+            sso::Sso::new(c, infra::SsoStore::new(redis.clone()))
+        }),
         pool,
         redis,
         nats,

@@ -71,7 +71,7 @@ impl AuditQuery {
             }
         }
         if let Some(name) = self.operator.as_deref() {
-            if !domain::auth::is_valid_operator_name(name) {
+            if !is_valid_operator_filter(name) {
                 return Err(AppError::Validation(format!(
                     "{name:?} is not a valid operator name"
                 )));
@@ -87,6 +87,19 @@ impl AuditQuery {
             before_id: self.before,
             limit: clamp_audit_limit(self.limit),
         })
+    }
+}
+
+/// A key's operator name, or a signed-in person's `sso:<name>` (which no
+/// key name can be, since key names cannot contain `:`).
+fn is_valid_operator_filter(name: &str) -> bool {
+    match name.strip_prefix("sso:") {
+        Some(person) => {
+            !person.is_empty()
+                && name.chars().count() <= 64
+                && !person.chars().any(char::is_control)
+        }
+        None => domain::auth::is_valid_operator_name(name),
     }
 }
 
@@ -139,6 +152,26 @@ mod tests {
             ..Default::default()
         };
         assert!(bad_name.into_filter().is_err());
+
+        for (name, ok) in [
+            ("sso:ayesha", true),
+            ("sso:a@example.com", true),
+            ("sso:", false),
+            ("sso:bad\nname", false),
+            ("other:x", false),
+        ] {
+            let q = AuditQuery {
+                operator: Some(name.into()),
+                ..Default::default()
+            };
+            assert_eq!(q.into_filter().is_ok(), ok, "{name:?}");
+        }
+        let long = format!("sso:{}", "x".repeat(61));
+        let q = AuditQuery {
+            operator: Some(long),
+            ..Default::default()
+        };
+        assert!(q.into_filter().is_err());
 
         let bad_before = AuditQuery {
             before: Some(0),

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use axum::extract::{FromRef, FromRequestParts, Request, State};
 use axum::http::request::Parts;
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, Method};
 use axum::middleware::Next;
 use axum::response::Response;
 use chrono::{DateTime, Utc};
@@ -10,6 +10,7 @@ use domain::{ApiKeys, AppError, OperatorRole};
 
 use crate::errors::ApiError;
 use crate::services::audit_service::{AuditAction, AuditService};
+use crate::sso::{Sso, CSRF_HEADER};
 
 const API_KEY_HEADER: &str = "x-api-key";
 const REQUEST_ID_HEADER: &str = "x-request-id";
@@ -35,6 +36,11 @@ enum Refusal {
     Expired(Operator),
     /// A valid key whose role is below what the route needs.
     Forbidden(Operator, OperatorRole),
+    /// A signed-in person's request that changes something but lacks the
+    /// CSRF header.
+    NoCsrfHeader(Operator),
+    /// The session store could not be asked.
+    Unavailable,
 }
 
 impl Refusal {
@@ -46,6 +52,12 @@ impl Refusal {
             Refusal::Forbidden(_, required) => ApiError(AppError::Forbidden(format!(
                 "this needs the {required} role"
             ))),
+            Refusal::NoCsrfHeader(_) => ApiError(AppError::Forbidden(format!(
+                "a signed-in request that changes something needs the {CSRF_HEADER} header"
+            ))),
+            Refusal::Unavailable => ApiError(AppError::ServiceUnavailable(
+                "sessions cannot be checked right now".into(),
+            )),
         }
     }
 }
@@ -88,6 +100,56 @@ fn identify(
     Ok(operator)
 }
 
+/// A key in `X-API-Key` decides; without one, a dashboard session cookie
+/// (when sign-in is on). A cookie-authenticated request that changes
+/// something must also carry the CSRF header.
+async fn identify_request(
+    headers: &HeaderMap,
+    method: &Method,
+    keys: &ApiKeys,
+    sso: Option<&Sso>,
+    required: OperatorRole,
+) -> Result<Operator, Refusal> {
+    let has_key = headers
+        .get(API_KEY_HEADER)
+        .is_some_and(|v| !v.as_bytes().is_empty());
+    let cookie = sso.zip(
+        headers
+            .get(axum::http::header::COOKIE)
+            .and_then(|v| v.to_str().ok()),
+    );
+    let (sso, cookie_header) = match cookie {
+        Some(found) if !has_key => found,
+        _ => return identify(headers, keys, required),
+    };
+    let Some(value) = sso.cookie_value(cookie_header) else {
+        return Err(Refusal::Unknown);
+    };
+    let session = match sso.session(value).await {
+        Ok(Some(session)) => session,
+        Ok(None) => return Err(Refusal::Unknown),
+        Err(e) => {
+            tracing::warn!(error = %e, "could not check a dashboard session");
+            return Err(Refusal::Unavailable);
+        }
+    };
+    tracing::Span::current().record("operator", session.name.as_str());
+    let operator = Operator {
+        name: Arc::from(session.name.as_str()),
+        role: session.role,
+        expires_at: Some(session.expires_at),
+        request_id: request_id(headers),
+    };
+    let safe = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
+    if !safe && headers.get(CSRF_HEADER).map(|v| v.as_bytes()) != Some(b"1") {
+        return Err(Refusal::NoCsrfHeader(operator));
+    }
+    if !session.role.allows(required) {
+        return Err(Refusal::Forbidden(operator, required));
+    }
+    Ok(operator)
+}
+
 /// Use as a handler argument. Behind [`require_operator`] it reads the
 /// identity the layer already established; on its own it checks the
 /// `X-API-Key` header itself and accepts any role. Either way a request
@@ -119,6 +181,7 @@ pub struct OperatorGate {
     keys: ApiKeys,
     required: OperatorRole,
     audit: Option<AuditService>,
+    sso: Option<Sso>,
 }
 
 impl OperatorGate {
@@ -127,7 +190,14 @@ impl OperatorGate {
             keys,
             required,
             audit: None,
+            sso: None,
         }
+    }
+
+    /// Also accepts dashboard sessions (see [`crate::sso`]).
+    pub fn with_sso(mut self, sso: Sso) -> Self {
+        self.sso = Some(sso);
+        self
     }
 
     /// Records refusals of known operators (an expired key, or a role too
@@ -149,7 +219,15 @@ pub async fn require_operator(
     mut request: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    match identify(request.headers(), &gate.keys, gate.required) {
+    let identified = identify_request(
+        request.headers(),
+        request.method(),
+        &gate.keys,
+        gate.sso.as_ref(),
+        gate.required,
+    )
+    .await;
+    match identified {
         Ok(operator) => {
             request.extensions_mut().insert(operator);
             Ok(next.run(request).await)
@@ -157,9 +235,10 @@ pub async fn require_operator(
         Err(refusal) => {
             let target = format!("{} {}", request.method(), request.uri().path());
             let (operator, outcome) = match &refusal {
-                Refusal::Unknown => (None, ""),
+                Refusal::Unknown | Refusal::Unavailable => (None, ""),
                 Refusal::Expired(op) => (Some(op), "expired"),
                 Refusal::Forbidden(op, _) => (Some(op), "forbidden"),
+                Refusal::NoCsrfHeader(op) => (Some(op), "no_csrf_header"),
             };
             if let Some(operator) = operator {
                 tracing::warn!(

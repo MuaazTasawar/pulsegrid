@@ -33,6 +33,10 @@ All JSON errors from the coordinator have the shape `{"error": "<message>"}`. "O
 | `GET /dashboard`, `/dashboard/app.js`, `/dashboard/app.css` | none | The dashboard page and its assets |
 | `GET /dashboard/stream` | operator (viewer) | Server-Sent Events of delivery reports |
 | `GET /dashboard/devices` | operator (viewer) | Registered devices inside a circle |
+| `GET /dashboard/sso` | none | `{"sso":true}` when sign-in is on; the page then shows a Sign in button |
+| `GET /dashboard/login` | none | `303` to the identity provider, with a fresh state, nonce and PKCE challenge. `404` when sign-in is off |
+| `GET /dashboard/auth/callback` | none | Where the provider sends the browser back. On success: the session cookie and `303` to `/dashboard`. A plain-text page otherwise: `400` (expired, reused or incomplete link), `401` (token not valid), `403` (no group with a role), `503` (provider unreachable) |
+| `POST /dashboard/logout` | operator (viewer) | Ends this session and clears its cookie; `{"logout_url":"..."}` is the provider's own sign-out page, or `null` |
 | `GET /dashboard/whoami` | operator (viewer) | The key's operator, role and expiry |
 | `GET /health`, `/ready`, `/metrics` | none | Operational endpoints (both binaries) |
 | `GET /connect/{device_id}` (worker) | ticket | WebSocket upgrade |
@@ -153,7 +157,8 @@ Operator only. `GET /alerts?limit=N` lists the newest alerts first (default 20, 
 |---|---|
 | `POST /admin/devices/{id}/revoke` | The device's token stops working **at once** (`ws-ticket` answers `401`), and any open socket is sent `{"type":"revoked"}` and closed. The device record stays. `204` on success. |
 | `DELETE /admin/devices/{id}` | Deregisters the device. `204` on success, `404` if unknown. |
-| `GET /admin/audit` | The audit trail, newest first. Optional filters `operator`, `action` (`alert.dispatch`, `device.revoke`, `device.delete`, `access.denied`) and `target` (an alert or device id); `limit` (default 50, at most 200) and `before` (the smallest `id` of the previous page) for paging. An unknown action or an invalid operator name is a `400`. |
+| `POST /admin/sessions/revoke` | Ends every dashboard sign-in session at once (operator keys are not affected). `{"revoked":true,"generation":3}`; `404` when sign-in is off. |
+| `GET /admin/audit` | The audit trail, newest first. Optional filters `operator` (a key's name, or `sso:<name>` for a signed-in person), `action` (`alert.dispatch`, `device.revoke`, `device.delete`, `access.denied`, `session.start`, `session.end`, `sessions.revoke`) and `target` (an alert or device id); `limit` (default 50, at most 200) and `before` (the smallest `id` of the previous page) for paging. An unknown action or an invalid operator name is a `400`. |
 
 Every successful `POST /alerts`, revoke and delete is recorded with the name and role of the operator whose key was used. So is every request of a known operator that was refused, as `access.denied` with the method and path as the target and `expired` or `forbidden` as the outcome. A request with an unknown key names no one and is not recorded.
 
@@ -165,6 +170,8 @@ Every successful `POST /alerts`, revoke and delete is recorded with the name and
 `outcome` is `partial` for an alert that answered `207`. `role` is empty for entries written before roles existed. Send your own `X-Request-Id` to find the entry again easily.
 
 ## Dashboard endpoints
+
+"operator" below means an operator key in `X-API-Key` or, when [sign-in](security.md) is on, the dashboard session cookie. With the cookie, a request other than `GET`, `HEAD` or `OPTIONS` (here and on `POST /alerts` and `/admin/*`) must also send `X-PulseGrid-CSRF: 1`, or it gets `403`.
 
 | Endpoint | Auth | Notes |
 |---|---|---|

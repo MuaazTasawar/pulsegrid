@@ -71,6 +71,8 @@ pub struct Config {
     pub audit_retention_days: i64,
     pub retention_sweep_interval_minutes: u64,
     pub alert_stream_max_age_secs: u64,
+    /// Dashboard sign-in through an OpenID Connect provider (`OIDC_*`).
+    pub sso: Option<crate::sso::SsoConfig>,
 }
 
 fn cfg_err(msg: impl Into<String>) -> AppError {
@@ -87,6 +89,7 @@ const SECRET_NAMES: &[&str] = &[
     "NATS_URL",
     "JWT_SECRET",
     "OPERATOR_API_KEYS",
+    "OIDC_CLIENT_SECRET",
 ];
 
 fn read_secret_file(path: &str) -> std::io::Result<String> {
@@ -233,6 +236,7 @@ impl Config {
 
         let operator_keys =
             ApiKeys::from_csv(&get("OPERATOR_API_KEYS").unwrap_or_default(), production)?;
+        let sso = crate::sso::config::from_lookup(get, production)?;
 
         let port = parse_or(get, "COORDINATOR_PORT", 8080u16)?;
         let token_ttl_hours = parse_or(get, "DEVICE_TOKEN_TTL_HOURS", DEFAULT_TOKEN_TTL_HOURS)?;
@@ -324,6 +328,7 @@ impl Config {
             audit_retention_days,
             retention_sweep_interval_minutes,
             alert_stream_max_age_secs,
+            sso,
         })
     }
 }

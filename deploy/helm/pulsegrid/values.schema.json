@@ -52,6 +52,9 @@
         },
         "natsUrl": {
           "type": "string"
+        },
+        "oidcClientSecret": {
+          "type": "string"
         }
       }
     },
@@ -139,6 +142,40 @@
         "alertStreamMaxAgeSecs": {
           "type": "integer",
           "minimum": 1
+        },
+        "sso": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "issuerUrl": {
+              "type": "string"
+            },
+            "clientId": {
+              "type": "string"
+            },
+            "redirectUrl": {
+              "type": "string"
+            },
+            "roleMap": {
+              "type": "string"
+            },
+            "roleClaim": {
+              "type": "string",
+              "minLength": 1
+            },
+            "scopes": {
+              "type": "string",
+              "minLength": 1
+            },
+            "sessionTtlSecs": {
+              "type": "integer",
+              "minimum": 300,
+              "maximum": 604800
+            }
+          }
         },
         "extraEnv": {
           "type": "object",

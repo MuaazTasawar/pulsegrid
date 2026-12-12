@@ -193,6 +193,20 @@ shard prefix or a name, and secrets must be given one way or another.
 {{- fail (printf "workers.pools: the publicUrl of pool %q must contain {hostname}, so each worker has its own address" .name) -}}
 {{- end -}}
 {{- end -}}
+{{- $sso := .Values.coordinator.sso -}}
+{{- if $sso.enabled -}}
+{{- range $field := list "issuerUrl" "clientId" "redirectUrl" "roleMap" -}}
+{{- if not (get $sso $field) -}}
+{{- fail (printf "coordinator.sso.%s is required when coordinator.sso.enabled is true" $field) -}}
+{{- end -}}
+{{- end -}}
+{{- if not (hasSuffix "/dashboard/auth/callback" $sso.redirectUrl) -}}
+{{- fail "coordinator.sso.redirectUrl must end with /dashboard/auth/callback" -}}
+{{- end -}}
+{{- if and (not $.Values.secrets.existingSecret) (not $.Values.secrets.oidcClientSecret) -}}
+{{- fail "secrets.oidcClientSecret is required when coordinator.sso.enabled is true (or put oidc-client-secret in secrets.existingSecret)" -}}
+{{- end -}}
+{{- end -}}
 {{- if not .Values.secrets.existingSecret -}}
 {{- if not .Values.secrets.jwtSecret -}}
 {{- fail "secrets.jwtSecret is required (or set secrets.existingSecret)" -}}

@@ -148,6 +148,92 @@ end
 return 0
 "#;
 
+/// Dashboard sign-in through an OpenID Connect provider: sign-ins in
+/// progress, sessions, and the generation that signs everyone out.
+///
+/// Session keys are the SHA-256 of the cookie value (computed by the
+/// caller), so the cookies themselves are never stored.
+#[derive(Clone)]
+pub struct SsoStore {
+    pool: Pool,
+}
+
+impl SsoStore {
+    pub fn new(pool: Pool) -> Self {
+        Self { pool }
+    }
+
+    /// Keeps a started sign-in for `ttl_secs`. False if `state` exists.
+    pub async fn put_login(
+        &self,
+        state: &str,
+        value: &str,
+        ttl_secs: u64,
+    ) -> Result<bool, AppError> {
+        let mut c = conn(&self.pool).await?;
+        let set: Option<String> = redis::cmd("SET")
+            .arg(format!("sso-login:{state}"))
+            .arg(value)
+            .arg("EX")
+            .arg(ttl_secs)
+            .arg("NX")
+            .query_async(&mut c)
+            .await
+            .map_err(cache_err)?;
+        Ok(set.is_some())
+    }
+
+    /// Takes a started sign-in out (once: a second call gets None).
+    pub async fn take_login(&self, state: &str) -> Result<Option<String>, AppError> {
+        let mut c = conn(&self.pool).await?;
+        redis::cmd("GETDEL")
+            .arg(format!("sso-login:{state}"))
+            .query_async(&mut c)
+            .await
+            .map_err(cache_err)
+    }
+
+    pub async fn put_session(
+        &self,
+        id_hash: &str,
+        value: &str,
+        ttl_secs: u64,
+    ) -> Result<(), AppError> {
+        let mut c = conn(&self.pool).await?;
+        c.set_ex::<_, _, ()>(format!("sso-session:{id_hash}"), value, ttl_secs)
+            .await
+            .map_err(cache_err)
+    }
+
+    pub async fn get_session(&self, id_hash: &str) -> Result<Option<String>, AppError> {
+        let mut c = conn(&self.pool).await?;
+        c.get(format!("sso-session:{id_hash}"))
+            .await
+            .map_err(cache_err)
+    }
+
+    pub async fn delete_session(&self, id_hash: &str) -> Result<(), AppError> {
+        let mut c = conn(&self.pool).await?;
+        c.del::<_, ()>(format!("sso-session:{id_hash}"))
+            .await
+            .map_err(cache_err)
+    }
+
+    /// Sessions carry the generation they were made in; one from an older
+    /// generation is no longer valid.
+    pub async fn generation(&self) -> Result<u64, AppError> {
+        let mut c = conn(&self.pool).await?;
+        let g: Option<u64> = c.get("sso-generation").await.map_err(cache_err)?;
+        Ok(g.unwrap_or(0))
+    }
+
+    /// Ends every session at once. Returns the new generation.
+    pub async fn next_generation(&self) -> Result<u64, AppError> {
+        let mut c = conn(&self.pool).await?;
+        c.incr("sso-generation", 1u64).await.map_err(cache_err)
+    }
+}
+
 /// Renews one member of a worker pool and returns every live member.
 /// Scores are expiry times in milliseconds on the Redis server's clock, so
 /// the workers' own clocks never matter. Members whose time ran out are

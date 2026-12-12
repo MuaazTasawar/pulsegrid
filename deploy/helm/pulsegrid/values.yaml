@@ -25,6 +25,8 @@ secrets:
   # name[;role=viewer|dispatcher|admin][;expires=YYYY-MM-DD]:key, comma
   # separated. See docs/configuration.md.
   operatorApiKeys: ""
+  # Only when coordinator.sso.enabled is true.
+  oidcClientSecret: ""
   # Leave the three URLs empty when devDependencies.enabled is true: the chart
   # then points them at the in-cluster Postgres, Redis and NATS.
   databaseUrl: ""
@@ -62,6 +64,22 @@ coordinator:
     auditDays: 730
     sweepIntervalMinutes: 60
   alertStreamMaxAgeSecs: 3600
+  # Dashboard sign-in through an OpenID Connect provider (Keycloak, Entra
+  # ID, Okta, Google, ...). The client secret goes in
+  # secrets.oidcClientSecret, or under oidc-client-secret in an existing
+  # secret. See docs/security.md.
+  sso:
+    enabled: false
+    issuerUrl: ""
+    clientId: ""
+    # https://<dashboard host>/dashboard/auth/callback, registered at the
+    # provider.
+    redirectUrl: ""
+    # group=role,... (roles: viewer, dispatcher, admin).
+    roleMap: ""
+    roleClaim: groups
+    scopes: openid profile email
+    sessionTtlSecs: 28800
   extraEnv: {}
   resources:
     requests:

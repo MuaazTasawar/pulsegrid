@@ -49,6 +49,8 @@ fn operator_keys() -> String {
          olga;role=admin;expires=2020-01-31:{EXPIRED_KEY}"
     )
 }
+pub mod oidc;
+
 pub const SHARD_PREFIXES: &str = "tkrt,tkrw,tkrs,tkrv";
 
 static STACK_SLOTS: Semaphore = Semaphore::const_new(2);
@@ -74,6 +76,12 @@ pub struct Stack {
 
 impl Stack {
     pub async fn start() -> Stack {
+        Self::start_with(&[]).await
+    }
+
+    /// A stack whose coordinator gets these settings on top of the usual
+    /// ones (for example the `OIDC_*` settings).
+    pub async fn start_with(coordinator_settings: &[(&str, String)]) -> Stack {
         if std::env::var("PULSEGRID_TEST_LOG").is_ok() {
             api_coordinator::init_tracing(false);
         }
@@ -83,7 +91,8 @@ impl Stack {
         let (redis_url, redis) = start_redis().await;
         let (nats_url, nats) = start_nats().await;
 
-        let coordinator = spawn_coordinator(&database_url, &redis_url, &nats_url).await;
+        let coordinator =
+            spawn_coordinator(&database_url, &redis_url, &nats_url, coordinator_settings).await;
         let worker = spawn_worker(&redis_url, &nats_url).await;
 
         Stack {
@@ -346,12 +355,17 @@ fn lookup(pairs: &[(&str, String)]) -> HashMap<String, String> {
         .collect()
 }
 
-async fn spawn_coordinator(database_url: &str, redis_url: &str, nats_url: &str) -> Coordinator {
+async fn spawn_coordinator(
+    database_url: &str,
+    redis_url: &str,
+    nats_url: &str,
+    extra: &[(&str, String)],
+) -> Coordinator {
     api_coordinator::install_crypto_provider();
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local addr");
 
-    let vars = lookup(&[
+    let mut pairs = vec![
         ("DATABASE_URL", database_url.to_owned()),
         ("REDIS_URL", redis_url.to_owned()),
         ("NATS_URL", nats_url.to_owned()),
@@ -359,7 +373,16 @@ async fn spawn_coordinator(database_url: &str, redis_url: &str, nats_url: &str) 
         ("OPERATOR_API_KEYS", operator_keys()),
         ("RATE_LIMIT_DISABLED", "true".to_owned()),
         ("COORDINATOR_PORT", addr.port().to_string()),
-    ]);
+    ];
+    // `{coordinator}` in a value is this coordinator's own address, which
+    // is only known now (e.g. for OIDC_REDIRECT_URL).
+    let base = format!("http://127.0.0.1:{}", addr.port());
+    pairs.extend(
+        extra
+            .iter()
+            .map(|(k, v)| (*k, v.replace("{coordinator}", &base))),
+    );
+    let vars = lookup(&pairs);
     let config = api_coordinator::Config::from_lookup(&|k| vars.get(k).cloned())
         .expect("coordinator config");
     let state = api_coordinator::build_state(&config)

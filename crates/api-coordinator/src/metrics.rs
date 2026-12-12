@@ -40,6 +40,7 @@ pub struct Metrics {
     pub audit_entries_written: Arc<Counter>,
     pub audit_write_failures: Arc<Counter>,
     pub operator_key_lockout: Arc<Family<Gauge>>,
+    pub sso_sign_ins: Arc<CounterVec>,
 }
 
 impl Metrics {
@@ -121,6 +122,11 @@ impl Metrics {
             retention_audit_deleted: registry.counter(
                 "pulsegrid_retention_audit_entries_deleted_total",
                 "Old operator audit entries removed by the retention sweep.",
+            ),
+            sso_sign_ins: registry.counter_vec(
+                "pulsegrid_sso_sign_ins_total",
+                "Dashboard sign-ins through the identity provider, by outcome (ok, no_role, refused, unknown_state, bad_request, provider_error).",
+                "outcome",
             ),
             audit_entries_written: registry.counter(
                 "pulsegrid_audit_entries_written_total",

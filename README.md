@@ -246,7 +246,7 @@ curl -i -H "X-API-Key: <operator key>" http://localhost:8081/admin/presence/<dev
 
 ### The live dashboard
 
-Open `http://localhost:8090/dashboard`, paste an operator key and press **Connect**. The status line should read "connected, waiting for deliveries". Click the map, set a radius, press **Send alert**: each shard cell reports back. To see green cells, keep some devices connected, for example with `cargo run --release -p loadgen -- --devices 50 --alerts 100 --interval-ms 1000` (start the coordinator with `RATE_LIMIT_DISABLED=true` first, or it throttles the load generator, which holds its devices only while it runs). "Show devices in circle" draws the registered devices inside the circle.
+Open `http://localhost:8090/dashboard`, paste an operator key and press **Connect**, or, when [sign-in](docs/security.md) is set up, press **Sign in** and use your organisation's account. The status line should read "connected, waiting for deliveries". Click the map, set a radius, press **Send alert**: each shard cell reports back. To see green cells, keep some devices connected, for example with `cargo run --release -p loadgen -- --devices 50 --alerts 100 --interval-ms 1000` (start the coordinator with `RATE_LIMIT_DISABLED=true` first, or it throttles the load generator, which holds its devices only while it runs). "Show devices in circle" draws the registered devices inside the circle.
 
 ### Run everything in Docker
 

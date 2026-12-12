@@ -6,7 +6,10 @@
 //   browser's EventSource cannot send the X-API-Key header.
 // - Each event is one worker's report for one shard and one alert. The shard
 //   is drawn as the rectangle its geohash prefix covers.
-// - The operator key lives only in this page's memory.
+// - The operator key lives only in this page's memory. With sign-in (SSO)
+//   the browser holds an HttpOnly session cookie instead, which this page
+//   cannot read; requests that change something then carry
+//   X-PulseGrid-CSRF, which the server requires for cookie sessions.
 // - Everything from the server is shown with textContent, never as HTML.
 
 const BASE32 = '0123456789bcdefghjkmnpqrstuvwxyz';
@@ -14,6 +17,10 @@ const MAX_ALERTS_SHOWN = 25;
 
 const $ = (id) => document.getElementById(id);
 const els = {
+  sso: $('sso'),
+  signIn: $('sign-in'),
+  signOut: $('sign-out'),
+  ssoOr: $('sso-or'),
   key: $('key'),
   connect: $('connect'),
   status: $('status'),
@@ -192,8 +199,7 @@ function renderLog() {
 }
 
 async function sendAlert() {
-  const key = els.key.value.trim();
-  if (!key) { els.result.textContent = 'Enter the operator key first.'; return; }
+  if (!haveCredentials()) { els.result.textContent = 'Sign in or enter the operator key first.'; return; }
 
   const wrapped = center.wrap();
   const body = {
@@ -210,7 +216,7 @@ async function sendAlert() {
   try {
     const response = await fetch('/alerts', {
       method: 'POST',
-      headers: { 'X-API-Key': key, 'Content-Type': 'application/json' },
+      headers: authHeaders({ 'Content-Type': 'application/json', 'X-PulseGrid-CSRF': '1' }),
       body: JSON.stringify(body),
     });
     const data = await response.json().catch(() => ({}));
@@ -240,8 +246,7 @@ els.send.addEventListener('click', sendAlert);
 const deviceLayer = L.layerGroup().addTo(map);
 
 async function showDevices() {
-  const key = els.key.value.trim();
-  if (!key) { els.devicesNote.textContent = 'Enter the operator key first.'; return; }
+  if (!haveCredentials()) { els.devicesNote.textContent = 'Sign in or enter the operator key first.'; return; }
 
   const wrapped = center.wrap();
   const query = new URLSearchParams({
@@ -253,7 +258,7 @@ async function showDevices() {
   els.showDevices.disabled = true;
   els.devicesNote.textContent = 'Loading\u2026';
   try {
-    const response = await fetch('/dashboard/devices?' + query, { headers: { 'X-API-Key': key } });
+    const response = await fetch('/dashboard/devices?' + query, { headers: authHeaders() });
     if (!response.ok) {
       const data = await response.json().catch(() => ({}));
       els.devicesNote.textContent = 'Refused (HTTP ' + response.status + '): ' + (data.error || 'no details');
@@ -322,31 +327,35 @@ function setStatus(text) { els.status.textContent = text; }
 // Shows who the key belongs to and its role, and turns off sending for a
 // viewer key. The server checks the role on every request anyway; this only
 // saves the operator a refused click.
-async function showIdentity(key) {
+async function showIdentity() {
   els.identity.textContent = '';
   els.sendNote.hidden = true;
   els.send.disabled = false;
   try {
-    const response = await fetch('/dashboard/whoami', { headers: { 'X-API-Key': key } });
-    if (!response.ok) return;
+    const response = await fetch('/dashboard/whoami', { headers: authHeaders() });
+    if (!response.ok) return false;
     const me = await response.json();
     let text = 'Signed in as ' + me.operator + ' (' + me.role + ')';
-    if (me.expires_at) text += '; key expires ' + new Date(me.expires_at).toLocaleString();
+    if (me.expires_at) {
+      text += (signedIn ? '; session ends ' : '; key expires ') + new Date(me.expires_at).toLocaleString();
+    }
     els.identity.textContent = text + '.';
     if (me.role === 'viewer') {
       els.sendNote.hidden = false;
       els.send.disabled = true;
     }
+    return true;
   } catch (_) {
     // The stream reports connection problems; nothing to add here.
+    return false;
   }
 }
 
 async function connectStream() {
-  const key = els.key.value.trim();
-  if (!key) { setStatus('Enter the operator key first.'); return; }
+  if (els.key.value.trim()) signedIn = false;
+  if (!haveCredentials()) { setStatus('Sign in or enter the operator key first.'); return; }
 
-  showIdentity(key);
+  showIdentity();
   if (streamAbort) streamAbort.abort();
   streamAbort = new AbortController();
   const signal = streamAbort.signal;
@@ -355,11 +364,13 @@ async function connectStream() {
   while (!signal.aborted) {
     try {
       const response = await fetch('/dashboard/stream', {
-        headers: { 'X-API-Key': key },
+        headers: authHeaders(),
         signal,
       });
       if (response.status === 401 || response.status === 403) {
-        setStatus('The operator key was rejected (unknown or expired).');
+        setStatus(signedIn
+          ? 'Your session has ended. Sign in again.'
+          : 'The operator key was rejected (unknown or expired).');
         return;
       }
       if (!response.ok || !response.body) throw new Error('HTTP ' + response.status);
@@ -376,3 +387,62 @@ async function connectStream() {
   }
 }
 els.connect.addEventListener('click', connectStream);
+
+// ---------------------------------------------------------------- sign-in
+
+// True while the page is using a sign-in session (cookie) rather than a key.
+let signedIn = false;
+
+function haveCredentials() { return signedIn || els.key.value.trim() !== ''; }
+
+// Headers for a request: the key when one is typed in; otherwise the
+// browser sends the session cookie by itself.
+function authHeaders(extra) {
+  const headers = Object.assign({}, extra || {});
+  const key = els.key.value.trim();
+  if (key) headers['X-API-Key'] = key;
+  return headers;
+}
+
+async function signOut() {
+  if (streamAbort) streamAbort.abort();
+  try {
+    const response = await fetch('/dashboard/logout', {
+      method: 'POST',
+      headers: { 'X-PulseGrid-CSRF': '1' },
+    });
+    const data = await response.json().catch(() => ({}));
+    signedIn = false;
+    if (data.logout_url && /^https?:\/\//.test(data.logout_url)) {
+      window.location.assign(data.logout_url);
+      return;
+    }
+  } catch (_) { /* the session expires on its own */ }
+  signedIn = false;
+  els.signOut.hidden = true;
+  els.signIn.hidden = false;
+  els.identity.textContent = '';
+  setStatus('signed out');
+}
+els.signOut.addEventListener('click', signOut);
+
+// On load: offer sign-in when the server has it, and if this browser is
+// already signed in, connect straight away.
+(async function startUp() {
+  try {
+    const response = await fetch('/dashboard/sso');
+    const info = await response.json();
+    if (!info.sso) return;
+    els.sso.hidden = false;
+    signedIn = true;
+    if (await showIdentity()) {
+      els.signIn.hidden = true;
+      els.signOut.hidden = false;
+      connectStream();
+    } else {
+      signedIn = false;
+    }
+  } catch (_) {
+    // Sign-in is optional; the key still works.
+  }
+})();

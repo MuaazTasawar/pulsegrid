@@ -14,14 +14,23 @@ pub enum AuditAction {
     DeviceDelete,
     /// A known operator was refused: an expired key, or a role too low.
     AccessDenied,
+    /// Someone signed in to the dashboard through the identity provider.
+    SessionStart,
+    /// Someone signed out of the dashboard.
+    SessionEnd,
+    /// An admin ended every dashboard session.
+    SessionsRevoke,
 }
 
 impl AuditAction {
-    pub const ALL: [AuditAction; 4] = [
+    pub const ALL: [AuditAction; 7] = [
         AuditAction::AlertDispatch,
         AuditAction::DeviceRevoke,
         AuditAction::DeviceDelete,
         AuditAction::AccessDenied,
+        AuditAction::SessionStart,
+        AuditAction::SessionEnd,
+        AuditAction::SessionsRevoke,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -30,6 +39,9 @@ impl AuditAction {
             AuditAction::DeviceRevoke => "device.revoke",
             AuditAction::DeviceDelete => "device.delete",
             AuditAction::AccessDenied => "access.denied",
+            AuditAction::SessionStart => "session.start",
+            AuditAction::SessionEnd => "session.end",
+            AuditAction::SessionsRevoke => "sessions.revoke",
         }
     }
 

@@ -1,0 +1,62 @@
+{
+  "realm": "pulsegrid",
+  "enabled": true,
+  "sslRequired": "none",
+  "groups": [
+    { "name": "pg-viewers" },
+    { "name": "pg-ops" },
+    { "name": "pg-admins" }
+  ],
+  "users": [
+    {
+      "username": "ayesha",
+      "enabled": true,
+      "email": "ayesha@example.com",
+      "emailVerified": true,
+      "firstName": "Ayesha",
+      "lastName": "Test",
+      "groups": ["/pg-ops"],
+      "credentials": [{ "type": "password", "value": "test-password-1", "temporary": false }]
+    },
+    {
+      "username": "outsider",
+      "enabled": true,
+      "email": "outsider@example.com",
+      "emailVerified": true,
+      "firstName": "Out",
+      "lastName": "Sider",
+      "credentials": [{ "type": "password", "value": "test-password-2", "temporary": false }]
+    }
+  ],
+  "clients": [
+    {
+      "clientId": "pulsegrid-dashboard",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "secret": "test-client-secret-not-for-use",
+      "clientAuthenticatorType": "client-secret",
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": false,
+      "redirectUris": ["http://127.0.0.1:*"],
+      "attributes": {
+        "pkce.code.challenge.method": "S256",
+        "post.logout.redirect.uris": "+"
+      },
+      "protocolMappers": [
+        {
+          "name": "groups",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-group-membership-mapper",
+          "config": {
+            "claim.name": "groups",
+            "full.path": "false",
+            "id.token.claim": "true",
+            "access.token.claim": "true",
+            "userinfo.token.claim": "true"
+          }
+        }
+      ]
+    }
+  ]
+}

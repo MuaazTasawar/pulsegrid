@@ -14,6 +14,11 @@
     <h1>PulseGrid</h1>
 
     <section>
+      <div id="sso" hidden>
+        <a id="sign-in" class="button" href="/dashboard/login">Sign in</a>
+        <button id="sign-out" type="button" hidden>Sign out</button>
+        <p class="muted" id="sso-or">or use an operator key:</p>
+      </div>
       <label for="key">Operator API key</label>
       <input id="key" type="password" autocomplete="off" spellcheck="false">
       <button id="connect" type="button">Connect</button>

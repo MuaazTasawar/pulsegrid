@@ -88,6 +88,23 @@ spec:
               value: {{ $c.retention.sweepIntervalMinutes | quote }}
             - name: ALERT_STREAM_MAX_AGE_SECS
               value: {{ $c.alertStreamMaxAgeSecs | quote }}
+            {{- if $c.sso.enabled }}
+            - name: OIDC_ISSUER_URL
+              value: {{ $c.sso.issuerUrl | quote }}
+            - name: OIDC_CLIENT_ID
+              value: {{ $c.sso.clientId | quote }}
+            - name: OIDC_REDIRECT_URL
+              value: {{ $c.sso.redirectUrl | quote }}
+            - name: OIDC_ROLE_MAP
+              value: {{ $c.sso.roleMap | quote }}
+            - name: OIDC_ROLE_CLAIM
+              value: {{ $c.sso.roleClaim | quote }}
+            - name: OIDC_SCOPES
+              value: {{ $c.sso.scopes | quote }}
+            - name: OIDC_SESSION_TTL_SECS
+              value: {{ $c.sso.sessionTtlSecs | quote }}
+            {{- include "pulsegrid.secretEnv" (dict "ctx" . "name" "OIDC_CLIENT_SECRET" "key" "oidc-client-secret") | nindent 12 }}
+            {{- end }}
             {{- include "pulsegrid.secretEnv" (dict "ctx" . "name" "DATABASE_URL" "key" "database-url") | nindent 12 }}
             {{- include "pulsegrid.secretEnv" (dict "ctx" . "name" "REDIS_URL" "key" "redis-url") | nindent 12 }}
             {{- include "pulsegrid.secretEnv" (dict "ctx" . "name" "NATS_URL" "key" "nats-url") | nindent 12 }}

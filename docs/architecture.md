@@ -492,6 +492,7 @@ For runs larger than one machine, `loadgen agent` runs on each load machine and 
 Design notes:
 
 - The page reads `/dashboard/stream` with `fetch`, because the browser's `EventSource` cannot send the `X-API-Key` header. The key stays in the page's memory only.
-- The page itself and its two assets are open (they contain no secrets); the stream and the device list need the operator key.
+- The page itself and its two assets are open (they contain no secrets); the stream and the device list need the operator key, or a sign-in session.
+- With `OIDC_ISSUER_URL` set, the page shows **Sign in**. The coordinator sends the browser to the identity provider, checks the ID token when it comes back, maps the person's groups to a role and sets an `HttpOnly` session cookie that the page cannot read. The operator gate accepts that cookie wherever it accepts a key; requests that change something must also send `X-PulseGrid-CSRF: 1`. Sessions live in Redis, so any coordinator replica serves any session ([ADR 0012](adr/0012-dashboard-sign-in-with-openid-connect.md)).
 - The page is served with a strict **Content-Security-Policy**: scripts only from the server and the one pinned Leaflet release on cdnjs, connections only to the server, no framing. Everything the server sends is rendered with `textContent`, never as HTML.
 - It needs internet access for the Leaflet files and OpenStreetMap tiles.
