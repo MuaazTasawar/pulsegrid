@@ -2,13 +2,16 @@
 //! set, an authorization endpoint that signs the person in at once, and a
 //! token endpoint that checks the client, the code and the PKCE verifier.
 //!
+//! Its signing keys are made fresh in each test process, so no private key
+//! is ever kept in the repository.
+//!
 //! [`Tamper`] makes it hand out ID tokens that are wrong in one way each,
 //! so the tests can check that the coordinator refuses every one of them.
 
 #![allow(dead_code)]
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -26,11 +29,32 @@ use tokio::task::JoinHandle;
 pub const CLIENT_ID: &str = "pulsegrid-dashboard";
 pub const CLIENT_SECRET: &str = "test-client-secret-not-for-use";
 const KID: &str = "test-key-1";
-const PROVIDER_KEY: &[u8] = include_bytes!("../fixtures/oidc/provider-key.pem");
-const ATTACKER_KEY: &[u8] = include_bytes!("../fixtures/oidc/attacker-key.pem");
-// The public half of provider-key.pem.
-const PROVIDER_X: &str = "yswLZeGOYqaRgpVD5kjyTQdb-5wokoMvMpNthNWpUP8";
-const PROVIDER_Y: &str = "MYoxS0zU_lsBtdTugvsHQUGcVHACk25nwG8jxGIgzBg";
+
+/// The provider's P-256 signing key, published in its key set, and an
+/// attacker's key that is not.
+struct Keys {
+    provider: Vec<u8>,
+    attacker: Vec<u8>,
+    x: String,
+    y: String,
+}
+
+fn keys() -> &'static Keys {
+    static KEYS: OnceLock<Keys> = OnceLock::new();
+    KEYS.get_or_init(|| {
+        use p256::pkcs8::EncodePrivateKey;
+        let make = || p256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
+        let der = |k: &p256::ecdsa::SigningKey| k.to_pkcs8_der().unwrap().as_bytes().to_vec();
+        let (provider, attacker) = (make(), make());
+        let point = provider.verifying_key().to_encoded_point(false);
+        Keys {
+            provider: der(&provider),
+            attacker: der(&attacker),
+            x: b64(point.x().unwrap()),
+            y: b64(point.y().unwrap()),
+        }
+    })
+}
 
 /// One way to get the ID token wrong.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,7 +190,7 @@ async fn discovery(State(inner): Shared) -> Json<Value> {
 async fn jwks() -> Json<Value> {
     Json(json!({ "keys": [{
         "kty": "EC", "crv": "P-256", "use": "sig", "alg": "ES256",
-        "kid": KID, "x": PROVIDER_X, "y": PROVIDER_Y,
+        "kid": KID, "x": keys().x, "y": keys().y,
     }]}))
 }
 
@@ -279,14 +303,14 @@ async fn token(State(inner): Shared, headers: HeaderMap, Form(form): Form<TokenF
             .unwrap()
         }
         _ => {
-            let pem = if tamper == Tamper::ForeignKey {
-                ATTACKER_KEY
+            let der = if tamper == Tamper::ForeignKey {
+                &keys().attacker
             } else {
-                PROVIDER_KEY
+                &keys().provider
             };
             let mut header = Header::new(Algorithm::ES256);
             header.kid = Some(KID.into());
-            jsonwebtoken::encode(&header, &claims, &EncodingKey::from_ec_pem(pem).unwrap()).unwrap()
+            jsonwebtoken::encode(&header, &claims, &EncodingKey::from_ec_der(der)).unwrap()
         }
     };
     Json(json!({

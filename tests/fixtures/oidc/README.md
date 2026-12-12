@@ -1,7 +1,5 @@
-# Test-only signing keys
+# Sign-in test fixtures
 
-Two P-256 keys made for the end-to-end sign-in tests (`tests/sso_test.rs`)
-and nothing else: `provider-key.pem` signs the ID tokens of the mock identity
-provider in `tests/common/oidc.rs`, and `attacker-key.pem` signs tokens that
-must be refused. They protect nothing and must never be used outside these
-tests.
+`keycloak-realm.json` is the realm the Keycloak test (`tests/sso_keycloak_test.rs`) imports: one confidential client with a groups mapper, the three PulseGrid groups, and two test users. Its client secret and passwords are for that throwaway container only.
+
+The mock provider in `tests/common/oidc.rs` makes its signing keys fresh in each test run, so no private key is kept here.
