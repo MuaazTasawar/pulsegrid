@@ -3,22 +3,267 @@ use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use deadpool_redis::redis::{self, AsyncCommands};
-use deadpool_redis::{Config, Connection, Runtime};
+use deadpool_redis::{Config, Runtime};
 use domain::device::Location;
 use domain::AppError;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub use deadpool_redis::Pool;
-
 const PRESENCE_TTL_SECONDS: u64 = 60;
 
+/// The default Sentinel port, when an address in a `redis+sentinel://` URL
+/// has none.
+const SENTINEL_PORT: u16 = 26379;
+
+/// Connection failures, a server that has become a replica (`READONLY`),
+/// and an exhausted pool are temporary: the caller may retry, so they are
+/// "service unavailable". Anything else is a plain cache error.
 fn cache_err<E: std::fmt::Display>(e: E) -> AppError {
     AppError::Cache(e.to_string())
 }
 
+fn is_transient(e: &redis::RedisError) -> bool {
+    e.is_io_error()
+        || e.is_connection_dropped()
+        || e.is_connection_refusal()
+        || e.is_timeout()
+        || e.code() == Some("READONLY")
+        || e.code() == Some("LOADING")
+        || e.code() == Some("MASTERDOWN")
+}
+
+fn redis_err(e: redis::RedisError) -> AppError {
+    if is_transient(&e) {
+        AppError::ServiceUnavailable(format!("redis: {e}"))
+    } else {
+        AppError::Cache(e.to_string())
+    }
+}
+
+/// Where Redis is: one server, or a master found through Sentinel.
+///
+/// `REDIS_URL` chooses: `redis://...` (or `rediss://...`) is one server;
+/// `redis+sentinel://[user:password@]host:port,host:port/<master>[/<db>]`
+/// asks those Sentinels for the current master of `<master>`, and asks
+/// again whenever a new connection is made, so after a failover new
+/// connections go to the new master. The password is the master's; the
+/// Sentinels themselves are reached without one.
+#[derive(Clone)]
+pub enum Pool {
+    Single(deadpool_redis::Pool),
+    Sentinel(deadpool_redis::sentinel::Pool),
+}
+
+enum Inner {
+    Single(deadpool_redis::Connection),
+    Sentinel(deadpool_redis::sentinel::Connection),
+}
+
+/// A pooled connection. One that failed in a way that says the server is
+/// gone or is no longer the master is not given back to the pool when it is
+/// dropped, so the next caller gets a fresh connection (to the new master).
+pub struct Connection {
+    inner: Option<Inner>,
+    broken: bool,
+}
+
+impl Connection {
+    fn note(&mut self, e: &redis::RedisError) {
+        if is_transient(e) {
+            self.broken = true;
+        }
+    }
+
+    fn inner(&mut self) -> &mut Inner {
+        self.inner.as_mut().expect("connection used after drop")
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        if self.broken {
+            // Taking the connection out of its pool object and dropping it
+            // closes it instead of recycling it.
+            match self.inner.take() {
+                Some(Inner::Single(c)) => drop(deadpool_redis::Connection::take(c)),
+                Some(Inner::Sentinel(c)) => drop(deadpool_redis::sentinel::Connection::take(c)),
+                None => {}
+            }
+        }
+    }
+}
+
+impl redis::aio::ConnectionLike for Connection {
+    fn req_packed_command<'a>(
+        &'a mut self,
+        cmd: &'a redis::Cmd,
+    ) -> redis::RedisFuture<'a, redis::Value> {
+        Box::pin(async move {
+            let result = match self.inner() {
+                Inner::Single(c) => c.req_packed_command(cmd).await,
+                Inner::Sentinel(c) => c.req_packed_command(cmd).await,
+            };
+            if let Err(e) = &result {
+                self.note(e);
+            }
+            result
+        })
+    }
+
+    fn req_packed_commands<'a>(
+        &'a mut self,
+        pipeline: &'a redis::Pipeline,
+        offset: usize,
+        count: usize,
+    ) -> redis::RedisFuture<'a, Vec<redis::Value>> {
+        Box::pin(async move {
+            let result = match self.inner() {
+                Inner::Single(c) => c.req_packed_commands(pipeline, offset, count).await,
+                Inner::Sentinel(c) => c.req_packed_commands(pipeline, offset, count).await,
+            };
+            if let Err(e) = &result {
+                self.note(e);
+            }
+            result
+        })
+    }
+
+    fn get_db(&self) -> i64 {
+        match self.inner.as_ref() {
+            Some(Inner::Single(c)) => c.get_db(),
+            Some(Inner::Sentinel(c)) => c.get_db(),
+            None => 0,
+        }
+    }
+}
+
+/// A parsed `redis+sentinel://` URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SentinelTarget {
+    pub sentinels: Vec<(String, u16)>,
+    pub master: String,
+    pub db: i64,
+    pub username: Option<String>,
+    pub password: Option<String>,
+}
+
+/// `None` when the URL is not a `redis+sentinel://` URL.
+pub fn parse_sentinel_url(url: &str) -> Option<Result<SentinelTarget, AppError>> {
+    let rest = url.strip_prefix("redis+sentinel://")?;
+    Some(parse_sentinel_rest(rest))
+}
+
+fn parse_sentinel_rest(rest: &str) -> Result<SentinelTarget, AppError> {
+    let bad = |why: &str| {
+        AppError::Config(format!(
+            "REDIS_URL: {why}; expected redis+sentinel://[user:password@]host:port[,host:port...]/<master>[/<db>]"
+        ))
+    };
+    let (authority, path) = rest.split_once('/').ok_or_else(|| bad("no master name"))?;
+    let (credentials, hosts) = match authority.rsplit_once('@') {
+        Some((c, h)) => (Some(c), h),
+        None => (None, authority),
+    };
+    let decode = |s: &str| {
+        urlencoding_decode(s)
+            .ok_or_else(|| bad("the user name or password is not valid percent-encoding"))
+    };
+    let (username, password) = match credentials {
+        None => (None, None),
+        Some(c) => match c.split_once(':') {
+            Some((u, p)) => (
+                Some(decode(u)?).filter(|u| !u.is_empty()),
+                Some(decode(p)?).filter(|p| !p.is_empty()),
+            ),
+            None => (Some(decode(c)?).filter(|u| !u.is_empty()), None),
+        },
+    };
+    let mut sentinels = Vec::new();
+    for host in hosts.split(',').map(str::trim) {
+        if host.is_empty() {
+            return Err(bad("an empty Sentinel address"));
+        }
+        let (name, port) = match host.rsplit_once(':') {
+            Some((name, port)) => (
+                name,
+                port.parse::<u16>()
+                    .ok()
+                    .filter(|p| *p > 0)
+                    .ok_or_else(|| bad("a Sentinel port is not a number"))?,
+            ),
+            None => (host, SENTINEL_PORT),
+        };
+        if name.is_empty() {
+            return Err(bad("a Sentinel address has no host"));
+        }
+        sentinels.push((name.to_string(), port));
+    }
+    let mut parts = path.split('/');
+    let master = parts.next().unwrap_or_default();
+    if master.is_empty() {
+        return Err(bad("no master name"));
+    }
+    let db = match parts.next() {
+        None | Some("") => 0,
+        Some(db) => db
+            .parse::<i64>()
+            .ok()
+            .filter(|d| *d >= 0)
+            .ok_or_else(|| bad("the database is not a number"))?,
+    };
+    if parts.next().is_some() {
+        return Err(bad("too many path parts"));
+    }
+    Ok(SentinelTarget {
+        sentinels,
+        master: master.to_string(),
+        db,
+        username,
+        password,
+    })
+}
+
+/// Percent-decoding for the credentials part of a URL.
+fn urlencoding_decode(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = s.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// A redacted description of where Redis is, for logs.
+pub fn describe(redis_url: &str) -> String {
+    match parse_sentinel_url(redis_url) {
+        Some(Ok(t)) => format!(
+            "master {:?} through {} Sentinel(s)",
+            t.master,
+            t.sentinels.len()
+        ),
+        Some(Err(_)) => "an invalid Sentinel URL".into(),
+        None => "one server".into(),
+    }
+}
+
 async fn conn(pool: &Pool) -> Result<Connection, AppError> {
-    pool.get().await.map_err(cache_err)
+    let pool_err = |e: String| AppError::ServiceUnavailable(format!("redis: {e}"));
+    let inner = match pool {
+        Pool::Single(p) => Inner::Single(p.get().await.map_err(|e| pool_err(e.to_string()))?),
+        Pool::Sentinel(p) => Inner::Sentinel(p.get().await.map_err(|e| pool_err(e.to_string()))?),
+    };
+    Ok(Connection {
+        inner: Some(inner),
+        broken: false,
+    })
 }
 
 /// Runs a Lua script atomically on the server (plain EVAL, one key).
@@ -34,12 +279,39 @@ async fn eval<T: redis::FromRedisValue>(
     for a in args {
         cmd.arg(a);
     }
-    cmd.query_async(&mut c).await.map_err(cache_err)
+    cmd.query_async(&mut c).await.map_err(redis_err)
 }
 
 pub fn build_pool(redis_url: &str) -> Result<Pool, AppError> {
-    let cfg = Config::from_url(redis_url);
-    cfg.create_pool(Some(Runtime::Tokio1)).map_err(cache_err)
+    match parse_sentinel_url(redis_url) {
+        None => Config::from_url(redis_url)
+            .create_pool(Some(Runtime::Tokio1))
+            .map(Pool::Single)
+            .map_err(cache_err),
+        Some(target) => {
+            let target = target?;
+            use deadpool_redis::sentinel;
+            let urls: Vec<String> = target
+                .sentinels
+                .iter()
+                .map(|(host, port)| format!("redis://{host}:{port}"))
+                .collect();
+            let node = sentinel::SentinelNodeConnectionInfo {
+                tls_mode: None,
+                redis_connection_info: Some(deadpool_redis::RedisConnectionInfo {
+                    db: target.db,
+                    username: target.username,
+                    password: target.password,
+                    ..Default::default()
+                }),
+            };
+            sentinel::Config::from_urls(urls, target.master, sentinel::SentinelServerType::Master)
+                .with_node_connection_info(Some(node))
+                .create_pool(Some(Runtime::Tokio1))
+                .map(Pool::Sentinel)
+                .map_err(cache_err)
+        }
+    }
 }
 
 /// Cheap liveness probe used by the readiness endpoints (2 s budget).
@@ -54,7 +326,7 @@ pub async fn ping_with_timeout(pool: &Pool, timeout: Duration) -> Result<(), App
         let _: String = redis::cmd("PING")
             .query_async(&mut c)
             .await
-            .map_err(cache_err)?;
+            .map_err(redis_err)?;
         Ok::<(), AppError>(())
     };
     tokio::time::timeout(timeout, probe)
@@ -92,7 +364,7 @@ impl PresenceRegistry {
             PRESENCE_TTL_SECONDS,
         )
         .await
-        .map_err(cache_err)?;
+        .map_err(redis_err)?;
         Ok(())
     }
 
@@ -100,13 +372,13 @@ impl PresenceRegistry {
         let mut conn = conn(&self.pool).await?;
         conn.expire::<_, ()>(Self::key(device_id), PRESENCE_TTL_SECONDS as i64)
             .await
-            .map_err(cache_err)?;
+            .map_err(redis_err)?;
         Ok(())
     }
 
     pub async fn lookup(&self, device_id: &str) -> Result<Option<String>, AppError> {
         let mut conn = conn(&self.pool).await?;
-        let worker_id: Option<String> = conn.get(Self::key(device_id)).await.map_err(cache_err)?;
+        let worker_id: Option<String> = conn.get(Self::key(device_id)).await.map_err(redis_err)?;
         Ok(worker_id)
     }
 
@@ -114,7 +386,7 @@ impl PresenceRegistry {
         let mut conn = conn(&self.pool).await?;
         conn.del::<_, ()>(Self::key(device_id))
             .await
-            .map_err(cache_err)?;
+            .map_err(redis_err)?;
         Ok(())
     }
 }
@@ -179,7 +451,7 @@ impl SsoStore {
             .arg("NX")
             .query_async(&mut c)
             .await
-            .map_err(cache_err)?;
+            .map_err(redis_err)?;
         Ok(set.is_some())
     }
 
@@ -190,7 +462,7 @@ impl SsoStore {
             .arg(format!("sso-login:{state}"))
             .query_async(&mut c)
             .await
-            .map_err(cache_err)
+            .map_err(redis_err)
     }
 
     pub async fn put_session(
@@ -202,35 +474,35 @@ impl SsoStore {
         let mut c = conn(&self.pool).await?;
         c.set_ex::<_, _, ()>(format!("sso-session:{id_hash}"), value, ttl_secs)
             .await
-            .map_err(cache_err)
+            .map_err(redis_err)
     }
 
     pub async fn get_session(&self, id_hash: &str) -> Result<Option<String>, AppError> {
         let mut c = conn(&self.pool).await?;
         c.get(format!("sso-session:{id_hash}"))
             .await
-            .map_err(cache_err)
+            .map_err(redis_err)
     }
 
     pub async fn delete_session(&self, id_hash: &str) -> Result<(), AppError> {
         let mut c = conn(&self.pool).await?;
         c.del::<_, ()>(format!("sso-session:{id_hash}"))
             .await
-            .map_err(cache_err)
+            .map_err(redis_err)
     }
 
     /// Sessions carry the generation they were made in; one from an older
     /// generation is no longer valid.
     pub async fn generation(&self) -> Result<u64, AppError> {
         let mut c = conn(&self.pool).await?;
-        let g: Option<u64> = c.get("sso-generation").await.map_err(cache_err)?;
+        let g: Option<u64> = c.get("sso-generation").await.map_err(redis_err)?;
         Ok(g.unwrap_or(0))
     }
 
     /// Ends every session at once. Returns the new generation.
     pub async fn next_generation(&self) -> Result<u64, AppError> {
         let mut c = conn(&self.pool).await?;
-        c.incr("sso-generation", 1u64).await.map_err(cache_err)
+        c.incr("sso-generation", 1u64).await.map_err(redis_err)
     }
 }
 
@@ -289,7 +561,7 @@ impl WorkerPoolRegistry {
         let mut c = conn(&self.pool).await?;
         c.zrem::<_, _, ()>(Self::key(pool_name), member)
             .await
-            .map_err(cache_err)?;
+            .map_err(redis_err)?;
         Ok(())
     }
 }
@@ -323,13 +595,13 @@ impl ShardRegistry {
         let mut conn = conn(&self.pool).await?;
         conn.set::<_, _, ()>(Self::key(shard_prefix), worker_ws_url)
             .await
-            .map_err(cache_err)?;
+            .map_err(redis_err)?;
         Ok(())
     }
 
     pub async fn lookup_shard(&self, shard_prefix: &str) -> Result<Option<String>, AppError> {
         let mut conn = conn(&self.pool).await?;
-        let url: Option<String> = conn.get(Self::key(shard_prefix)).await.map_err(cache_err)?;
+        let url: Option<String> = conn.get(Self::key(shard_prefix)).await.map_err(redis_err)?;
         Ok(url)
     }
 
@@ -414,13 +686,13 @@ impl DeviceLocationStore {
         let mut conn = conn(&self.pool).await?;
         conn.set_ex::<_, _, ()>(Self::key(device_id), json, ttl_secs)
             .await
-            .map_err(cache_err)?;
+            .map_err(redis_err)?;
         Ok(())
     }
 
     pub async fn get(&self, device_id: Uuid) -> Result<Option<DeviceLocationRecord>, AppError> {
         let mut conn = conn(&self.pool).await?;
-        let raw: Option<String> = conn.get(Self::key(device_id)).await.map_err(cache_err)?;
+        let raw: Option<String> = conn.get(Self::key(device_id)).await.map_err(redis_err)?;
         raw.map(|s| serde_json::from_str(&s).map_err(cache_err))
             .transpose()
     }
@@ -429,7 +701,7 @@ impl DeviceLocationStore {
         let mut conn = conn(&self.pool).await?;
         conn.del::<_, ()>(Self::key(device_id))
             .await
-            .map_err(cache_err)?;
+            .map_err(redis_err)?;
         Ok(())
     }
 }
@@ -479,7 +751,7 @@ impl WsTicketStore {
         let mut conn = conn(&self.pool).await?;
         conn.set_ex::<_, _, ()>(Self::key(ticket), device_id.to_string(), ttl_secs)
             .await
-            .map_err(cache_err)?;
+            .map_err(redis_err)?;
         Ok(())
     }
 
@@ -519,13 +791,13 @@ impl RevocationStore {
         let mut conn = conn(&self.pool).await?;
         conn.set_ex::<_, _, ()>(Self::key(device_id), "1", ttl_secs)
             .await
-            .map_err(cache_err)?;
+            .map_err(redis_err)?;
         Ok(())
     }
 
     pub async fn is_revoked(&self, device_id: Uuid) -> Result<bool, AppError> {
         let mut conn = conn(&self.pool).await?;
-        let exists: bool = conn.exists(Self::key(device_id)).await.map_err(cache_err)?;
+        let exists: bool = conn.exists(Self::key(device_id)).await.map_err(redis_err)?;
         Ok(exists)
     }
 }
@@ -591,14 +863,14 @@ impl AlertStatsStore {
         pipe.cmd("EXPIRE").arg(&key).arg(ttl_secs).ignore();
 
         let mut conn = conn(&self.pool).await?;
-        pipe.query_async::<()>(&mut conn).await.map_err(cache_err)?;
+        pipe.query_async::<()>(&mut conn).await.map_err(redis_err)?;
         Ok(())
     }
 
     pub async fn get(&self, alert_id: Uuid) -> Result<Option<AlertStats>, AppError> {
         let mut conn = conn(&self.pool).await?;
         let fields: HashMap<String, i64> =
-            conn.hgetall(Self::key(alert_id)).await.map_err(cache_err)?;
+            conn.hgetall(Self::key(alert_id)).await.map_err(redis_err)?;
         if fields.is_empty() {
             return Ok(None);
         }
@@ -677,12 +949,79 @@ impl AckCursorStore {
 
     pub async fn get(&self, device_id: Uuid) -> Result<Option<DateTime<Utc>>, AppError> {
         let mut conn = conn(&self.pool).await?;
-        let raw: Option<String> = conn.get(Self::key(device_id)).await.map_err(cache_err)?;
+        let raw: Option<String> = conn.get(Self::key(device_id)).await.map_err(redis_err)?;
         match raw {
             None => Ok(None),
             Some(s) => DateTime::parse_from_rfc3339(&s)
                 .map(|d| Some(d.with_timezone(&Utc)))
                 .map_err(cache_err),
         }
+    }
+}
+
+#[cfg(test)]
+mod sentinel_url_tests {
+    use super::*;
+
+    #[test]
+    fn plain_urls_are_not_sentinel_urls() {
+        assert!(parse_sentinel_url("redis://localhost:6379").is_none());
+        assert!(parse_sentinel_url("rediss://:pw@cache:6380/2").is_none());
+        assert_eq!(describe("redis://localhost"), "one server");
+    }
+
+    #[test]
+    fn sentinel_urls_are_read() {
+        let t = parse_sentinel_url("redis+sentinel://s1:26380,s2,10.0.0.3:5000/pulsegrid")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            t.sentinels,
+            [
+                ("s1".to_string(), 26380),
+                ("s2".to_string(), 26379),
+                ("10.0.0.3".to_string(), 5000)
+            ]
+        );
+        assert_eq!(t.master, "pulsegrid");
+        assert_eq!((t.db, t.username, t.password), (0, None, None));
+
+        let t = parse_sentinel_url("redis+sentinel://app:p%40ss%3Aword@s1:26379/mymaster/3")
+            .unwrap()
+            .unwrap();
+        assert_eq!(t.username.as_deref(), Some("app"));
+        assert_eq!(t.password.as_deref(), Some("p@ss:word"));
+        assert_eq!(t.db, 3);
+
+        let t = parse_sentinel_url("redis+sentinel://:secret@s1/m")
+            .unwrap()
+            .unwrap();
+        assert_eq!((t.username, t.password.as_deref()), (None, Some("secret")));
+        assert_eq!(
+            describe("redis+sentinel://:secret@s1,s2/m"),
+            "master \"m\" through 2 Sentinel(s)"
+        );
+    }
+
+    #[test]
+    fn bad_sentinel_urls_are_refused() {
+        for url in [
+            "redis+sentinel://s1:26379",
+            "redis+sentinel://s1:26379/",
+            "redis+sentinel://s1,,s2/m",
+            "redis+sentinel://s1:port/m",
+            "redis+sentinel://s1:0/m",
+            "redis+sentinel://:26379/m",
+            "redis+sentinel://s1/m/x",
+            "redis+sentinel://s1/m/1/2",
+            "redis+sentinel://u:%zz@s1/m",
+        ] {
+            assert!(parse_sentinel_url(url).unwrap().is_err(), "{url}");
+        }
+        // The error never repeats the URL, which may hold a password.
+        let e = parse_sentinel_url("redis+sentinel://:hunter2@s1")
+            .unwrap()
+            .unwrap_err();
+        assert!(!e.to_string().contains("hunter2"));
     }
 }

@@ -88,6 +88,8 @@ spec:
               value: {{ $c.retention.sweepIntervalMinutes | quote }}
             - name: ALERT_STREAM_MAX_AGE_SECS
               value: {{ $c.alertStreamMaxAgeSecs | quote }}
+            - name: NATS_STREAM_REPLICAS
+              value: {{ $.Values.config.natsStreamReplicas | quote }}
             {{- if $c.sso.enabled }}
             - name: OIDC_ISSUER_URL
               value: {{ $c.sso.issuerUrl | quote }}

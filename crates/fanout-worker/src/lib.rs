@@ -100,11 +100,15 @@ pub fn init_tracing(json: bool) {
 pub async fn build_state(config: Config) -> Result<WorkerState, AppError> {
     let redis = infra::redis::build_pool(&config.redis_url)?;
     infra::redis::ping_with_timeout(&redis, Duration::from_secs(5)).await?;
-    tracing::info!("redis connected");
+    tracing::info!(redis = %infra::redis::describe(&config.redis_url), "redis connected");
 
     let nats = infra::nats::connect(&config.nats_url).await?;
-    infra::nats::ensure_alert_stream(&nats, Duration::from_secs(config.alert_stream_max_age_secs))
-        .await?;
+    infra::nats::ensure_alert_stream(
+        &nats,
+        Duration::from_secs(config.alert_stream_max_age_secs),
+        config.nats_stream_replicas,
+    )
+    .await?;
     tracing::info!("nats connected, alert stream ready");
 
     let shards = infra::ShardRegistry::new(redis.clone());

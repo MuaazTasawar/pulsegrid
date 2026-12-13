@@ -78,6 +78,8 @@ pub struct Config {
     pub log_json: bool,
     /// Must match the coordinator's setting (both create the stream).
     pub alert_stream_max_age_secs: u64,
+    /// `NATS_STREAM_REPLICAS`: how many NATS servers keep the alert stream.
+    pub nats_stream_replicas: usize,
     /// At most this many missed alerts are replayed to a reconnecting device.
     pub replay_max_alerts: usize,
     /// Identifies this process in the presence records and in telemetry.
@@ -308,6 +310,10 @@ impl Config {
         if alert_stream_max_age_secs == 0 {
             return Err(cfg_err("ALERT_STREAM_MAX_AGE_SECS must be at least 1"));
         }
+        let nats_stream_replicas = parse_or(get, "NATS_STREAM_REPLICAS", 1usize)?;
+        if !(1..=infra::nats::MAX_STREAM_REPLICAS).contains(&nats_stream_replicas) {
+            return Err(cfg_err("NATS_STREAM_REPLICAS must be between 1 and 5"));
+        }
         let replay_max_alerts = parse_or(get, "REPLAY_MAX_ALERTS", 50usize)?;
         if !(1..=500).contains(&replay_max_alerts) {
             return Err(cfg_err("REPLAY_MAX_ALERTS must be between 1 and 500"));
@@ -327,6 +333,7 @@ impl Config {
             operator_keys,
             log_json,
             alert_stream_max_age_secs,
+            nats_stream_replicas,
             replay_max_alerts,
             instance_id: Uuid::new_v4().to_string(),
         })
@@ -411,6 +418,8 @@ mod tests {
             ("LOG_FORMAT", "xml"),
             ("RATE_LIMIT_DISABLED", "perhaps"),
             ("ALERT_STREAM_MAX_AGE_SECS", "0"),
+            ("NATS_STREAM_REPLICAS", "0"),
+            ("NATS_STREAM_REPLICAS", "6"),
         ] {
             let mut v = base();
             v.insert(key, value);

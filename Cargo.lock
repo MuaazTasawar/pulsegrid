@@ -848,6 +848,7 @@ checksum = "243852fff546d8c5aac6ceaac7587f7137915b102c3fbec6256a64ce52452bd2"
 dependencies = [
  "deadpool",
  "redis",
+ "tokio",
 ]
 
 [[package]]
@@ -2850,8 +2851,10 @@ dependencies = [
  "combine",
  "futures-util",
  "itoa",
+ "log",
  "percent-encoding",
  "pin-project-lite",
+ "rand 0.10.2",
  "ryu",
  "socket2",
  "tokio",

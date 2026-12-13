@@ -1,4 +1,6 @@
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use domain::device::Location;
@@ -8,14 +10,79 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+/// When the database fails over, connections to the old primary either die
+/// or, if it comes back as a replica, start refusing writes. Either sign
+/// moves this mark to "now": every pooled connection made before it is then
+/// discarded when it is next taken out, so the pool reconnects through the
+/// failover endpoint (a Patroni or HAProxy address, a CloudNativePG `-rw`
+/// service, a managed database's writer endpoint) to the new primary.
+///
+/// Milliseconds since [`epoch`]. One mark per process: a sign of failover
+/// seen by one pool makes others reconnect too, which costs a reconnect
+/// and nothing else.
+static STALE_BEFORE_MS: AtomicU64 = AtomicU64::new(0);
+
+fn epoch() -> Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
+fn now_ms() -> u64 {
+    epoch().elapsed().as_millis() as u64
+}
+
+/// Why a new connection was refused in `after_connect`.
+const READ_ONLY_SERVER: &str = "connected to a read-only server (a replica, not the primary)";
+
+/// Marks every connection made until now as stale.
+fn note_failover_sign(why: &str) {
+    let now = now_ms();
+    let before = STALE_BEFORE_MS.fetch_max(now, Ordering::Relaxed);
+    // One warning per burst, not one per failed query.
+    if now.saturating_sub(before) > 5_000 {
+        tracing::warn!(
+            reason = why,
+            "the database looks like it failed over; reconnecting"
+        );
+    }
+}
+
+/// Whether a connection of this age was made before the last sign of
+/// failover.
+fn made_before_failover(age: Duration) -> bool {
+    let stale_before = STALE_BEFORE_MS.load(Ordering::Relaxed);
+    let created = now_ms().saturating_sub(age.as_millis() as u64);
+    stale_before > 0 && created <= stale_before
+}
+
+/// SQLSTATEs that mean "this server cannot take the request now, another
+/// might": a read-only transaction (a demoted primary), the server shutting
+/// down or starting up, and the connection exceptions.
+fn is_failover_state(code: &str) -> bool {
+    matches!(code, "25006" | "57P01" | "57P02" | "57P03") || code.starts_with("08")
+}
+
 /// Maps a sqlx error to an application error. A pool timeout means every
 /// connection was busy for the whole acquire timeout: the database is
 /// overloaded for now, which is temporary and worth retrying, so it is
-/// reported as "service unavailable" and not as an internal error.
+/// reported as "service unavailable" and not as an internal error. So are
+/// lost connections and a server that refuses writes, which is what a
+/// failover looks like from here; those also make the pool reconnect.
 fn db_err(e: sqlx::Error) -> AppError {
     match e {
         sqlx::Error::PoolTimedOut => {
             AppError::ServiceUnavailable("the database is busy, try again shortly".into())
+        }
+        sqlx::Error::Database(ref db) if db.code().is_some_and(|c| is_failover_state(&c)) => {
+            note_failover_sign(&format!("SQLSTATE {}", db.code().unwrap_or_default()));
+            AppError::ServiceUnavailable("the database is not available, try again shortly".into())
+        }
+        sqlx::Error::Protocol(ref m) if m == READ_ONLY_SERVER => {
+            AppError::ServiceUnavailable("the database is not available, try again shortly".into())
+        }
+        sqlx::Error::Io(_) | sqlx::Error::Tls(_) | sqlx::Error::WorkerCrashed => {
+            note_failover_sign("connection lost");
+            AppError::ServiceUnavailable("the database is not available, try again shortly".into())
         }
         other => AppError::Database(other.to_string()),
     }
@@ -25,6 +92,25 @@ pub async fn connect(database_url: &str) -> Result<PgPool, AppError> {
     PgPoolOptions::new()
         .max_connections(20)
         .acquire_timeout(Duration::from_secs(5))
+        // A new connection that lands on a replica (the failover endpoint
+        // not yet moved, or a read-only server named by mistake) is refused,
+        // so the pool never hands one out.
+        .after_connect(|conn, _meta| {
+            Box::pin(async move {
+                let read_only: String = sqlx::query_scalar("SHOW transaction_read_only")
+                    .fetch_one(&mut *conn)
+                    .await?;
+                if read_only == "on" {
+                    note_failover_sign("connected to a read-only server");
+                    return Err(sqlx::Error::Protocol(READ_ONLY_SERVER.into()));
+                }
+                Ok(())
+            })
+        })
+        .before_acquire(|_conn, meta| {
+            let fresh = !made_before_failover(meta.age);
+            Box::pin(async move { Ok(fresh) })
+        })
         .connect(database_url)
         .await
         .map_err(db_err)
@@ -717,6 +803,42 @@ struct DeliveryRow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failover_states_are_recognised() {
+        for code in ["25006", "57P01", "57P02", "57P03", "08006", "08001"] {
+            assert!(is_failover_state(code), "{code}");
+        }
+        for code in ["23505", "42P01", "40001", "22P02"] {
+            assert!(!is_failover_state(code), "{code}");
+        }
+    }
+
+    #[test]
+    fn lost_connections_and_replicas_are_service_unavailable() {
+        let io = sqlx::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "reset",
+        ));
+        assert!(matches!(db_err(io), AppError::ServiceUnavailable(_)));
+        let replica = sqlx::Error::Protocol(READ_ONLY_SERVER.into());
+        assert!(matches!(db_err(replica), AppError::ServiceUnavailable(_)));
+        let other = sqlx::Error::Protocol("something else".into());
+        assert!(matches!(db_err(other), AppError::Database(_)));
+    }
+
+    #[test]
+    fn connections_made_before_a_failover_sign_are_stale() {
+        // Make the process epoch old enough to have history.
+        let _ = epoch();
+        std::thread::sleep(Duration::from_millis(30));
+        note_failover_sign("test");
+        // A connection made 10 s ago predates the sign...
+        assert!(made_before_failover(Duration::from_secs(10)));
+        std::thread::sleep(Duration::from_millis(20));
+        // ...one made just now does not.
+        assert!(!made_before_failover(Duration::from_millis(1)));
+    }
 
     #[test]
     fn a_busy_pool_is_service_unavailable_not_an_internal_error() {

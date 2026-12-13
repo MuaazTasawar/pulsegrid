@@ -82,6 +82,11 @@
           "type": "integer",
           "minimum": 1
         },
+        "natsStreamReplicas": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 5
+        },
         "extraEnv": {
           "type": "object",
           "additionalProperties": {

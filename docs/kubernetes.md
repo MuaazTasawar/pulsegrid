@@ -130,6 +130,10 @@ Either give the values (`secrets.*`) and the chart creates a `Secret`, or create
 
 A changed chart-managed `Secret` restarts the pods (a checksum annotation), so they pick it up. With an existing `Secret`, restart them yourself: `kubectl rollout restart deployment -l app.kubernetes.io/instance=<release>`.
 
+## Highly available dependencies
+
+The chart does not run NATS, Redis or Postgres in production. Run them highly available with their own operators or charts, put their URLs in the chart's secret (`NATS_URL` listing every NATS server, `REDIS_URL` as `redis+sentinel://...`, `DATABASE_URL` at the primary's service) and set `config.natsStreamReplicas` (3 for a three-server NATS cluster). See [Operations](operations.md#highly-available-dependencies).
+
 ## Dashboard sign-in
 
 Set `coordinator.sso.enabled=true` with `issuerUrl`, `clientId`, `redirectUrl` (`https://<dashboard host>/dashboard/auth/callback`, registered at the provider) and `roleMap` (`pg-ops=dispatcher,pg-admins=admin`), and the client secret in `secrets.oidcClientSecret`. The chart refuses to render if one of them is missing. Sessions are in Redis, so every coordinator replica accepts every session. What the settings mean is in [Configuration](configuration.md), and how sign-in is secured is in [Security](security.md).

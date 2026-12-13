@@ -1,0 +1,81 @@
+# Highly available NATS and Redis, on top of docker-compose.yml:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.ha.yml up -d --build
+#
+# - NATS: three servers in one cluster, the alert stream kept on all three
+#   (NATS_STREAM_REPLICAS=3), so any one server can be lost.
+# - Redis: a master, a replica and three Sentinels (quorum 2). When the
+#   master is lost, the Sentinels promote the replica and the services
+#   connect to it on their next connection.
+#
+# Postgres stays a single server here: run it highly available with a
+# failover manager (Patroni, CloudNativePG, or a managed database) and point
+# DATABASE_URL at the address that always leads to the primary. See
+# docs/operations.md#highly-available-dependencies.
+#
+# The plain `redis` and `nats` services of docker-compose.yml still start
+# but are not used.
+
+x-nats-node: &nats-node
+  image: nats:2-alpine
+
+x-sentinel: &sentinel
+  image: redis:7-alpine
+  depends_on: [redis-master, redis-replica]
+  # Sentinel rewrites its configuration, so it is written at start into a
+  # writable place. Hostnames instead of container IPs, which change.
+  command:
+    - sh
+    - -c
+    - |
+      printf 'port 26379\nsentinel resolve-hostnames yes\nsentinel announce-hostnames yes\nsentinel monitor pulsegrid redis-master 6379 2\nsentinel down-after-milliseconds pulsegrid 5000\nsentinel failover-timeout pulsegrid 30000\nsentinel parallel-syncs pulsegrid 1\n' > /tmp/sentinel.conf
+      exec redis-sentinel /tmp/sentinel.conf
+
+services:
+  nats-1:
+    <<: *nats-node
+    command: ["-js", "-sd", "/data", "--server_name", "nats-1", "--cluster_name", "pulsegrid",
+              "--cluster", "nats://0.0.0.0:6222", "--routes", "nats://nats-2:6222,nats://nats-3:6222"]
+    volumes: [nats1data:/data]
+  nats-2:
+    <<: *nats-node
+    command: ["-js", "-sd", "/data", "--server_name", "nats-2", "--cluster_name", "pulsegrid",
+              "--cluster", "nats://0.0.0.0:6222", "--routes", "nats://nats-1:6222,nats://nats-3:6222"]
+    volumes: [nats2data:/data]
+  nats-3:
+    <<: *nats-node
+    command: ["-js", "-sd", "/data", "--server_name", "nats-3", "--cluster_name", "pulsegrid",
+              "--cluster", "nats://0.0.0.0:6222", "--routes", "nats://nats-1:6222,nats://nats-2:6222"]
+    volumes: [nats3data:/data]
+
+  redis-master:
+    image: redis:7-alpine
+    command: ["redis-server", "--replica-announce-ip", "redis-master"]
+  redis-replica:
+    image: redis:7-alpine
+    command: ["redis-server", "--replicaof", "redis-master", "6379", "--replica-announce-ip", "redis-replica"]
+    depends_on: [redis-master]
+  sentinel-1: *sentinel
+  sentinel-2: *sentinel
+  sentinel-3: *sentinel
+
+  api-coordinator:
+    environment: &ha-env
+      NATS_URL: nats://nats-1:4222,nats://nats-2:4222,nats://nats-3:4222
+      NATS_STREAM_REPLICAS: "3"
+      REDIS_URL: redis+sentinel://sentinel-1:26379,sentinel-2:26379,sentinel-3:26379/pulsegrid
+    depends_on: &ha-deps
+      nats-1: { condition: service_started }
+      nats-2: { condition: service_started }
+      nats-3: { condition: service_started }
+      sentinel-1: { condition: service_started }
+      sentinel-2: { condition: service_started }
+      sentinel-3: { condition: service_started }
+  fanout-worker:
+    environment: *ha-env
+    depends_on: *ha-deps
+
+volumes:
+  nats1data:
+  nats2data:
+  nats3data:

@@ -49,6 +49,7 @@ fn operator_keys() -> String {
          olga;role=admin;expires=2020-01-31:{EXPIRED_KEY}"
     )
 }
+pub mod ha;
 pub mod oidc;
 
 pub const SHARD_PREFIXES: &str = "tkrt,tkrw,tkrs,tkrv";
@@ -66,12 +67,29 @@ pub struct Stack {
     pub database_url: String,
     redis_url: String,
     nats_url: String,
+    /// Settings both services were given on top of the usual ones.
+    shared_settings: Vec<(&'static str, String)>,
     // Each container is published on a fixed host port, so stopping and
     // starting it (the outage tests) brings it back at the same address.
-    postgres: ContainerAsync<Postgres>,
-    redis: ContainerAsync<Redis>,
-    nats: ContainerAsync<Nats>,
+    // None when the test brought its own (see `Dependencies`).
+    postgres: Option<ContainerAsync<Postgres>>,
+    redis: Option<ContainerAsync<Redis>>,
+    nats: Option<ContainerAsync<Nats>>,
     _slot: SemaphorePermit<'static>,
+}
+
+/// What a stack runs against. A URL left out gets a fresh container of its
+/// own; a URL given is used as it is (a test's own cluster, say), and the
+/// test keeps whatever runs behind it alive.
+#[derive(Default)]
+pub struct Dependencies {
+    pub database_url: Option<String>,
+    pub redis_url: Option<String>,
+    pub nats_url: Option<String>,
+    /// Settings both services get (for example `NATS_STREAM_REPLICAS`).
+    pub shared_settings: Vec<(&'static str, String)>,
+    /// Settings only the coordinator gets (for example the `OIDC_*` ones).
+    pub coordinator_settings: Vec<(&'static str, String)>,
 }
 
 impl Stack {
@@ -81,19 +99,48 @@ impl Stack {
 
     /// A stack whose coordinator gets these settings on top of the usual
     /// ones (for example the `OIDC_*` settings).
-    pub async fn start_with(coordinator_settings: &[(&str, String)]) -> Stack {
+    pub async fn start_with(coordinator_settings: &[(&'static str, String)]) -> Stack {
+        Self::start_on(Dependencies {
+            coordinator_settings: coordinator_settings.to_vec(),
+            ..Default::default()
+        })
+        .await
+    }
+
+    /// A stack on the given dependencies (see [`Dependencies`]).
+    pub async fn start_on(deps: Dependencies) -> Stack {
         if std::env::var("PULSEGRID_TEST_LOG").is_ok() {
             api_coordinator::init_tracing(false);
         }
         let slot = STACK_SLOTS.acquire().await.expect("stack semaphore");
 
-        let (database_url, postgres) = start_postgres().await;
-        let (redis_url, redis) = start_redis().await;
-        let (nats_url, nats) = start_nats().await;
+        let (database_url, postgres) = match deps.database_url {
+            Some(url) => (url, None),
+            None => {
+                let (url, c) = start_postgres().await;
+                (url, Some(c))
+            }
+        };
+        let (redis_url, redis) = match deps.redis_url {
+            Some(url) => (url, None),
+            None => {
+                let (url, c) = start_redis().await;
+                (url, Some(c))
+            }
+        };
+        let (nats_url, nats) = match deps.nats_url {
+            Some(url) => (url, None),
+            None => {
+                let (url, c) = start_nats().await;
+                (url, Some(c))
+            }
+        };
 
+        let mut coordinator_settings = deps.shared_settings.clone();
+        coordinator_settings.extend(deps.coordinator_settings);
         let coordinator =
-            spawn_coordinator(&database_url, &redis_url, &nats_url, coordinator_settings).await;
-        let worker = spawn_worker(&redis_url, &nats_url).await;
+            spawn_coordinator(&database_url, &redis_url, &nats_url, &coordinator_settings).await;
+        let worker = spawn_worker(&redis_url, &nats_url, &deps.shared_settings).await;
 
         Stack {
             coordinator,
@@ -102,6 +149,7 @@ impl Stack {
             database_url,
             redis_url,
             nats_url,
+            shared_settings: deps.shared_settings,
             postgres,
             redis,
             nats,
@@ -109,37 +157,60 @@ impl Stack {
         }
     }
 
+    fn own<'a, T>(container: &'a Option<T>, what: &str) -> &'a T {
+        container
+            .as_ref()
+            .unwrap_or_else(|| panic!("this stack runs on the test's own {what}"))
+    }
+
     // ---- outages: stop a dependency and bring it back at the same address
 
     pub async fn stop_postgres(&self) {
-        self.postgres.stop().await.expect("stop postgres");
+        Self::own(&self.postgres, "Postgres")
+            .stop()
+            .await
+            .expect("stop postgres");
     }
 
     pub async fn start_postgres(&self) {
-        self.postgres.start().await.expect("start postgres");
+        Self::own(&self.postgres, "Postgres")
+            .start()
+            .await
+            .expect("start postgres");
     }
 
     pub async fn stop_redis(&self) {
-        self.redis.stop().await.expect("stop redis");
+        Self::own(&self.redis, "Redis")
+            .stop()
+            .await
+            .expect("stop redis");
     }
 
     pub async fn start_redis(&self) {
-        self.redis.start().await.expect("start redis");
+        Self::own(&self.redis, "Redis")
+            .start()
+            .await
+            .expect("start redis");
     }
 
     pub async fn stop_nats(&self) {
-        self.nats.stop().await.expect("stop nats");
+        Self::own(&self.nats, "NATS")
+            .stop()
+            .await
+            .expect("stop nats");
     }
 
     pub async fn start_nats(&self) {
-        self.nats.start().await.expect("start nats");
+        Self::own(&self.nats, "NATS")
+            .start()
+            .await
+            .expect("start nats");
     }
 
     /// Empties Redis completely, as a restart without persistence or a
     /// failover to an empty replica would.
     pub async fn flush_redis(&self) {
-        let mut result = self
-            .redis
+        let mut result = Self::own(&self.redis, "Redis")
             .exec(ExecCommand::new(["redis-cli", "FLUSHALL"]))
             .await
             .expect("redis-cli FLUSHALL");
@@ -193,7 +264,8 @@ impl Stack {
     /// Starts a fresh worker (new port) that claims the same shards.
     pub async fn start_worker(&mut self) {
         assert!(self.worker.is_none(), "a worker is already running");
-        self.worker = Some(spawn_worker(&self.redis_url, &self.nats_url).await);
+        self.worker =
+            Some(spawn_worker(&self.redis_url, &self.nats_url, &self.shared_settings).await);
     }
 
     pub fn url(&self, path: &str) -> String {
@@ -404,12 +476,13 @@ async fn spawn_coordinator(
     }
 }
 
-async fn spawn_worker(redis_url: &str, nats_url: &str) -> Worker {
+async fn spawn_worker(redis_url: &str, nats_url: &str, extra: &[(&'static str, String)]) -> Worker {
     spawn_worker_with(
         redis_url,
         nats_url,
         ("FANOUT_WORKER_SHARD_PREFIXES", SHARD_PREFIXES),
         None,
+        extra,
     )
     .await
 }
@@ -424,6 +497,7 @@ pub async fn spawn_pool_worker(stack: &Stack, pool: &str, shards: &str) -> Worke
         &stack.nats_url,
         ("FANOUT_WORKER_SHARD_POOL", shards),
         Some(pool),
+        &stack.shared_settings,
     )
     .await
 }
@@ -433,13 +507,14 @@ async fn spawn_worker_with(
     nats_url: &str,
     shards: (&str, &str),
     pool: Option<&str>,
+    extra: &[(&'static str, String)],
 ) -> Worker {
     fanout_worker::install_crypto_provider();
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local addr");
     let ws_url = format!("ws://127.0.0.1:{}", addr.port());
 
-    let vars = lookup(&[
+    let mut pairs = vec![
         ("REDIS_URL", redis_url.to_owned()),
         ("NATS_URL", nats_url.to_owned()),
         (shards.0, shards.1.to_owned()),
@@ -451,7 +526,9 @@ async fn spawn_worker_with(
         ("WORKER_PUBLIC_URL", ws_url.clone()),
         ("OPERATOR_API_KEYS", operator_keys()),
         ("RATE_LIMIT_DISABLED", "true".to_owned()),
-    ]);
+    ];
+    pairs.extend(extra.iter().cloned());
+    let vars = lookup(&pairs);
     let config =
         fanout_worker::Config::from_lookup(&|k| vars.get(k).cloned()).expect("worker config");
     let state = fanout_worker::build_state(config)
@@ -500,7 +577,7 @@ async fn spawn_worker_with(
 
 /// A host port that is free right now. Docker binds it a moment later; the
 /// gap is too short to matter for a test.
-fn free_host_port() -> u16 {
+pub(crate) fn free_host_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .expect("bind a free port")
         .local_addr()

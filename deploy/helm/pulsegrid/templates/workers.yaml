@@ -84,6 +84,8 @@ spec:
               value: {{ $w.replayMaxAlerts | quote }}
             - name: ALERT_STREAM_MAX_AGE_SECS
               value: {{ $.Values.coordinator.alertStreamMaxAgeSecs | quote }}
+            - name: NATS_STREAM_REPLICAS
+              value: {{ $.Values.config.natsStreamReplicas | quote }}
             {{- include "pulsegrid.secretEnv" (dict "ctx" $ "name" "REDIS_URL" "key" "redis-url") | nindent 12 }}
             {{- include "pulsegrid.secretEnv" (dict "ctx" $ "name" "NATS_URL" "key" "nats-url") | nindent 12 }}
             {{- include "pulsegrid.secretEnv" (dict "ctx" $ "name" "OPERATOR_API_KEYS" "key" "operator-api-keys") | nindent 12 }}

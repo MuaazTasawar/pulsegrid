@@ -41,6 +41,9 @@ config:
   rateLimitDisabled: false
   deviceTokenTtlHours: 720
   wsTicketTtlSecs: 30
+  # How many NATS servers keep the alert stream (NATS_STREAM_REPLICAS).
+  # 3 with a NATS cluster of three or more, so one server can be lost.
+  natsStreamReplicas: 1
   extraEnv: {}
 
 coordinator:

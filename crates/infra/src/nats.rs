@@ -38,8 +38,34 @@ fn msg_err<E: std::fmt::Display>(e: E) -> AppError {
     AppError::Messaging(e.to_string())
 }
 
+/// The most JetStream replicas a stream can have.
+pub const MAX_STREAM_REPLICAS: usize = 5;
+
+/// The servers in `NATS_URL`: one URL, or several separated by commas
+/// (members of one cluster). The client connects to one of them and moves
+/// to another when it is lost.
+pub fn server_addrs(nats_url: &str) -> Result<Vec<async_nats::ServerAddr>, AppError> {
+    let addrs: Result<Vec<_>, _> = nats_url
+        .split(',')
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(|u| {
+            u.parse::<async_nats::ServerAddr>().map_err(|e| {
+                AppError::Config(format!("NATS_URL: a server address is not valid: {e}"))
+            })
+        })
+        .collect();
+    let addrs = addrs?;
+    if addrs.is_empty() {
+        return Err(AppError::Config("NATS_URL names no server".into()));
+    }
+    Ok(addrs)
+}
+
 pub async fn connect(nats_url: &str) -> Result<Client, AppError> {
-    async_nats::connect(nats_url).await.map_err(msg_err)
+    async_nats::connect(server_addrs(nats_url)?)
+        .await
+        .map_err(msg_err)
 }
 
 /// True while the client currently has a live connection to the server.
@@ -100,10 +126,16 @@ where
 // ---------------------------------------------------------------------
 
 /// Creates (or updates) the `ALERTS` stream that durably stores every
-/// published alert for `max_age`. Safe to call from every process at
-/// startup. Publishing to `alerts.geo.<prefix>` through JetStream still
+/// published alert for `max_age`, kept on `replicas` servers of the NATS
+/// cluster (1 for a single server; 3 survives the loss of one server).
+/// Safe to call from every process at startup, as long as every process is
+/// given the same values: the last one to start wins. Publishing to `alerts.geo.<prefix>` through JetStream still
 /// reaches plain core subscribers, so live fanout latency is unchanged.
-pub async fn ensure_alert_stream(client: &Client, max_age: Duration) -> Result<(), AppError> {
+pub async fn ensure_alert_stream(
+    client: &Client,
+    max_age: Duration,
+    replicas: usize,
+) -> Result<(), AppError> {
     let js = jetstream::new(client.clone());
     js.create_or_update_stream(StreamConfig {
         name: ALERT_STREAM_NAME.to_string(),
@@ -111,13 +143,14 @@ pub async fn ensure_alert_stream(client: &Client, max_age: Duration) -> Result<(
         max_age,
         storage: StorageType::File,
         discard: DiscardPolicy::Old,
-        num_replicas: 1,
+        num_replicas: replicas,
         ..Default::default()
     })
     .await
     .map_err(|e| {
         AppError::Messaging(format!(
-            "could not create the alert stream (is JetStream enabled on the NATS server?): {e}"
+            "could not create the alert stream with {replicas} replica(s) (is JetStream enabled, \
+             and does the cluster have that many servers?): {e}"
         ))
     })?;
     Ok(())
@@ -241,4 +274,20 @@ pub async fn publish_telemetry(
         .publish(TELEMETRY_DELIVERY_SUBJECT.to_string(), payload.into())
         .await
         .map_err(msg_err)
+}
+
+#[cfg(test)]
+mod server_list_tests {
+    use super::*;
+
+    #[test]
+    fn one_or_several_servers() {
+        assert_eq!(server_addrs("nats://localhost:4222").unwrap().len(), 1);
+        let three = server_addrs("nats://n1:4222, nats://n2:4222,nats://n3:4222,").unwrap();
+        let hosts: Vec<_> = three.iter().map(|a| a.host().to_string()).collect();
+        assert_eq!(hosts, ["n1", "n2", "n3"]);
+        assert!(server_addrs("").is_err());
+        assert!(server_addrs(" , ").is_err());
+        assert!(server_addrs("nats://n1:4222,http://n2:80").is_err());
+    }
 }

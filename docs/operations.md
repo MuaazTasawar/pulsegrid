@@ -31,6 +31,9 @@ How the system behaves when a dependency fails, what it logs and measures, and h
 | **Client closes the socket** | The worker answers the close handshake (it gives its writer up to 1 s to send the Close reply), stores the last pending acknowledgement, and cleans up the registry and presence record, but only if they still belong to this connection. |
 | **Device revoked while connected** | The device receives `{"type":"revoked"}` and is disconnected; its token no longer buys a ticket (covered by `security_test`). |
 | **Postgres, Redis or NATS down** | The coordinator reports not ready on `/ready` (`503`, naming the dependency) and ready again once it is back. The tests stop each one for a few seconds; much longer outages, and NATS losing its stored stream, are not tested. |
+| **One NATS server of a cluster dies** | With `NATS_URL` listing the cluster's servers and `NATS_STREAM_REPLICAS=3`, the other servers elect a new leader for the alert stream within seconds and the services' clients move to a live server. Dispatches in that window may answer `207` and are retried by the operator; nothing the stream had acknowledged is lost (covered by `ha_test`, which kills the server leading the stream). |
+| **The Redis master dies (Sentinel)** | With `REDIS_URL=redis+sentinel://...`, requests that need Redis fail fast with `503` until Sentinel has promoted the replica (`down-after-milliseconds` plus the election). New connections then go to the new master, and a connection that saw the old master fail, or saw it come back as a read-only replica, is thrown away rather than reused (covered by `ha_test`). Writes the old master had not yet copied to the replica are lost, as with any asynchronous Redis replication; everything in Redis is either short-lived or rebuilt. |
+| **The Postgres primary fails over** | `DATABASE_URL` points at an address that always leads to the primary. A lost connection, or a server that has turned read-only, answers `503` and makes the pool discard every connection made before it; a new connection that lands on a read-only server is refused. Once the new primary is reachable at that address, requests work again without a restart (covered by `ha_test`, which kills the primary and even points the address at the replica before promoting it). |
 | **Graceful shutdown** | Both binaries handle Ctrl+C and SIGTERM. The worker closes its sockets, waits up to 15 s, and releases its leases. |
 
 **Delivery semantics:**
@@ -38,9 +41,27 @@ How the system behaves when a dependency fails, what it logs and measures, and h
 - **Live delivery is best effort.** A device with a full queue, or no connection, does not get the live push.
 - **Replay recovers misses** when the device reconnects, as long as the alert is still in the stream and within the replay limit.
 - **There is no exactly-once promise.** The tests check that an acknowledged alert is not sent again and that exactly the missed one is, but the protocol does not guarantee it under every failure.
-- **Durability rests on one NATS server** in the provided Compose files.
+- **Durability rests on one NATS server** in `docker-compose.yml`. `docker-compose.ha.yml` runs three, with every alert stored on all three; see [Highly available dependencies](#highly-available-dependencies).
 
 ---
+
+## Highly available dependencies
+
+Each dependency can run as a group of servers, so that losing one does not stop alerts. Nothing else changes in the services: they are told where the group is.
+
+| Dependency | Setting | What to run |
+|---|---|---|
+| **NATS** | `NATS_URL=nats://n1:4222,nats://n2:4222,nats://n3:4222` and `NATS_STREAM_REPLICAS=3` on **both** services | A NATS cluster of three servers (five to survive two losses) with JetStream on each. The alert stream is kept on that many servers and survives the loss of a minority. Changing `NATS_STREAM_REPLICAS` later is applied to the existing stream at the next start. |
+| **Redis** | `REDIS_URL=redis+sentinel://[user:password@]s1:26379,s2:26379,s3:26379/<master>[/<db>]` | A master, one or more replicas and three Sentinels (quorum 2). The password is the master's; the Sentinels are reached without one. |
+| **Postgres** | `DATABASE_URL` pointing at the primary's address | A primary with streaming replicas and a failover manager that moves one address to the new primary: Patroni with HAProxy, CloudNativePG (its `-rw` service), or a managed database's writer endpoint. Asynchronous replication can lose the last moments of writes in a failover; use synchronous replication where that matters. |
+
+`docker-compose.ha.yml` runs NATS and Redis this way on one machine, for trying it out:
+
+```powershell
+docker compose -f docker-compose.yml -f docker-compose.ha.yml up -d --build
+```
+
+On Kubernetes, run the dependencies with their own operators or charts (the NATS chart with `cluster.enabled`, a Redis chart with Sentinel, CloudNativePG), set the three URLs in the chart's secret and `config.natsStreamReplicas`. [Decision record](adr/0013-highly-available-dependencies.md).
 
 ## Observability
 

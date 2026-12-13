@@ -86,7 +86,7 @@ async fn test_nats() -> TestNats {
         }
     };
     let client = infra::nats::connect(&url).await.expect("connect to nats");
-    infra::nats::ensure_alert_stream(&client, Duration::from_secs(3600))
+    infra::nats::ensure_alert_stream(&client, Duration::from_secs(3600), 1)
         .await
         .expect("create alert stream (JetStream must be enabled)");
     TestNats {
@@ -304,10 +304,10 @@ async fn connection_state_and_stream_setup_are_idempotent() {
     let n = test_nats().await;
     assert!(infra::nats::is_connected(&n.client));
     // Calling it again, even with another retention, is fine (update).
-    infra::nats::ensure_alert_stream(&n.client, Duration::from_secs(7200))
+    infra::nats::ensure_alert_stream(&n.client, Duration::from_secs(7200), 1)
         .await
         .unwrap();
-    infra::nats::ensure_alert_stream(&n.client, Duration::from_secs(3600))
+    infra::nats::ensure_alert_stream(&n.client, Duration::from_secs(3600), 1)
         .await
         .unwrap();
 }

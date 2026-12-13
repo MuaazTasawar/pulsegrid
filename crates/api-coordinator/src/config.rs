@@ -71,6 +71,8 @@ pub struct Config {
     pub audit_retention_days: i64,
     pub retention_sweep_interval_minutes: u64,
     pub alert_stream_max_age_secs: u64,
+    /// `NATS_STREAM_REPLICAS`: how many NATS servers keep the alert stream.
+    pub nats_stream_replicas: usize,
     /// Dashboard sign-in through an OpenID Connect provider (`OIDC_*`).
     pub sso: Option<crate::sso::SsoConfig>,
 }
@@ -310,6 +312,10 @@ impl Config {
         if alert_stream_max_age_secs == 0 {
             return Err(cfg_err("ALERT_STREAM_MAX_AGE_SECS must be at least 1"));
         }
+        let nats_stream_replicas = parse_or(get, "NATS_STREAM_REPLICAS", 1usize)?;
+        if !(1..=infra::nats::MAX_STREAM_REPLICAS).contains(&nats_stream_replicas) {
+            return Err(cfg_err("NATS_STREAM_REPLICAS must be between 1 and 5"));
+        }
 
         Ok(Self {
             environment,
@@ -328,6 +334,7 @@ impl Config {
             audit_retention_days,
             retention_sweep_interval_minutes,
             alert_stream_max_age_secs,
+            nats_stream_replicas,
             sso,
         })
     }
@@ -447,6 +454,8 @@ mod tests {
             ("DEVICE_RETENTION_DAYS", "0"),
             ("RETENTION_SWEEP_INTERVAL_MINUTES", "0"),
             ("ALERT_STREAM_MAX_AGE_SECS", "0"),
+            ("NATS_STREAM_REPLICAS", "0"),
+            ("NATS_STREAM_REPLICAS", "6"),
         ] {
             let mut v = base();
             v.insert(key, value);
