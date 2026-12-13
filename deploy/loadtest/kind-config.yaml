@@ -1,0 +1,9 @@
+# The nightly load run's cluster: a control plane and two worker nodes, so
+# the load agents run on different machines (nodes) from each other where
+# they can, and from the services under test.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+  - role: worker
+  - role: worker

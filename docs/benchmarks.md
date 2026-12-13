@@ -140,6 +140,46 @@ Each alert reaches every device, so deliveries per second are about (agents × 1
 
 No result at these sizes is published here yet: the tooling is in place and tested end to end with two agents, but numbers belong on this page only once they were measured on separate hosts.
 
+## Nightly load run
+
+`.github/workflows/nightly-load.yml` runs a multi-agent load test every night (02:23 UTC) and on demand from the Actions tab, so a change that breaks delivery under load, or makes it markedly slower, is noticed the next morning instead of at the next manual benchmark.
+
+**What it runs.**
+
+1. It builds the service image and the load generator image. The load generator image is the Dockerfile's `loadgen` target; the default image does not contain it.
+2. It creates a three-node kind cluster (`deploy/loadtest/kind-config.yaml`).
+3. It installs the chart with `deploy/helm/pulsegrid/ci/load-values.yaml`: two coordinators, two worker groups, and in-cluster Postgres, Redis and NATS. The workers' public URLs are their in-cluster service addresses, because the devices run in the same cluster.
+4. `deploy/loadtest/nightly.sh` starts the load agents. They run as a StatefulSet (`deploy/loadtest/agents.yaml`) whose pods prefer different nodes, and they share a token made for the run.
+5. The script runs `loadgen conduct` as a Job against the agents, exactly as in [Across several machines](#across-several-machines-10000-devices).
+
+**What it keeps.**
+
+- The merged result is checked by `scripts/nightly-report.ps1` and saved in the format `bench-summary.ps1` reads.
+- The saved result is kept for 90 days as the artifact `nightly-load-result`.
+- The pod logs are kept for 14 days as `nightly-load-logs`.
+- The job summary shows a table of the run next to the previous successful night, with the change in throughput and latency, and one line per agent.
+
+**When it fails.** The run fails if any of these happens:
+
+- a device fails to connect;
+- an alert fails to send;
+- fewer than 99.9% of the expected deliveries arrive;
+- the merged p99 delivery latency is above 1,500 ms.
+
+**Settings.** By default the run uses 3 agents × 1,000 devices, with 40 measured alerts per agent, one every 500 ms. A manual run can change the agent count, the devices per agent, the alerts, the interval and the p99 limit.
+
+**What the numbers mean.** Everything shares one GitHub-hosted runner: the services, their dependencies and the agents, on the same few cores. The absolute latencies therefore describe that runner, not production hardware, and vary from night to night with the runner's neighbours. Read the trend across nights (download several `nightly-load-result` artifacts into one folder and run `bench-summary.ps1 -Path` on it), not a single night. The p99 limit is set well above a normal night, so that only a real slowdown fails the run.
+
+**Run it locally.** With the two images loaded into a kind cluster (or any cluster that has them) and the chart installed as `pg` with `load-values.yaml`:
+
+```bash
+AGENTS=3 DEVICES_PER_AGENT=1000 ALERTS=40 bash deploy/loadtest/nightly.sh result.json
+```
+
+```powershell
+pwsh scripts/nightly-report.ps1 -Result result.json -Out nightly/run.json -Agents 3 -DevicesPerAgent 1000 -Alerts 40
+```
+
 ## Methodology
 
 `loadgen` ([loadgen: the load generator](architecture.md#loadgen-the-load-generator)) registers N devices with real tokens, gets a ticket for each, connects them over WebSocket to the worker named in the ticket, waits until every device has finished its connect-time replay, sends 3 warm-up alerts (not counted) and then the measured alerts, one every 500 ms, each covering all devices. For every delivery it records the time from **just before the `POST /alerts` request is sent** to **the moment the frame is decoded on the device's socket**, on one monotonic clock in one process, so there is no clock skew. That includes the coordinator (HTTP, database, NATS publish) and the worker's fan-out. It does not include real networks.

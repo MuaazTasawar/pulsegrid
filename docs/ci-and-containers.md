@@ -5,6 +5,7 @@
 What runs on every push, how the image is built, scanned and published, and the Compose services.
 
 - [GitHub Actions](#github-actions)
+- [Nightly load run](#nightly-load-run)
 - [Dependency audit](#dependency-audit)
 - [Keeping the actions up to date](#keeping-the-actions-up-to-date)
 - [Dockerfile](#dockerfile)
@@ -41,6 +42,10 @@ flowchart LR
 
 **Image tags.** `ghcr.io/muaaztasawar/pulsegrid:sha-<short commit>` for each commit (what to pin and roll back to) and `:latest` for the newest `main`. The build also passes the full commit in as `PULSEGRID_COMMIT`, so a running service reports it in its `pulsegrid_build_info` metric. The Debian packages in the runtime stage are refreshed on every CI build (the `PACKAGES_REFRESH` build argument changes the layer's cache key), so security updates are not held back by the cache.
 
+## Nightly load run
+
+`.github/workflows/nightly-load.yml` runs every night at 02:23 UTC and on demand. It installs the chart in a three-node kind cluster, drives three load agents with `loadgen conduct`, checks the merged result against thresholds, compares it with the previous night, and keeps it as an artifact. See [Benchmarks](benchmarks.md#nightly-load-run).
+
 ## Dependency audit
 
 `.github/workflows/audit.yml` runs `cargo audit` against the RustSec advisory database when `Cargo.lock` changes, every Monday at 03:17 UTC (new advisories appear without any change to the code), and on demand. Accepted advisories are listed in `.cargo/audit.toml` with their reason.
@@ -51,10 +56,12 @@ Every action is pinned to a full commit SHA, with its tag in a comment. Dependab
 
 ## Dockerfile
 
-Two stages:
+Two stages make the service image:
 
 1. **Builder** (`rust:1.97-slim-bookworm` + `pkg-config`, `libssl-dev`): `cargo build --release --locked -p api-coordinator -p fanout-worker`. The image already holds the pinned compiler, so the build removes `rust-toolchain.toml` (otherwise rustup would download the components again). **BuildKit cache mounts** keep the downloaded crates and the compiled dependencies between builds, so a rebuild recompiles only what changed; the binaries are copied out inside the same step because cache mounts are not part of the image.
 2. **Runtime** (`debian:bookworm-slim` + `ca-certificates`): copies both binaries into `/usr/local/bin` and runs as a **non-root user** (uid 10001). Nothing needs root: the ports are above 1024 and nothing is written to disk.
+
+A third stage, **`loadgen`**, is built only when asked for (`docker build --target loadgen -t pulsegrid-loadgen .`). It holds the load generator, for load tests run inside a cluster, such as the [nightly load run](benchmarks.md#nightly-load-run). It also runs as uid 10001, and its entry point is `loadgen`. The default build (the last stage) does not include it.
 
 One image holds both binaries; **which one runs is chosen by the `command:`** (`api-coordinator` or `fanout-worker`) in Compose. The dashboard is embedded in the coordinator binary. A cold build is a full release compile: about 17 minutes on the author's machine.
 

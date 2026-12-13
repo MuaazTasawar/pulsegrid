@@ -44,6 +44,7 @@ If Docker is busy, a full integration run can fail while starting containers (th
 | **Monitoring contract** | `tests/metrics_contract_test.rs` (4 tests, no Docker) | Every PulseGrid metric used by an alert rule or a Grafana panel is really exported by the services; every alert rule has a promtool test; the dashboard is valid JSON and uses the provisioned datasource |
 | **Alert rules** | `deploy/prometheus/alerts_test.yml` (run by `promtool` in CI) | Each rule fires on made-up data when it should, with the expected labels and message, and stays quiet when it should not |
 | **Helm chart** | CI job *Helm chart in kind* ([details](kubernetes.md#how-ci-tests-the-chart)) | Lint; bad values refused for the right reason; a real install in kind; `helm test`; `scripts/smoke.ps1` through port-forwards; a worker restart that hands its shards over |
+| **Load** | Workflow *Nightly load run* ([details](benchmarks.md#nightly-load-run)) | Every night, three load agents in a three-node kind cluster drive the chart's services. Every device must connect, at least 99.9% of the expected deliveries must arrive, and p99 must stay under a limit. The merged result is kept and compared with the night before |
 | **Manual / live** | `scripts/smoke.ps1`, `scripts/replay-smoke.ps1`, the dashboard | The same paths against live processes |
 
 **41 integration and end-to-end tests** in total.

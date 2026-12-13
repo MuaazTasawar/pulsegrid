@@ -1,0 +1,41 @@
+# Values for the nightly load run in kind (.github/workflows/nightly-load.yml).
+# Like kind-values.yaml, but the workers' public URLs are their in-cluster
+# service addresses, because the devices are the load agents' connections
+# from pods in the same cluster.
+image:
+  repository: pulsegrid
+  tag: ci
+  pullPolicy: Never
+environment: dev
+secrets:
+  jwtSecret: load-jwt-secret-not-for-production
+  operatorApiKeys: "load;role=dispatcher:load-operator-key-not-for-production"
+devDependencies:
+  enabled: true
+config:
+  logFormat: json
+  rustLog: warn
+  # Every agent registers its devices and sends its alerts from one address.
+  rateLimitDisabled: true
+coordinator:
+  replicas: 2
+  resources:
+    requests:
+      cpu: 100m
+      memory: 64Mi
+workers:
+  resources:
+    requests:
+      cpu: 200m
+      memory: 128Mi
+  # The load agents place their devices around 24.8607, 67.0011 (Karachi),
+  # within these four shards; two workers share them.
+  groups:
+    - name: a
+      shards: [tkrt, tkrw]
+      publicUrl: ws://pg-pulsegrid-worker-a:8081
+    - name: b
+      shards: [tkrs, tkrv]
+      publicUrl: ws://pg-pulsegrid-worker-b:8081
+tests:
+  dispatchAlert: false

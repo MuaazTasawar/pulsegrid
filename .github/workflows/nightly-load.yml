@@ -1,0 +1,163 @@
+name: Nightly load run
+
+# Every night, a load test across several load machines against the Helm
+# chart in kind: the services, their dependencies and three load agents run
+# in a three-node cluster, `loadgen conduct` drives the agents, and the
+# merged result is checked against thresholds, compared with the previous
+# night and kept as an artifact (readable by scripts/bench-summary.ps1).
+#
+# The absolute numbers describe a shared GitHub-hosted runner, not
+# production hardware: the point is to catch a change that breaks delivery
+# under load or makes it markedly slower. See docs/benchmarks.md.
+
+on:
+  schedule:
+    - cron: "23 2 * * *"
+  workflow_dispatch:
+    inputs:
+      agents:
+        description: Load agents (pods)
+        default: "3"
+      devices_per_agent:
+        description: Devices per agent
+        default: "1000"
+      alerts:
+        description: Measured alerts per agent
+        default: "40"
+      interval_ms:
+        description: Pause between one agent's alerts (ms)
+        default: "500"
+      max_p99_ms:
+        description: Highest acceptable p99 delivery latency (ms)
+        default: "1500"
+
+permissions:
+  contents: read
+  actions: read # to fetch the previous night's result
+
+concurrency:
+  group: nightly-load
+  cancel-in-progress: false
+
+jobs:
+  load:
+    name: Load run across three agents in kind
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      CHART: deploy/helm/pulsegrid
+      RELEASE: pg
+      AGENTS: ${{ inputs.agents || '3' }}
+      DEVICES_PER_AGENT: ${{ inputs.devices_per_agent || '1000' }}
+      ALERTS: ${{ inputs.alerts || '40' }}
+      WARMUP_ALERTS: "2"
+      INTERVAL_MS: ${{ inputs.interval_ms || '500' }}
+      MAX_P99_MS: ${{ inputs.max_p99_ms || '1500' }}
+      # Pinned like the kind job in ci.yml; change them together.
+      HELM_VERSION: "3.22.2"
+      HELM_SHA256: "ceb5ab7ba9f8e973a79c23fe68b5932dbf4f943cb2de0679aaf54e68794a9ffd"
+      KIND_VERSION: "0.33.0"
+      KIND_SHA256: "aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d"
+      KIND_NODE_IMAGE: "kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build the service image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          push: false
+          tags: pulsegrid:ci
+          build-args: |
+            PULSEGRID_COMMIT=${{ github.sha }}
+          cache-from: type=gha
+      - name: Build the load generator image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: loadgen
+          load: true
+          push: false
+          tags: pulsegrid-loadgen:ci
+          cache-from: type=gha
+      - name: Install Helm and kind
+        run: |
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/helm.tgz" \
+            "https://get.helm.sh/helm-v${HELM_VERSION}-linux-amd64.tar.gz"
+          echo "${HELM_SHA256}  $RUNNER_TEMP/helm.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/helm.tgz" -C "$RUNNER_TEMP" linux-amd64/helm
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/kind" \
+            "https://github.com/kubernetes-sigs/kind/releases/download/v${KIND_VERSION}/kind-linux-amd64"
+          echo "${KIND_SHA256}  $RUNNER_TEMP/kind" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          install -m 0755 "$RUNNER_TEMP/linux-amd64/helm" "$RUNNER_TEMP/kind" "$RUNNER_TEMP/bin/"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Create the three-node cluster and load the images
+        run: |
+          kind create cluster --name load --image "$KIND_NODE_IMAGE" \
+            --config deploy/loadtest/kind-config.yaml --wait 180s
+          kind load docker-image pulsegrid:ci pulsegrid-loadgen:ci --name load
+          kubectl get nodes -o wide
+      - name: Install the chart
+        run: |
+          helm install "$RELEASE" "$CHART" -f "$CHART/ci/load-values.yaml" --wait --timeout 8m
+          kubectl get pods -o wide
+      - name: Run the load test
+        run: bash deploy/loadtest/nightly.sh "$RUNNER_TEMP/result.json"
+      - name: Fetch the previous night's result
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          previous=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow nightly-load.yml \
+            --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+          if [ -n "$previous" ]; then
+            gh run download "$previous" --repo "$GITHUB_REPOSITORY" \
+              --name nightly-load-result --dir "$RUNNER_TEMP/previous"
+          else
+            echo "no earlier successful run"
+          fi
+      - name: Check and report the result
+        shell: pwsh
+        run: |
+          $previous = Get-ChildItem "$env:RUNNER_TEMP/previous" -Filter 'nightly-*.json' -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+          $report = @{
+            Result          = "$env:RUNNER_TEMP/result.json"
+            Out             = "nightly/nightly-$(Get-Date -Format 'yyyyMMdd')-$($env:GITHUB_SHA.Substring(0,7)).json"
+            Summary         = $env:GITHUB_STEP_SUMMARY
+            Agents          = [int]$env:AGENTS
+            DevicesPerAgent = [int]$env:DEVICES_PER_AGENT
+            Alerts          = [int]$env:ALERTS
+            WarmupAlerts    = [int]$env:WARMUP_ALERTS
+            IntervalMs      = [int]$env:INTERVAL_MS
+            MaxP99Ms        = [double]$env:MAX_P99_MS
+          }
+          if ($previous) { $report.Previous = $previous.FullName }
+          ./scripts/nightly-report.ps1 @report
+      - name: Keep the result
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-load-result
+          path: nightly/
+          if-no-files-found: ignore
+          retention-days: 90
+      - name: Keep the logs
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/logs"
+          cp "$RUNNER_TEMP/result.json.log" "$RUNNER_TEMP/logs/conductor.log" 2>/dev/null || true
+          for pod in $(kubectl get pods -o name 2>/dev/null); do
+            kubectl logs "$pod" --all-containers --tail 2000 > "$RUNNER_TEMP/logs/$(basename "$pod").log" 2>&1 || true
+          done
+          kubectl get pods,events -o wide > "$RUNNER_TEMP/logs/cluster.txt" 2>&1 || true
+      - name: Upload the logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-load-logs
+          path: ${{ runner.temp }}/logs/
+          if-no-files-found: ignore
+          retention-days: 14

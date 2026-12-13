@@ -1,7 +1,8 @@
 # syntax=docker/dockerfile:1.7
 
 # One image holds both binaries; Compose chooses which one runs with `command:`
-# (api-coordinator or fanout-worker).
+# (api-coordinator or fanout-worker). A separate target, `loadgen`, holds the
+# load generator.
 #
 # The builder image's Rust version must match rust-toolchain.toml (1.97).
 
@@ -28,6 +29,28 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --locked -p api-coordinator -p fanout-worker \
  && mkdir -p /out \
  && cp target/release/api-coordinator target/release/fanout-worker /out/
+
+# The load generator, for load tests run inside a cluster (the nightly load
+# run in .github/workflows/nightly-load.yml). Built only when asked for:
+#   docker build --target loadgen -t pulsegrid-loadgen .
+# The default image (the last stage) does not contain it.
+FROM builder AS loadgen-builder
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/app/target \
+    cargo build --release --locked -p loadgen \
+ && mkdir -p /out \
+ && cp target/release/loadgen /out/
+
+FROM debian:bookworm-slim AS loadgen
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin pulsegrid
+COPY --from=loadgen-builder /out/loadgen /usr/local/bin/loadgen
+USER pulsegrid
+EXPOSE 9600
+ENTRYPOINT ["loadgen"]
 
 FROM debian:bookworm-slim
 # The base image is rebuilt only now and then, so Debian security fixes that

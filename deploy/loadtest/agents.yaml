@@ -1,0 +1,79 @@
+# Load agents for the nightly load run: `loadgen agent` in each pod of a
+# StatefulSet, so the conductor can name them (loadgen-agent-0.loadgen-agent,
+# ...). They prefer different nodes. The secret `loadgen` (made by
+# deploy/loadtest/nightly.sh) holds the agents' token, the operator key and
+# the coordinator's address.
+apiVersion: v1
+kind: Service
+metadata:
+  name: loadgen-agent
+  labels:
+    app: loadgen-agent
+spec:
+  clusterIP: None
+  selector:
+    app: loadgen-agent
+  ports:
+    - name: http
+      port: 9600
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: loadgen-agent
+spec:
+  serviceName: loadgen-agent
+  replicas: 3
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: loadgen-agent
+  template:
+    metadata:
+      labels:
+        app: loadgen-agent
+    spec:
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app: loadgen-agent
+      containers:
+        - name: agent
+          image: pulsegrid-loadgen:ci
+          imagePullPolicy: Never
+          args:
+            - agent
+            - --listen=0.0.0.0:9600
+            - --coordinator=$(COORDINATOR_URL)
+            - --operator-key=$(OPERATOR_KEY)
+            - --name=$(POD_NAME)
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: LOADGEN_TOKEN
+              valueFrom:
+                secretKeyRef: { name: loadgen, key: token }
+            - name: OPERATOR_KEY
+              valueFrom:
+                secretKeyRef: { name: loadgen, key: operator-key }
+            - name: COORDINATOR_URL
+              valueFrom:
+                secretKeyRef: { name: loadgen, key: coordinator }
+          ports:
+            - name: http
+              containerPort: 9600
+          readinessProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 2
+          resources:
+            requests:
+              cpu: 200m
+              memory: 64Mi
