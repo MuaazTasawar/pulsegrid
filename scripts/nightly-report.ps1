@@ -38,7 +38,7 @@ param(
     [double]$Lat = 24.8607,
     [double]$Lon = 67.0011,
     [double]$MinDeliveryRatio = 0.999,
-    [double]$MaxP99Ms = 1500,
+    [double]$MaxP99Ms = 3000,
     [string]$Commit = $env:GITHUB_SHA
 )
 
@@ -118,6 +118,7 @@ $p = if ($prev) { $prev.result } else { $null }
 function Prev([scriptblock]$format) { if ($p) { & $format } else { '' } }
 $rows = @(
     @('Devices connected', $r.devices_connected, $p.devices_connected, $false),
+    @('Setup steps retried', $r.setup_retries, (Prev { $p.setup_retries }), $null),
     @('Deliveries', ("{0} of {1}" -f $r.unique_deliveries, $r.expected_deliveries), (Prev { "{0} of {1}" -f $p.unique_deliveries, $p.expected_deliveries }), $null),
     @('Delivery ratio', ("{0:P3}" -f [double]$r.delivery_ratio), (Prev { "{0:P3}" -f [double]$p.delivery_ratio }), $null),
     @('Deliveries per second', ("{0:N0}" -f [double]$r.deliveries_per_sec), (Prev { "{0:N0}" -f [double]$p.deliveries_per_sec }), @($r.deliveries_per_sec, $p.deliveries_per_sec, $false)),

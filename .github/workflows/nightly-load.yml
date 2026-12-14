@@ -29,7 +29,7 @@ on:
         default: "500"
       max_p99_ms:
         description: Highest acceptable p99 delivery latency (ms)
-        default: "1500"
+        default: "3000"
 
 permissions:
   contents: read
@@ -52,7 +52,7 @@ jobs:
       ALERTS: ${{ inputs.alerts || '40' }}
       WARMUP_ALERTS: "2"
       INTERVAL_MS: ${{ inputs.interval_ms || '500' }}
-      MAX_P99_MS: ${{ inputs.max_p99_ms || '1500' }}
+      MAX_P99_MS: ${{ inputs.max_p99_ms || '3000' }}
       # Pinned like the kind job in ci.yml; change them together.
       HELM_VERSION: "3.22.2"
       HELM_SHA256: "ceb5ab7ba9f8e973a79c23fe68b5932dbf4f943cb2de0679aaf54e68794a9ffd"
@@ -150,7 +150,12 @@ jobs:
           mkdir -p "$RUNNER_TEMP/logs"
           cp "$RUNNER_TEMP/result.json.log" "$RUNNER_TEMP/logs/conductor.log" 2>/dev/null || true
           for pod in $(kubectl get pods -o name 2>/dev/null); do
-            kubectl logs "$pod" --all-containers --tail 2000 > "$RUNNER_TEMP/logs/$(basename "$pod").log" 2>&1 || true
+            name=$(basename "$pod")
+            kubectl logs "$pod" --all-containers --tail 2000 > "$RUNNER_TEMP/logs/$name.log" 2>&1 || true
+            # The container that crashed, if any, and why it stopped.
+            kubectl logs "$pod" --all-containers --previous --tail 300 \
+              > "$RUNNER_TEMP/logs/$name.previous.log" 2>/dev/null || rm -f "$RUNNER_TEMP/logs/$name.previous.log"
+            kubectl describe "$pod" > "$RUNNER_TEMP/logs/$name.describe.txt" 2>&1 || true
           done
           kubectl get pods,events -o wide > "$RUNNER_TEMP/logs/cluster.txt" 2>&1 || true
       - name: Upload the logs

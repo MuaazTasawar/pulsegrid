@@ -32,6 +32,16 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 /// After the reader or heartbeat ends, the writer gets this long to send its
 /// Close reply and flush before it is aborted.
 const CLOSE_GRACE: Duration = Duration::from_secs(1);
+/// Per-connection socket buffers. The WebSocket library's defaults (128 KiB
+/// each, the read buffer allocated up front) cost about 170 KB per idle
+/// device: 3,000 devices filled a 512 MiB worker. Alerts are a few hundred
+/// bytes and devices send only acknowledgements, so small buffers are enough.
+const READ_BUFFER_SIZE: usize = 4 * 1024;
+const WRITE_BUFFER_SIZE: usize = 4 * 1024;
+/// The largest message or frame a device may send. Acknowledgements are about
+/// 100 bytes; without a limit a device could make the worker buffer up to the
+/// library's default of 64 MiB.
+pub const MAX_CLIENT_MESSAGE_SIZE: usize = 16 * 1024;
 
 #[derive(Debug, Deserialize)]
 pub struct ConnectParams {
@@ -202,9 +212,14 @@ pub async fn ws_upgrade_handler(
     State(state): State<WorkerState>,
 ) -> Response {
     match authorize(&state, device_id, &params).await {
-        Ok(auth) => ws.on_upgrade(move |socket| async move {
-            handle_socket(socket, state, device_id, auth).await
-        }),
+        Ok(auth) => ws
+            .read_buffer_size(READ_BUFFER_SIZE)
+            .write_buffer_size(WRITE_BUFFER_SIZE)
+            .max_message_size(MAX_CLIENT_MESSAGE_SIZE)
+            .max_frame_size(MAX_CLIENT_MESSAGE_SIZE)
+            .on_upgrade(move |socket| async move {
+                handle_socket(socket, state, device_id, auth).await
+            }),
         Err(rejection) => {
             state.metrics.rejects.inc(rejection.reason);
             tracing::info!(%device_id, reason = rejection.reason, "connection refused");

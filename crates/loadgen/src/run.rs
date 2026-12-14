@@ -15,6 +15,9 @@
 //! NATS publish and the worker's fan-out, but not real mobile networks.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -25,7 +28,8 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::error::ProtocolError;
+use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use uuid::Uuid;
 
 use crate::report::{new_hist, Hist, MachineReport};
@@ -174,9 +178,81 @@ pub fn http_client() -> Result<reqwest::Client> {
         .context("building the HTTP client")
 }
 
+/// How many times one setup step is tried in all, and the pause before the
+/// first retry (doubled before each later one).
+const SETUP_ATTEMPTS: u32 = 4;
+const SETUP_RETRY_PAUSE: Duration = Duration::from_millis(250);
+
+/// A refusal the API documents as temporary, such as no worker holding the
+/// device's shard yet.
+#[derive(Debug)]
+struct TryAgain(&'static str);
+
+impl std::fmt::Display for TryAgain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for TryAgain {}
+
+fn retryable_status(status: u16) -> bool {
+    matches!(status, 429 | 502 | 503 | 504)
+}
+
+/// Whether a real device would try the step again after a pause: the service
+/// said so (429, 502, 503, 504, or no worker for the shard yet), or the
+/// connection was refused or dropped before the step happened. A timeout is
+/// not retried: the step may have happened, and registering again would leave
+/// a device behind.
+fn is_retryable(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        if cause.downcast_ref::<TryAgain>().is_some() {
+            return true;
+        }
+        if let Some(e) = cause.downcast_ref::<reqwest::Error>() {
+            return e.status().is_some_and(|s| retryable_status(s.as_u16())) || e.is_connect();
+        }
+        if let Some(e) = cause.downcast_ref::<WsError>() {
+            return match e {
+                WsError::Http(response) => retryable_status(response.status().as_u16()),
+                WsError::Io(_)
+                | WsError::Protocol(ProtocolError::HandshakeIncomplete)
+                | WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake) => true,
+                _ => false,
+            };
+        }
+        false
+    })
+}
+
+/// Runs one setup step, trying it again (up to [`SETUP_ATTEMPTS`] in all) when
+/// it fails in a way a real device would retry. Each retry is counted.
+async fn with_retries<T, F, Fut>(retries: &AtomicUsize, mut step: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    let mut pause = SETUP_RETRY_PAUSE;
+    let mut attempt = 1;
+    loop {
+        match step().await {
+            Ok(value) => return Ok(value),
+            Err(e) if attempt < SETUP_ATTEMPTS && is_retryable(&e) => {
+                retries.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(pause).await;
+                pause *= 2;
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Registers one device, gets a ticket, connects to the worker the
 /// coordinator names, and starts a task that reads frames until the socket
-/// ends.
+/// ends. Registration, and the ticket with the connection (a ticket works
+/// once), are each retried like a real device would.
 async fn connect_device(
     http: reqwest::Client,
     base: String,
@@ -184,18 +260,21 @@ async fn connect_device(
     point: (f64, f64),
     arrivals: mpsc::UnboundedSender<Arrival>,
     ready: mpsc::UnboundedSender<()>,
+    retries: Arc<AtomicUsize>,
 ) -> Result<Connected> {
-    let registered: Value = http
-        .post(format!("{base}/devices/register"))
-        .json(&json!({ "lat": point.0, "lon": point.1 }))
-        .send()
-        .await
-        .context("POST /devices/register")?
-        .error_for_status()
-        .context("register was refused")?
-        .json()
-        .await
-        .context("register response")?;
+    let registered: Value = with_retries(&retries, || async {
+        http.post(format!("{base}/devices/register"))
+            .json(&json!({ "lat": point.0, "lon": point.1 }))
+            .send()
+            .await
+            .context("POST /devices/register")?
+            .error_for_status()
+            .context("register was refused")?
+            .json::<Value>()
+            .await
+            .context("register response")
+    })
+    .await?;
     let device_id: Uuid = registered["device_id"]
         .as_str()
         .context("register response has no device_id")?
@@ -206,30 +285,33 @@ async fn connect_device(
         .context("register response has no token")?
         .to_owned();
 
-    let ticket: Value = http
-        .post(format!("{base}/devices/ws-ticket"))
-        .bearer_auth(&token)
-        .send()
-        .await
-        .context("POST /devices/ws-ticket")?
-        .error_for_status()
-        .context("ws-ticket was refused")?
-        .json()
-        .await
-        .context("ws-ticket response")?;
-    let ws_url = ticket["ws_url"]
-        .as_str()
-        .context("no worker owns this device's shard")?
-        .trim_end_matches('/')
-        .to_owned();
-    let ticket_value = ticket["ticket"]
-        .as_str()
-        .context("ws-ticket response has no ticket")?;
-
-    let url = format!("{ws_url}/connect/{device_id}?ticket={ticket_value}");
-    let (socket, _) = tokio_tungstenite::connect_async(url.as_str())
-        .await
-        .context("websocket connect")?;
+    let (ws_url, socket) = with_retries(&retries, || async {
+        let ticket: Value = http
+            .post(format!("{base}/devices/ws-ticket"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .context("POST /devices/ws-ticket")?
+            .error_for_status()
+            .context("ws-ticket was refused")?
+            .json()
+            .await
+            .context("ws-ticket response")?;
+        let ws_url = ticket["ws_url"]
+            .as_str()
+            .ok_or(TryAgain("no worker owns this device's shard"))?
+            .trim_end_matches('/')
+            .to_owned();
+        let ticket_value = ticket["ticket"]
+            .as_str()
+            .context("ws-ticket response has no ticket")?;
+        let url = format!("{ws_url}/connect/{device_id}?ticket={ticket_value}");
+        let (socket, _) = tokio_tungstenite::connect_async(url.as_str())
+            .await
+            .context("websocket connect")?;
+        Ok((ws_url, socket))
+    })
+    .await?;
 
     let task = tokio::spawn(async move {
         let mut socket = socket;
@@ -283,6 +365,7 @@ pub async fn prepare(spec: Spec, target: Target, name: String) -> Result<Prepare
     };
     let (arrival_tx, arrival_rx) = mpsc::unbounded_channel::<Arrival>();
     let (ready_tx, mut ready_rx) = mpsc::unbounded_channel::<()>();
+    let retries = Arc::new(AtomicUsize::new(0));
 
     eprintln!(
         "-> registering and connecting {} devices ({} at a time)",
@@ -297,6 +380,7 @@ pub async fn prepare(spec: Spec, target: Target, name: String) -> Result<Prepare
                 point,
                 arrival_tx.clone(),
                 ready_tx.clone(),
+                retries.clone(),
             )
         })
         .buffer_unordered(spec.setup_concurrency.max(1))
@@ -321,10 +405,12 @@ pub async fn prepare(spec: Spec, target: Target, name: String) -> Result<Prepare
         }
     }
     report.devices_connected = connected.len();
+    report.setup_retries = retries.load(Ordering::Relaxed);
     eprintln!(
-        "   connected {}, failed {}",
+        "   connected {}, failed {}, {} setup step(s) retried",
         connected.len(),
-        report.devices_failed
+        report.devices_failed,
+        report.setup_retries
     );
     for message in &report.errors {
         eprintln!("   e.g. {message}");
@@ -552,6 +638,76 @@ mod tests {
             replay_wait_secs: 5,
             keep_devices: false,
         }
+    }
+
+    fn ws_http(status: u16) -> anyhow::Error {
+        let response = tokio_tungstenite::tungstenite::http::Response::builder()
+            .status(status)
+            .body(None)
+            .expect("response");
+        anyhow::Error::new(WsError::Http(Box::new(response))).context("websocket connect")
+    }
+
+    #[test]
+    fn only_temporary_refusals_are_retried() {
+        for status in [429, 502, 503, 504] {
+            assert!(is_retryable(&ws_http(status)), "{status} is temporary");
+        }
+        for status in [400, 401, 403, 404, 409] {
+            assert!(!is_retryable(&ws_http(status)), "{status} is final");
+        }
+        let dropped = anyhow::Error::new(WsError::Io(std::io::Error::from(
+            std::io::ErrorKind::ConnectionReset,
+        )));
+        assert!(is_retryable(&dropped));
+        let half_done = anyhow::Error::new(WsError::Protocol(ProtocolError::HandshakeIncomplete));
+        assert!(is_retryable(&half_done));
+        assert!(is_retryable(
+            &anyhow::Error::new(TryAgain("no worker yet")).context("ws-ticket")
+        ));
+        assert!(!is_retryable(&anyhow::anyhow!(
+            "register response has no token"
+        )));
+    }
+
+    #[tokio::test]
+    async fn a_step_is_tried_again_until_it_works_or_runs_out_of_attempts() {
+        let retries = AtomicUsize::new(0);
+        let calls = AtomicUsize::new(0);
+        let value = with_retries(&retries, || async {
+            if calls.fetch_add(1, Ordering::Relaxed) < 2 {
+                Err(anyhow::Error::new(TryAgain("busy")))
+            } else {
+                Ok(7)
+            }
+        })
+        .await
+        .expect("third try works");
+        assert_eq!(value, 7);
+        assert_eq!(retries.load(Ordering::Relaxed), 2);
+
+        let retries = AtomicUsize::new(0);
+        let calls = AtomicUsize::new(0);
+        let result: Result<()> = with_retries(&retries, || async {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Err(anyhow::Error::new(TryAgain("busy")))
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), SETUP_ATTEMPTS as usize);
+        assert_eq!(retries.load(Ordering::Relaxed), SETUP_ATTEMPTS as usize - 1);
+
+        // A final refusal is not tried again.
+        let retries = AtomicUsize::new(0);
+        let calls = AtomicUsize::new(0);
+        let result: Result<()> = with_retries(&retries, || async {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Err(ws_http(401))
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(retries.load(Ordering::Relaxed), 0);
     }
 
     #[test]

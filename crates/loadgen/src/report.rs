@@ -76,6 +76,10 @@ pub struct MachineReport {
     pub devices_requested: usize,
     pub devices_connected: usize,
     pub devices_failed: usize,
+    /// Setup steps (registration, or ticket and connection) that were refused
+    /// in a retryable way and tried again. Absent from older agents.
+    #[serde(default)]
+    pub setup_retries: usize,
     pub devices_per_worker: BTreeMap<String, usize>,
     /// The measured (not warm-up) alerts this machine sent.
     pub measured_alerts: Vec<Uuid>,
@@ -103,6 +107,7 @@ pub struct Combined {
     pub devices_requested: usize,
     pub devices_connected: usize,
     pub devices_failed: usize,
+    pub setup_retries: usize,
     pub devices_per_worker: BTreeMap<String, usize>,
     pub alerts_measured: usize,
     pub alerts_failed: usize,
@@ -145,6 +150,7 @@ impl Combined {
             devices_requested: machines.iter().map(|m| m.devices_requested).sum(),
             devices_connected,
             devices_failed: machines.iter().map(|m| m.devices_failed).sum(),
+            setup_retries: machines.iter().map(|m| m.setup_retries).sum(),
             devices_per_worker: per_worker,
             alerts_measured: measured.len(),
             alerts_failed: machines.iter().map(|m| m.alerts_failed).sum(),
@@ -183,6 +189,7 @@ impl Combined {
             "devices_requested": self.devices_requested,
             "devices_connected": self.devices_connected,
             "devices_failed": self.devices_failed,
+            "setup_retries": self.setup_retries,
             "devices_per_worker": self.devices_per_worker,
             "alerts_measured": self.alerts_measured,
             "alerts_failed": self.alerts_failed,
@@ -206,6 +213,7 @@ impl Combined {
                         "name": m.name,
                         "devices_connected": m.devices_connected,
                         "devices_failed": m.devices_failed,
+                        "setup_retries": m.setup_retries,
                         "alerts_measured": m.measured_alerts.len(),
                         "alerts_failed": m.alerts_failed,
                         "window_secs": m.window_secs,
@@ -226,8 +234,8 @@ impl Combined {
             println!("machines:   {}", self.machines.len());
         }
         println!(
-            "devices:    {} connected, {} failed (of {})",
-            self.devices_connected, self.devices_failed, self.devices_requested
+            "devices:    {} connected, {} failed (of {}), {} setup step(s) retried",
+            self.devices_connected, self.devices_failed, self.devices_requested, self.setup_retries
         );
         for (url, count) in &self.devices_per_worker {
             println!("            {url}: {count}");
@@ -376,6 +384,7 @@ mod tests {
             devices_requested: 6,
             devices_connected: 5,
             devices_failed: 1,
+            setup_retries: 3,
             devices_per_worker: BTreeMap::from([("ws://w1".into(), 5)]),
             measured_alerts: vec![b1],
             alerts_failed: 1,
@@ -387,6 +396,7 @@ mod tests {
         let m = Combined::merge(vec![a, b]);
         assert_eq!(m.devices_connected, 15);
         assert_eq!(m.devices_failed, 1);
+        assert_eq!(m.setup_retries, 3);
         assert_eq!(m.devices_per_worker["ws://w1"], 11);
         assert_eq!(m.alerts_measured, 3);
         assert_eq!(m.expected_deliveries, 45);

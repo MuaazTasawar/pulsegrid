@@ -164,11 +164,13 @@ No result at these sizes is published here yet: the tooling is in place and test
 - a device fails to connect;
 - an alert fails to send;
 - fewer than 99.9% of the expected deliveries arrive;
-- the merged p99 delivery latency is above 1,500 ms.
+- the merged p99 delivery latency is above 3,000 ms.
+
+**Setup retries.** Like a real device, loadgen tries a setup step again after a short pause (up to four tries, from 250 ms, doubling) when the services answer that it is temporary: `429`, `502`, `503` or `504`, or no worker holding the device's shard yet, or the connection was refused or dropped. A step that timed out is not retried, because it may have happened: registering twice would leave a device behind. The number of retried steps is in the result (`setup_retries`) and in the summary table. A device counts as failed only when its last try fails too. The agents also connect their devices 16 at a time (`SETUP_CONCURRENCY`), because the run measures delivery, not a connection storm.
 
 **Settings.** By default the run uses 3 agents × 1,000 devices, with 40 measured alerts per agent, one every 500 ms. A manual run can change the agent count, the devices per agent, the alerts, the interval and the p99 limit.
 
-**What the numbers mean.** Everything shares one GitHub-hosted runner: the services, their dependencies and the agents, on the same few cores. The absolute latencies therefore describe that runner, not production hardware, and vary from night to night with the runner's neighbours. Read the trend across nights (download several `nightly-load-result` artifacts into one folder and run `bench-summary.ps1 -Path` on it), not a single night. The p99 limit is set well above a normal night, so that only a real slowdown fails the run.
+**What the numbers mean.** Everything shares one GitHub-hosted runner: the services, their dependencies and the agents, on the same few cores. The absolute latencies therefore describe that runner, not production hardware, and vary from night to night with the runner's neighbours. Read the trend across nights (download several `nightly-load-result` artifacts into one folder and run `bench-summary.ps1 -Path` on it), not a single night. The p99 limit is set well above a normal night, so that only a real slowdown fails the run. In rehearsals at the default size (about 18,000 deliveries a second on four shared CPUs), p99 ranged from 0.7 to 2.2 seconds between identical runs. Tighten the limit (the `max_p99_ms` input, or `MAX_P99_MS` in the workflow) once a few weeks of nightly results show the runner's usual range.
 
 **Run it locally.** With the two images loaded into a kind cluster (or any cluster that has them) and the chart installed as `pg` with `load-values.yaml`:
 

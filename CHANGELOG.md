@@ -4,6 +4,9 @@ What changed, grouped by milestone. There are no numbered releases: `main` is al
 
 ## Unreleased
 
+- **Fix found by the nightly load run:** a worker used about 170 KB of memory per idle device, because the WebSocket library allocates a 128 KiB read buffer for every connection. 3,000 devices filled the chart's 512 MiB limit, and Kubernetes killed the worker in the middle of the run. The worker now uses 4 KiB socket buffers. It also closes a connection whose message or frame is over 16 KiB; before, a device could make it buffer up to 64 MiB.
+- **loadgen retries like a device:** a setup step refused in a temporary way (`429`, `502`, `503`, `504`, no worker for the shard yet, a refused or dropped connection) is tried again, up to four times with a growing pause. Before, one `503` on a busy machine counted the device as failed. Retried steps are counted in the result (`setup_retries`).
+- **Nightly load run:** the run waits until the services have been ready, with no restart, for 30 seconds before it starts. It names any pod that restarted during the run, and keeps the logs and exit state of a crashed container. The default p99 limit is 3,000 ms instead of 1,500 ms, because identical rehearsals on shared CPUs ranged from 0.7 to 2.2 seconds.
 - **Phase 55, nightly load run:** a new workflow (`nightly-load.yml`) runs every night and on demand:
   - It installs the chart in a three-node kind cluster and starts three load agents as pods that prefer different nodes.
   - It drives the agents with `loadgen conduct` (3 × 1,000 devices by default).

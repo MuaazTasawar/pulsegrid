@@ -240,3 +240,65 @@ async fn revoking_a_device_closes_its_socket_and_blocks_new_tickets() {
         .expect("ticket request");
     assert!(refused(again.status().as_u16()), "{}", again.status());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_worker_closes_a_socket_that_sends_an_oversized_message() {
+    let stack = Stack::start().await;
+
+    // A device that sends far more than an acknowledgement is disconnected
+    // instead of making the worker buffer it.
+    let noisy = stack.register(CENTER.0, CENTER.1).await;
+    let mut socket = stack.connect(&noisy).await;
+    socket.finish_replay().await;
+    socket.send_text("x".repeat(64 * 1024)).await;
+    loop {
+        match socket.next_frame(Duration::from_secs(10)).await {
+            Some(Frame::Closed) => break,
+            Some(_) => {}
+            None => panic!("the socket stayed open after a 64 KiB message"),
+        }
+    }
+
+    // An ordinary device still gets the largest alert there can be (2,000
+    // and 200 characters, each four bytes: over 8 KiB, twice the worker's
+    // socket buffer), and its acknowledgement keeps the connection open.
+    let device = stack.register(CENTER.0, CENTER.1).await;
+    let mut socket = stack.connect(&device).await;
+    socket.finish_replay().await;
+    let message = "\u{1D11E}".repeat(2000);
+    let title = "\u{1D11E}".repeat(200);
+    let response = stack
+        .http
+        .post(stack.url("/alerts"))
+        .header("X-API-Key", OPERATOR_KEY)
+        .json(&json!({
+            "lat": CENTER.0,
+            "lon": CENTER.1,
+            "radius_meters": 1000.0,
+            "severity": "warning",
+            "title": title,
+            "message": message,
+        }))
+        .send()
+        .await
+        .expect("alert request");
+    assert!(
+        response.status().is_success(),
+        "alert answered {}",
+        response.status()
+    );
+    let alert = socket
+        .next_alert(Duration::from_secs(10))
+        .await
+        .expect("the long alert arrived");
+    assert_eq!(alert["message"].as_str(), Some(message.as_str()));
+    assert_eq!(alert["title"].as_str(), Some(title.as_str()));
+    socket.ack(&alert).await;
+    assert!(
+        !matches!(
+            socket.next_frame(Duration::from_secs(2)).await,
+            Some(Frame::Closed)
+        ),
+        "an acknowledgement closed the socket"
+    );
+}

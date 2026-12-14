@@ -763,6 +763,11 @@ impl Socket {
 
     /// Starts the close handshake and checks the server answers it properly
     /// (a reset without a close reply is an error).
+    /// Sends any text frame; returns false if the socket is already gone.
+    pub async fn send_text(&mut self, text: String) -> bool {
+        self.inner.send(Message::Text(text.into())).await.is_ok()
+    }
+
     pub async fn close_cleanly(&mut self) -> Result<(), String> {
         self.inner
             .send(Message::Close(None))

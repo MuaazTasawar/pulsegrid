@@ -9,7 +9,7 @@
 #   3. writes the merged result (JSON) to the file given as $1.
 #
 # Settings (environment): AGENTS, DEVICES_PER_AGENT, ALERTS, WARMUP_ALERTS,
-# INTERVAL_MS, RELEASE. Exits non-zero if the run did not produce a result.
+# INTERVAL_MS, SETUP_CONCURRENCY, RELEASE. Exits non-zero if the run did not produce a result.
 set -euo pipefail
 
 out=${1:?usage: nightly.sh <result.json>}
@@ -20,6 +20,43 @@ devices=${DEVICES_PER_AGENT:-1000}
 alerts=${ALERTS:-40}
 warmup=${WARMUP_ALERTS:-2}
 interval=${INTERVAL_MS:-500}
+# Devices each agent sets up at once. The run measures delivery, not a
+# connection storm: on one shared runner a burst of hundreds of setups at once
+# makes the services answer 503 (retryable) to some of them.
+setup=${SETUP_CONCURRENCY:-16}
+
+# Restart counts of the release's pods, one "pod=count" per line.
+restarts() {
+  kubectl get pods -l "app.kubernetes.io/instance=$release" \
+    -o jsonpath='{range .items[*]}{.metadata.name}={range .status.containerStatuses[*]}{.restartCount}{end}{"\n"}{end}' | sort
+}
+
+# The services may restart a few times while their dependencies start, and
+# `helm install --wait` can return between two of those restarts. A restart
+# during the run would drop every device connected to that pod, so wait until
+# every pod is ready and none has restarted for 30 seconds.
+settle_deadline=$((SECONDS + 300))
+stable_since=$SECONDS
+last=$(restarts)
+while :; do
+  sleep 5
+  now=$(restarts)
+  not_ready=$(kubectl get pods -l "app.kubernetes.io/instance=$release" \
+    -o jsonpath='{range .items[*]}{range .status.containerStatuses[*]}{.ready}{"\n"}{end}{end}' | grep -c false || true)
+  if [ "$now" != "$last" ] || [ "$not_ready" != 0 ]; then
+    stable_since=$SECONDS
+    last=$now
+  elif [ $((SECONDS - stable_since)) -ge 30 ]; then
+    echo "the services are ready and stable"
+    break
+  fi
+  if [ "$SECONDS" -ge "$settle_deadline" ]; then
+    echo "the services did not settle in 5 minutes:" >&2
+    kubectl get pods -o wide >&2
+    exit 1
+  fi
+done
+before=$(restarts)
 
 # The agents' token only has to be unguessable for the length of the run.
 token=$(head -c 24 /dev/urandom | base64 | tr -d '/+=')
@@ -62,7 +99,7 @@ spec:
             - |
               loadgen conduct ${agent_args[*]} \
                 --devices $devices --alerts $alerts --warmup-alerts $warmup \
-                --interval-ms $interval --prepare-timeout-secs 900 --json > /tmp/result.json
+                --interval-ms $interval --setup-concurrency $setup --prepare-timeout-secs 900 --json > /tmp/result.json
               code=\$?
               if [ -s /tmp/result.json ]; then echo "LOADGEN-RESULT \$(cat /tmp/result.json)"; fi
               exit \$code
@@ -88,6 +125,13 @@ while :; do
 done
 
 kubectl logs job/loadgen-conduct > "$out.log" || true
+
+# A pod that restarted during the run explains missing deliveries.
+restarted=$(comm -13 <(echo "$before") <(restarts) | cut -d= -f1)
+if [ -n "$restarted" ]; then
+  echo "restarted during the run: $(echo "$restarted" | tr '\n' ' ')" >&2
+  echo "RESTARTED-DURING-RUN $(echo "$restarted" | tr '\n' ' ')" >> "$out.log"
+fi
 grep '^LOADGEN-RESULT ' "$out.log" | tail -1 | sed 's/^LOADGEN-RESULT //' > "$out" || true
 grep -v '^LOADGEN-RESULT ' "$out.log" || true
 if [ ! -s "$out" ]; then

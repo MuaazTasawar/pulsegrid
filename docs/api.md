@@ -214,6 +214,7 @@ After the upgrade the worker first sends any replayed alerts as binary frames, t
 | server → device | text | `{"type":"replay_complete","replayed":N}`, `{"type":"shard_changed","shard_prefix":"…","ws_url":"…"}`, `{"type":"shard_moved","shard_prefix":"…"}`, `{"type":"revoked"}` |
 | device → server | text | `{"type":"ack","alert_id":"…","created_at":"…"}`: echo the alert's `id` and `created_at`; the worker stores `created_at` as the replay cursor |
 | both | ping / pong / close | The worker pings every 25 s, closes a connection silent for 90 s, and answers a client's close handshake |
+| device → server | any | A message or frame over 16 KiB closes the connection; acknowledgements are about 100 bytes |
 
 `shard_moved` means the device's shard was handed to another worker of a [pool](adr/0011-worker-pools-with-rendezvous-hashing.md) (a scale up or down). The connection is closed after it; request a new ticket, which names the new worker, and reconnect. If the ticket's `ws_url` is `null`, retry after a second or two: the new worker is claiming the shard. Alerts sent in between are replayed.
 
