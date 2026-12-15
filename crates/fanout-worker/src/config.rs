@@ -80,6 +80,9 @@ pub struct Config {
     pub alert_stream_max_age_secs: u64,
     /// `NATS_STREAM_REPLICAS`: how many NATS servers keep the alert stream.
     pub nats_stream_replicas: usize,
+    /// `STARTUP_WAIT_SECS`: how long to wait at startup for dependencies that
+    /// are not reachable yet. 0 tries each of them once.
+    pub startup_wait_secs: u64,
     /// At most this many missed alerts are replayed to a reconnecting device.
     pub replay_max_alerts: usize,
     /// Identifies this process in the presence records and in telemetry.
@@ -314,6 +317,11 @@ impl Config {
         if !(1..=infra::nats::MAX_STREAM_REPLICAS).contains(&nats_stream_replicas) {
             return Err(cfg_err("NATS_STREAM_REPLICAS must be between 1 and 5"));
         }
+        let startup_wait_secs =
+            parse_or(get, "STARTUP_WAIT_SECS", infra::startup::DEFAULT_WAIT_SECS)?;
+        if startup_wait_secs > infra::startup::MAX_WAIT_SECS {
+            return Err(cfg_err("STARTUP_WAIT_SECS must be at most 3600"));
+        }
         let replay_max_alerts = parse_or(get, "REPLAY_MAX_ALERTS", 50usize)?;
         if !(1..=500).contains(&replay_max_alerts) {
             return Err(cfg_err("REPLAY_MAX_ALERTS must be between 1 and 500"));
@@ -334,6 +342,7 @@ impl Config {
             log_json,
             alert_stream_max_age_secs,
             nats_stream_replicas,
+            startup_wait_secs,
             replay_max_alerts,
             instance_id: Uuid::new_v4().to_string(),
         })
@@ -420,6 +429,8 @@ mod tests {
             ("ALERT_STREAM_MAX_AGE_SECS", "0"),
             ("NATS_STREAM_REPLICAS", "0"),
             ("NATS_STREAM_REPLICAS", "6"),
+            ("STARTUP_WAIT_SECS", "3601"),
+            ("STARTUP_WAIT_SECS", "-1"),
         ] {
             let mut v = base();
             v.insert(key, value);

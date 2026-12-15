@@ -4,7 +4,11 @@ What changed, grouped by milestone. There are no numbered releases: `main` is al
 
 ## Unreleased
 
-- **Fix found by the nightly load run:** a worker used about 170 KB of memory per idle device, because the WebSocket library allocates a 128 KiB read buffer for every connection. 3,000 devices filled the chart's 512 MiB limit, and Kubernetes killed the worker in the middle of the run. The worker now uses 4 KiB socket buffers. It also closes a connection whose message or frame is over 16 KiB; before, a device could make it buffer up to 64 MiB.
+- **Phase 56, small fixes:**
+  - A starting service waits for Postgres, Redis and NATS (`STARTUP_WAIT_SECS`, default 60 seconds in all) instead of exiting and being restarted with a growing back-off. Each try logs the cause. A refused login or an invalid URL still fails at once, and a stop request during the wait is honoured.
+  - The nightly load run is centred on a shard border, so both workers get about half of the devices; before, one worker got all of them. The summary lists the devices per worker.
+  - The README, the security policy and the testing page no longer say that sign-in and failover are missing, and count the tests correctly.
+- **Fix found by the nightly load run:** a worker used about 170 KB of memory per idle device, because the WebSocket library allocates a 128 KiB read buffer for every connection. In a local rehearsal of the run, 3,000 devices filled the chart's 512 MiB limit. That is the likely reason the worker restarted in the middle of the run in CI, whose logs did not keep the cause. The worker now uses 4 KiB socket buffers. It also closes a connection whose message or frame is over 16 KiB; before, a device could make it buffer up to 64 MiB.
 - **loadgen retries like a device:** a setup step refused in a temporary way (`429`, `502`, `503`, `504`, no worker for the shard yet, a refused or dropped connection) is tried again, up to four times with a growing pause. Before, one `503` on a busy machine counted the device as failed. Retried steps are counted in the result (`setup_retries`).
 - **Nightly load run:** the run waits until the services have been ready, with no restart, for 30 seconds before it starts. It names any pod that restarted during the run, and keeps the logs and exit state of a crashed container. The default p99 limit is 3,000 ms instead of 1,500 ms, because identical rehearsals on shared CPUs ranged from 0.7 to 2.2 seconds.
 - **Phase 55, nightly load run:** a new workflow (`nightly-load.yml`) runs every night and on demand:

@@ -15,7 +15,14 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!("rate limiting is DISABLED (RATE_LIMIT_DISABLED=true)");
     }
 
-    let state = build_state(&config).await?;
+    // Listening starts before the dependencies are waited for, so a stop
+    // request in that time is honoured too (as process 1 of a container an
+    // unhandled SIGTERM would be ignored).
+    let mut shutdown = Box::pin(shutdown_signal());
+    let state = tokio::select! {
+        state = build_state(&config) => state?,
+        _ = &mut shutdown => return Ok(()),
+    };
     let _background_tasks = start_background_tasks(&state, &config);
     let app = build_router(state, &config.rate_limits);
 
@@ -27,7 +34,7 @@ async fn main() -> anyhow::Result<()> {
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(shutdown)
     .await?;
 
     Ok(())

@@ -93,22 +93,23 @@ pub fn init_tracing(json: bool) {
     let _ = result; // already initialised (for example in tests)
 }
 
-/// Connects to Redis and NATS and builds the shared state. With fixed
+/// Connects to Redis and NATS, waiting up to `STARTUP_WAIT_SECS` for them to
+/// be reachable, and builds the shared state. With fixed
 /// shards it claims their leases now, failing if another worker owns one of
 /// them; a pool member claims its shards in its first rebalancing round,
 /// started by `start_background_tasks`.
 pub async fn build_state(config: Config) -> Result<WorkerState, AppError> {
-    let redis = infra::redis::build_pool(&config.redis_url)?;
-    infra::redis::ping_with_timeout(&redis, Duration::from_secs(5)).await?;
+    let wait = infra::startup::StartupWait::new(Duration::from_secs(config.startup_wait_secs));
+    let redis = wait.redis(&config.redis_url).await?;
     tracing::info!(redis = %infra::redis::describe(&config.redis_url), "redis connected");
 
-    let nats = infra::nats::connect(&config.nats_url).await?;
-    infra::nats::ensure_alert_stream(
-        &nats,
-        Duration::from_secs(config.alert_stream_max_age_secs),
-        config.nats_stream_replicas,
-    )
-    .await?;
+    let nats = wait
+        .nats(
+            &config.nats_url,
+            Duration::from_secs(config.alert_stream_max_age_secs),
+            config.nats_stream_replicas,
+        )
+        .await?;
     tracing::info!("nats connected, alert stream ready");
 
     let shards = infra::ShardRegistry::new(redis.clone());

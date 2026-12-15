@@ -283,3 +283,49 @@ async fn a_revoked_device_stays_revoked_after_redis_loses_its_data() {
     let (status, body, _) = post_ticket(&stack, &healthy).await;
     assert_eq!(status, 200, "{body}");
 }
+
+/// Services and dependencies are often started together. The services must
+/// wait for the dependencies instead of exiting (and being restarted with a
+/// growing back-off, as in the first nightly load run).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn services_started_before_their_dependencies_wait_for_them() {
+    let mut stack = Stack::start().await;
+    stack
+        .restart_services_before_dependencies(Duration::from_secs(5))
+        .await;
+
+    let device = stack.register(CENTER.0, CENTER.1).await;
+    let mut socket = stack.connect(&device).await;
+    socket.finish_replay().await;
+    let (status, body, _) = post_alert(&stack).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        socket.next_alert(Duration::from_secs(10)).await.is_some(),
+        "the alert did not arrive"
+    );
+}
+
+/// Waiting is only for what time can fix: a refused login fails at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_login_at_startup_fails_at_once() {
+    let stack = Stack::start().await;
+    let wait = infra::startup::StartupWait::new(Duration::from_secs(60));
+
+    let started = Instant::now();
+    let redis_url = stack.redis_url.replace("redis://", "redis://:wrong@");
+    let error = wait.redis(&redis_url).await.err().expect("redis login");
+    assert!(error.to_string().contains("REDIS_URL"), "{error}");
+
+    let at = stack
+        .database_url
+        .find('@')
+        .expect("credentials in the URL");
+    let database_url = format!("postgres://postgres:wrong{}", &stack.database_url[at..]);
+    let error = wait.postgres(&database_url).await.expect_err("db login");
+    assert!(error.to_string().contains("password"), "{error}");
+    assert!(
+        started.elapsed() < FAIL_FAST,
+        "took {:?}",
+        started.elapsed()
+    );
+}

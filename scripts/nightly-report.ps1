@@ -32,10 +32,10 @@ param(
     [int]$Alerts = 40,
     [int]$WarmupAlerts = 2,
     [int]$IntervalMs = 500,
-    # Where the devices are: loadgen's defaults unless the run changed them.
+    # Where the devices are: the defaults of deploy/loadtest/nightly.sh.
     [double]$SpreadMeters = 3000,
     [double]$RadiusMeters = 5000,
-    [double]$Lat = 24.8607,
+    [double]$Lat = 24.7852,
     [double]$Lon = 67.0011,
     [double]$MinDeliveryRatio = 0.999,
     [double]$MaxP99Ms = 3000,
@@ -132,6 +132,13 @@ foreach ($row in $rows) {
         $change = Change $row[3][0] $row[3][1] -LowerIsBetter:([bool]$row[3][2])
     }
     $lines += "| $($row[0]) | $($row[1]) | $($row[2]) | $change |"
+}
+if ($r.devices_per_worker) {
+    $perWorker = @($r.devices_per_worker.PSObject.Properties | ForEach-Object { "``$($_.Name)`` $($_.Value)" })
+    if ($perWorker.Count -gt 0) {
+        $lines += ""
+        $lines += "Devices per worker: " + ($perWorker -join ', ')
+    }
 }
 if ($r.machines) {
     $lines += ""

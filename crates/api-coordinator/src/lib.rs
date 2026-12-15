@@ -118,26 +118,25 @@ pub fn load_jwt(config: &Config) -> Result<(TokenSigner, TokenVerifier), AppErro
 /// Connects to Postgres (running migrations), Redis and NATS and wires up
 /// the services. Fails fast if a dependency is unreachable.
 pub async fn build_state(config: &Config) -> Result<AppState, AppError> {
-    let pool = infra::db::connect(&config.database_url).await?;
+    let wait = infra::startup::StartupWait::new(Duration::from_secs(config.startup_wait_secs));
+    let pool = wait.postgres(&config.database_url).await?;
     infra::db::run_migrations(&pool).await?;
     tracing::info!("database connected and migrated");
 
-    let nats = infra::nats::connect(&config.nats_url).await?;
-    tracing::info!("nats connected");
-    infra::nats::ensure_alert_stream(
-        &nats,
-        Duration::from_secs(config.alert_stream_max_age_secs),
-        config.nats_stream_replicas,
-    )
-    .await?;
+    let nats = wait
+        .nats(
+            &config.nats_url,
+            Duration::from_secs(config.alert_stream_max_age_secs),
+            config.nats_stream_replicas,
+        )
+        .await?;
     tracing::info!(
         max_age_secs = config.alert_stream_max_age_secs,
         replicas = config.nats_stream_replicas,
-        "alert stream ready"
+        "nats connected, alert stream ready"
     );
 
-    let redis = infra::redis::build_pool(&config.redis_url)?;
-    infra::redis::ping_with_timeout(&redis, Duration::from_secs(5)).await?;
+    let redis = wait.redis(&config.redis_url).await?;
     tracing::info!(redis = %infra::redis::describe(&config.redis_url), "redis connected");
 
     let (signer, verifier) = load_jwt(config)?;

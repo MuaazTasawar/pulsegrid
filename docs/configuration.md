@@ -13,6 +13,7 @@ All configuration is via environment variables (a `.env` file is loaded with `do
 | `REDIS_URL` | both | ✅ | none | Redis URL (leases, tickets, locations, cursors, presence): `redis://...` for one server, or `redis+sentinel://[user:password@]host:port,host:port/<master>[/<db>]` for a master found through Sentinel (port 26379 when left out; the password is the master's). |
 | `NATS_URL` | both | ✅ | none | NATS URL, or several separated by commas for the servers of one cluster. The servers must have **JetStream enabled** (`-js`). |
 | `NATS_STREAM_REPLICAS` | both | ❌ | `1` | On how many NATS servers the alert stream is kept, 1 to 5. Use 3 with a cluster of three or more servers. Give both services the same value. |
+| `STARTUP_WAIT_SECS` | both | ❌ | `60` | How long a starting service waits, in all, for Postgres (coordinator), Redis and NATS to be reachable, 0 to 3600. `0` tries each once. A refused login or an invalid URL fails at once. In the Helm chart keep it under the startup probe's 120 s. |
 | `JWT_SECRET` | coordinator | ✅ for HS256 | none | HS256 signing secret for device tokens (32+ characters in production). Not used when Ed25519 keys are configured. Only the coordinator needs it: workers authenticate sockets with tickets, not tokens. |
 | `JWT_PRIVATE_KEY_PATH`, `JWT_PUBLIC_KEY_PATH` | coordinator | ❌ | unset | Use **Ed25519** instead of HS256: the coordinator signs with the private key and verifies with the public one. Set both or neither. |
 | `DEVICE_TOKEN_TTL_HOURS` | coordinator | ❌ | `720` | Device token lifetime (30 days). |

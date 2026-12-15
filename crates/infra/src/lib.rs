@@ -3,6 +3,7 @@ pub mod metrics;
 pub mod nats;
 pub mod operator_keys;
 pub mod redis;
+pub mod startup;
 
 pub use db::{
     AlertRepository, AuditFilter, AuditRepository, DeviceRepository, NewOperatorAction,

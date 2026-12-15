@@ -7,6 +7,7 @@ Common symptoms, their likely cause and the fix.
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | `DATABASE_URL not set` (or `REDIS_URL` / `NATS_URL` / `JWT_SECRET`) at startup | Missing `.env` or env var | Copy `.env.example` to `.env` (or run `.\scripts\gen-secrets.ps1`); run from the repo root |
+| A service logs `waiting for a dependency` and does not listen yet | Postgres, Redis or NATS is not reachable | The log line names it and the cause. Start it, or fix its URL; the service carries on by itself within `STARTUP_WAIT_SECS` (default 60 s) |
 | `FANOUT_WORKER_SHARD_PREFIXES must list at least one prefix` | Empty/missing prefix list | Set it, e.g. `tkrt,tkrw,tkrs,tkrv` |
 | Worker refuses to start because a shard is already leased | Another worker, or a crashed one whose lease has not expired | Stop the other worker, wait `SHARD_LEASE_TTL_SECS` (default 30 s), or delete the `shard-worker:<prefix>` keys in Redis |
 | `ws_url` is `null` in a ticket | No running worker leases the device's shard | Start a worker whose `FANOUT_WORKER_SHARD_PREFIXES` includes it, or retry later |

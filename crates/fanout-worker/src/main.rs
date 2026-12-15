@@ -32,7 +32,15 @@ async fn main() -> anyhow::Result<()> {
     let addr = format!("0.0.0.0:{}", config.port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
 
-    let state = build_state(config).await?;
+    // Listening starts before the dependencies are waited for, so a stop
+    // request in that time is honoured too (as process 1 of a container an
+    // unhandled SIGTERM would be ignored). Leases claimed just before the
+    // stop run out on their own.
+    let mut shutdown = Box::pin(shutdown_signal());
+    let state = tokio::select! {
+        state = build_state(config) => state?,
+        _ = &mut shutdown => return Ok(()),
+    };
     let tasks = start_background_tasks(&state);
     tracing::info!(%addr, "fanout-worker listening");
 
@@ -44,7 +52,7 @@ async fn main() -> anyhow::Result<()> {
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
-        shutdown_signal().await;
+        shutdown.await;
         // A pool member leaves the pool first, so its devices are told their
         // shard moved before the sockets close.
         closing.ownership.leave_pool(&closing).await;

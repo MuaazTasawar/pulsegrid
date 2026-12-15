@@ -28,8 +28,8 @@ workers:
     requests:
       cpu: 200m
       memory: 128Mi
-  # The load agents place their devices around 24.8607, 67.0011 (Karachi),
-  # within these four shards; two workers share them.
+  # The load agents place their devices around 24.7852, 67.0011 (Karachi), on
+  # the border of tkrt and tkrs, so each worker gets about half of them.
   groups:
     - name: a
       shards: [tkrt, tkrw]

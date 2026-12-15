@@ -59,7 +59,7 @@ and one **test crate**:
 
 | Crate | Role |
 |---|---|
-| `integration-tests` (`tests/`) | 41 integration and end-to-end tests that start real Postgres, Redis and NATS with `testcontainers`, and, for the end-to-end ones, run the real coordinator and worker in-process. |
+| `integration-tests` (`tests/`) | 63 integration and end-to-end tests that start real Postgres, Redis and NATS with `testcontainers`, and, for the end-to-end ones, run the real coordinator and worker in-process. |
 
 ---
 
@@ -310,8 +310,8 @@ These are listed so no one mistakes the system for something it isn't.
 6. **No exactly-once guarantee** ([Reliability & Failure Behavior](docs/operations.md#reliability--failure-behavior)).
 7. **`total_devices_notified` in the dispatch response is a Postgres count** of registered devices, not a count of live deliveries ([POST /alerts](docs/api.md#post-alerts)). Use the telemetry or `GET /alerts/{id}` for live numbers.
 8. **After a worker crash, tickets name the dead worker until its lease expires** (default 30 s).
-9. **Operator identity is a name tied to a static key** ([What is not covered](docs/security.md#what-is-not-covered)): changes are audited per operator and keys have a role and an optional expiry, but there is no login or single sign-on, and registration is open (rate limited only).
-10. **TLS comes only from the production overlay** (Caddy, [`deploy/PRODUCTION.md`](deploy/PRODUCTION.md)) or your Kubernetes ingress, and Postgres, Redis and NATS are single instances in Compose, including in production. The Helm chart expects them to be run separately.
+9. **Operator identity is a name tied to a static key** ([What is not covered](docs/security.md#what-is-not-covered)): changes are audited per operator, and keys have a role and an optional expiry. For people, the dashboard has sign-in through an OpenID Connect provider; scripts still use keys. Device registration is open (rate limited only).
+10. **TLS comes only from the production overlay** (Caddy, [`deploy/PRODUCTION.md`](deploy/PRODUCTION.md)) or your Kubernetes ingress, and Postgres, Redis and NATS are single instances in the base and production Compose files. The services can use a NATS cluster, Redis Sentinel and a Postgres failover endpoint ([Operations](docs/operations.md)), and `docker-compose.ha.yml` shows the first two; the Helm chart expects all three to be run separately.
 11. **The dashboard shows real device positions** to anyone with an operator key (capped at 500 per request) and needs internet access for Leaflet and map tiles.
 
 **Operations**
@@ -349,11 +349,16 @@ These are listed so no one mistakes the system for something it isn't.
 - [x] Helm chart with worker groups, ingress, ServiceMonitor and `helm test`, installed and tested end to end in kind on every push
 - [x] Worker pools: shards shared out automatically (rendezvous hashing) and handed over when a worker joins or leaves; scaled by KEDA on connection count
 - [x] Load tests across several machines with merged HDR histograms and no shared clock, and a runbook for 10,000+ devices
+- [x] Single sign-on for the dashboard (OpenID Connect), with roles from the person's groups
+- [x] Failover of Postgres, Redis (Sentinel) and NATS (cluster) without restarting the services
+- [x] Nightly load run in CI: three load agents against the chart in a three-node kind cluster
 
 **Next**
-- [ ] Single sign-on for the dashboard
+- [ ] Alert lifecycle: cancel, update and expire an alert, and tell the devices that got it
+- [ ] Controlled device registration with enrolment keys
+- [ ] Failures under load: lose a worker, Redis or NATS with thousands of devices connected, and measure recovery
+- [ ] Polygon alert areas
 - [ ] Published benchmark results at 10,000+ devices on separate hosts
-- [ ] High-availability setups for Postgres, Redis and NATS
 
 ---
 

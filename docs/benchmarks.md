@@ -166,6 +166,8 @@ No result at these sizes is published here yet: the tooling is in place and test
 - fewer than 99.9% of the expected deliveries arrive;
 - the merged p99 delivery latency is above 3,000 ms.
 
+**Where the devices are.** The run is centred on `24.7852, 67.0011` (`LAT`, `LON`), the border of shards `tkrt` and `tkrs`, so each of the two workers holds about half of the devices. The summary lists the devices per worker.
+
 **Setup retries.** Like a real device, loadgen tries a setup step again after a short pause (up to four tries, from 250 ms, doubling) when the services answer that it is temporary: `429`, `502`, `503` or `504`, or no worker holding the device's shard yet, or the connection was refused or dropped. A step that timed out is not retried, because it may have happened: registering twice would leave a device behind. The number of retried steps is in the result (`setup_retries`) and in the summary table. A device counts as failed only when its last try fails too. The agents also connect their devices 16 at a time (`SETUP_CONCURRENCY`), because the run measures delivery, not a connection storm.
 
 **Settings.** By default the run uses 3 agents × 1,000 devices, with 40 measured alerts per agent, one every 500 ms. A manual run can change the agent count, the devices per agent, the alerts, the interval and the p99 limit.

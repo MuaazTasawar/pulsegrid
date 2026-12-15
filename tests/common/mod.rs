@@ -65,7 +65,7 @@ pub struct Stack {
     pub worker: Option<Worker>,
     pub http: reqwest::Client,
     pub database_url: String,
-    redis_url: String,
+    pub redis_url: String,
     nats_url: String,
     /// Settings both services were given on top of the usual ones.
     shared_settings: Vec<(&'static str, String)>,
@@ -266,6 +266,35 @@ impl Stack {
         assert!(self.worker.is_none(), "a worker is already running");
         self.worker =
             Some(spawn_worker(&self.redis_url, &self.nats_url, &self.shared_settings).await);
+    }
+
+    /// Replaces both services by new ones that are started while Postgres,
+    /// Redis and NATS are all stopped; the three come back after `down_for`.
+    pub async fn restart_services_before_dependencies(&mut self, down_for: Duration) {
+        self.stop_worker().await;
+        for task in self.coordinator.tasks.drain(..) {
+            task.abort();
+        }
+        self.stop_postgres().await;
+        self.stop_redis().await;
+        self.stop_nats().await;
+        let (coordinator, worker, ()) = tokio::join!(
+            spawn_coordinator(
+                &self.database_url,
+                &self.redis_url,
+                &self.nats_url,
+                &self.shared_settings
+            ),
+            spawn_worker(&self.redis_url, &self.nats_url, &self.shared_settings),
+            async {
+                tokio::time::sleep(down_for).await;
+                self.start_redis().await;
+                self.start_nats().await;
+                self.start_postgres().await;
+            }
+        );
+        self.coordinator = coordinator;
+        self.worker = Some(worker);
     }
 
     pub fn url(&self, path: &str) -> String {

@@ -334,6 +334,51 @@ pub async fn ping_with_timeout(pool: &Pool, timeout: Duration) -> Result<(), App
         .map_err(|_| AppError::Cache("redis ping timed out".into()))?
 }
 
+/// One try to reach Redis while a service starts (see [`crate::startup`]). A
+/// refused login is told apart from a server that is not there yet.
+pub(crate) async fn startup_ping(
+    pool: &Pool,
+    timeout: Duration,
+) -> Result<(), crate::startup::Failure> {
+    use crate::startup::Failure;
+
+    let pool_failure = |e: deadpool_redis::PoolError| match &e {
+        deadpool_redis::PoolError::Backend(cause)
+            if cause.kind() == redis::ErrorKind::AuthenticationFailed =>
+        {
+            Failure::Fatal(AppError::Config(format!(
+                "redis refused the login in REDIS_URL: {cause}"
+            )))
+        }
+        _ => Failure::NotReady(AppError::ServiceUnavailable(format!("redis: {e}"))),
+    };
+    let probe = async {
+        let inner = match pool {
+            Pool::Single(p) => Inner::Single(p.get().await.map_err(pool_failure)?),
+            Pool::Sentinel(p) => Inner::Sentinel(p.get().await.map_err(pool_failure)?),
+        };
+        let mut c = Connection {
+            inner: Some(inner),
+            broken: false,
+        };
+        let answer: Result<String, _> = redis::cmd("PING").query_async(&mut c).await;
+        answer.map(|_| ()).map_err(|e| {
+            if is_transient(&e) {
+                Failure::NotReady(redis_err(e))
+            } else {
+                Failure::Fatal(redis_err(e))
+            }
+        })
+    };
+    tokio::time::timeout(timeout, probe)
+        .await
+        .unwrap_or_else(|_| {
+            Err(Failure::NotReady(AppError::ServiceUnavailable(
+                "redis did not answer in time".into(),
+            )))
+        })
+}
+
 // ---------------------------------------------------------------------
 // Presence: which worker instance currently holds a device's socket.
 // ---------------------------------------------------------------------

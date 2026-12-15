@@ -9,7 +9,7 @@
 #   3. writes the merged result (JSON) to the file given as $1.
 #
 # Settings (environment): AGENTS, DEVICES_PER_AGENT, ALERTS, WARMUP_ALERTS,
-# INTERVAL_MS, SETUP_CONCURRENCY, RELEASE. Exits non-zero if the run did not produce a result.
+# INTERVAL_MS, SETUP_CONCURRENCY, LAT, LON, RELEASE. Exits non-zero if the run did not produce a result.
 set -euo pipefail
 
 out=${1:?usage: nightly.sh <result.json>}
@@ -58,6 +58,12 @@ while :; do
 done
 before=$(restarts)
 
+# The centre of the devices and of every alert. The default lies on the border
+# of the shards tkrt (worker a) and tkrs (worker b), so each of the two
+# workers in load-values.yaml gets about half of the devices.
+lat=${LAT:-24.7852}
+lon=${LON:-67.0011}
+
 # The agents' token only has to be unguessable for the length of the run.
 token=$(head -c 24 /dev/urandom | base64 | tr -d '/+=')
 kubectl create secret generic loadgen \
@@ -99,7 +105,7 @@ spec:
             - |
               loadgen conduct ${agent_args[*]} \
                 --devices $devices --alerts $alerts --warmup-alerts $warmup \
-                --interval-ms $interval --setup-concurrency $setup --prepare-timeout-secs 900 --json > /tmp/result.json
+                --interval-ms $interval --setup-concurrency $setup --lat=$lat --lon=$lon --prepare-timeout-secs 900 --json > /tmp/result.json
               code=\$?
               if [ -s /tmp/result.json ]; then echo "LOADGEN-RESULT \$(cat /tmp/result.json)"; fi
               exit \$code
