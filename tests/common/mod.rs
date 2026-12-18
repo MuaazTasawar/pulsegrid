@@ -207,6 +207,18 @@ impl Stack {
             .expect("start nats");
     }
 
+    /// Freezes NATS (`docker pause`) or lets it run on. Frozen, it keeps its
+    /// connections and answers nothing.
+    pub fn freeze_nats(&self, frozen: bool) {
+        let status = std::process::Command::new("docker")
+            .arg(if frozen { "pause" } else { "unpause" })
+            .arg(Self::own(&self.nats, "NATS").id())
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("run the docker command");
+        assert!(status.success(), "docker pause/unpause: {status}");
+    }
+
     /// Empties Redis completely, as a restart without persistence or a
     /// failover to an empty replica would.
     pub async fn flush_redis(&self) {
@@ -381,6 +393,25 @@ impl Stack {
             response.status()
         );
         response.json().await.expect("alert json")
+    }
+
+    /// A JSON request as alice; returns the status and the answer's body.
+    pub async fn operator_send(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> (u16, Value) {
+        let mut request = self
+            .http
+            .request(method, self.url(path))
+            .header("X-API-Key", OPERATOR_KEY);
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request.send().await.expect("operator request");
+        let status = response.status().as_u16();
+        (status, response.json().await.unwrap_or(Value::Null))
     }
 
     /// Opens a Server-Sent Events stream as an operator.
@@ -691,6 +722,10 @@ pub enum Frame {
 
 pub struct Replay {
     pub alert_ids: Vec<String>,
+    /// The alerts themselves, as received.
+    pub alerts: Vec<Value>,
+    /// The `alert_cancelled` messages that came with them.
+    pub cancellations: Vec<Value>,
     pub reported: u64,
 }
 
@@ -758,31 +793,64 @@ impl Socket {
 
     /// Reads until the server announces the connect-time replay is done.
     pub async fn finish_replay(&mut self) -> Replay {
+        self.finish_replay_within(Duration::from_secs(15)).await
+    }
+
+    /// The same, for tests that break something the replay needs: no more
+    /// than `patience` between two messages.
+    pub async fn finish_replay_within(&mut self, patience: Duration) -> Replay {
         let mut alert_ids = Vec::new();
+        let mut alerts = Vec::new();
+        let mut cancellations = Vec::new();
         loop {
-            match self.next_frame(Duration::from_secs(15)).await {
+            match self.next_frame(patience).await {
                 Some(Frame::Alert(alert)) => {
                     alert_ids.push(alert["id"].as_str().expect("alert id").to_owned());
+                    alerts.push(alert);
                 }
                 Some(Frame::Control(control)) if control["type"] == "replay_complete" => {
                     return Replay {
                         alert_ids,
+                        alerts,
+                        cancellations,
                         reported: control["replayed"].as_u64().expect("replayed count"),
                     };
                 }
+                Some(Frame::Control(control)) if control["type"] == "alert_cancelled" => {
+                    cancellations.push(control);
+                }
                 Some(Frame::Control(_)) => {}
                 Some(Frame::Closed) => panic!("the server closed the socket during the replay"),
-                None => panic!("the replay did not finish within 15 seconds"),
+                None => panic!("the replay did not finish within {patience:?}"),
+            }
+        }
+    }
+
+    /// The next `alert_cancelled` message, skipping everything else.
+    pub async fn next_cancellation(&mut self, within: Duration) -> Option<Value> {
+        let deadline = Instant::now() + within;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match self.next_frame(remaining).await {
+                Some(Frame::Control(control)) if control["type"] == "alert_cancelled" => {
+                    return Some(control)
+                }
+                Some(Frame::Closed) | None => return None,
+                Some(_) => {}
             }
         }
     }
 
     /// Acknowledges an alert the way a device does.
     pub async fn ack(&mut self, alert: &Value) {
+        let revised_at = match &alert["updated_at"] {
+            Value::Null => &alert["created_at"],
+            updated_at => updated_at,
+        };
         let message = json!({
             "type": "ack",
             "alert_id": alert["id"],
-            "created_at": alert["created_at"],
+            "created_at": revised_at,
         });
         self.inner
             .send(Message::Text(message.to_string().into()))

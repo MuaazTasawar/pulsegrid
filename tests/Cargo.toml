@@ -53,6 +53,10 @@ name = "replay_test"
 path = "replay_test.rs"
 
 [[test]]
+name = "lifecycle_test"
+path = "lifecycle_test.rs"
+
+[[test]]
 name = "security_test"
 path = "security_test.rs"
 

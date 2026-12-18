@@ -13,4 +13,4 @@ pub use auth::{
 };
 pub use device::{Device, DeviceId, Location};
 pub use errors::AppError;
-pub use protocol::{ClientMessage, DeliveryTelemetry, ServerMessage};
+pub use protocol::{AlertEvent, ClientMessage, DeliveryKind, DeliveryTelemetry, ServerMessage};

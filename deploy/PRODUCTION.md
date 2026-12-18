@@ -298,7 +298,7 @@ $COMPOSE exec alertmanager amtool alert add TestAlert severity=warning \
 | AlertPublishFailures, PartialAlertDispatch | critical | Some alert did not reach some shard: areas missed an alert. Check NATS (JetStream). |
 | DevicesDroppingAlerts | warning | Devices are too slow to take alerts (queue full). |
 | InvalidAlertMessages | warning | The worker cannot parse alerts: usually a coordinator/worker version mismatch. |
-| ReplayFailures | warning | Reconnecting devices may be missing alerts they were offline for. |
+| ReplayFailures | warning | Reading missed alerts for reconnecting devices fails and is being retried. Check NATS and Redis. |
 | SlowAlertDispatch, SlowBroadcast | warning | p99 latency is high for 10 minutes. |
 | SlowHttpResponses | warning | p99 response time of one route (named in the alert) is over 2 s for 10 minutes. |
 | AlertDeliveryLagHigh | warning | p99 time from an alert's creation to its queueing on a worker is over 2 s for 10 minutes. The two alerts above show which step is slow; a large constant lag can also be clock drift between hosts. |

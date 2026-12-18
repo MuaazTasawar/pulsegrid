@@ -59,7 +59,7 @@ and one **test crate**:
 
 | Crate | Role |
 |---|---|
-| `integration-tests` (`tests/`) | 63 integration and end-to-end tests that start real Postgres, Redis and NATS with `testcontainers`, and, for the end-to-end ones, run the real coordinator and worker in-process. |
+| `integration-tests` (`tests/`) | 68 integration and end-to-end tests that start real Postgres, Redis and NATS with `testcontainers`, and, for the end-to-end ones, run the real coordinator and worker in-process. |
 
 ---
 
@@ -238,7 +238,19 @@ The JSON alert arrives on the WebSocket within a few tens of milliseconds, and t
 INFO fanout_worker::subscriber: alert fanned out to shard shard=tkrt alert_id=... delivered=1 dropped=0 filtered_out=0 broadcast_duration_us=46
 ```
 
-**5. Check presence** while the socket is open (operator key required):
+**5. Change it or call it off** with the `alert_id` from the answer:
+
+```bash
+curl -s -X PATCH http://localhost:8090/alerts/<alert_id> \
+  -H "Content-Type: application/json" -H "X-API-Key: <operator key>" \
+  -d '{"severity":"warning","expires_in_seconds":600}'
+curl -s -X POST http://localhost:8090/alerts/<alert_id>/cancel \
+  -H "Content-Type: application/json" -H "X-API-Key: <operator key>" -d '{"reason":"false alarm"}'
+```
+
+The socket receives the alert again with `"revision":2`, then `{"type":"alert_cancelled",...}`. [What a device must do with them](docs/api.md#get-connectdevice_idticketticket-websocket-worker).
+
+**6. Check presence** while the socket is open (operator key required):
 
 ```bash
 curl -i -H "X-API-Key: <operator key>" http://localhost:8081/admin/presence/<device_id>
@@ -246,7 +258,7 @@ curl -i -H "X-API-Key: <operator key>" http://localhost:8081/admin/presence/<dev
 
 ### The live dashboard
 
-Open `http://localhost:8090/dashboard`, paste an operator key and press **Connect**, or, when [sign-in](docs/security.md) is set up, press **Sign in** and use your organisation's account. The status line should read "connected, waiting for deliveries". Click the map, set a radius, press **Send alert**: each shard cell reports back. To see green cells, keep some devices connected, for example with `cargo run --release -p loadgen -- --devices 50 --alerts 100 --interval-ms 1000` (start the coordinator with `RATE_LIMIT_DISABLED=true` first, or it throttles the load generator, which holds its devices only while it runs). "Show devices in circle" draws the registered devices inside the circle.
+Open `http://localhost:8090/dashboard`, paste an operator key and press **Connect**, or, when [sign-in](docs/security.md) is set up, press **Sign in** and use your organisation's account. The status line should read "connected, waiting for deliveries". Click the map, set a radius, press **Send alert**: each shard cell reports back. To see green cells, keep some devices connected, for example with `cargo run --release -p loadgen -- --devices 50 --alerts 100 --interval-ms 1000` (start the coordinator with `RATE_LIMIT_DISABLED=true` first, or it throttles the load generator, which holds its devices only while it runs). Recent alerts are listed with their status, and an active one can be cancelled there. "Show devices in circle" draws the registered devices inside the circle.
 
 ### Run everything in Docker
 
@@ -307,19 +319,20 @@ These are listed so no one mistakes the system for something it isn't.
 
 4. **A targeted shard is all or nothing** ([What this does and does not guarantee](docs/routing.md#what-this-does-and-does-not-guarantee)). Routing is exact at the level of cells, but a shard the circle only clips still receives the alert, and its worker filters every socket.
 5. **Live delivery is best effort.** A full per-device queue drops that alert for that device; recovery needs a reconnect and a replay inside the retention window (`ALERT_STREAM_MAX_AGE_SECS`, default one hour) and the replay limit (`REPLAY_MAX_ALERTS`, default 50, newest kept).
-6. **No exactly-once guarantee** ([Reliability & Failure Behavior](docs/operations.md#reliability--failure-behavior)).
-7. **`total_devices_notified` in the dispatch response is a Postgres count** of registered devices, not a count of live deliveries ([POST /alerts](docs/api.md#post-alerts)). Use the telemetry or `GET /alerts/{id}` for live numbers.
-8. **After a worker crash, tickets name the dead worker until its lease expires** (default 30 s).
-9. **Operator identity is a name tied to a static key** ([What is not covered](docs/security.md#what-is-not-covered)): changes are audited per operator, and keys have a role and an optional expiry. For people, the dashboard has sign-in through an OpenID Connect provider; scripts still use keys. Device registration is open (rate limited only).
-10. **TLS comes only from the production overlay** (Caddy, [`deploy/PRODUCTION.md`](deploy/PRODUCTION.md)) or your Kubernetes ingress, and Postgres, Redis and NATS are single instances in the base and production Compose files. The services can use a NATS cluster, Redis Sentinel and a Postgres failover endpoint ([Operations](docs/operations.md)), and `docker-compose.ha.yml` shows the first two; the Helm chart expects all three to be run separately.
-11. **The dashboard shows real device positions** to anyone with an operator key (capped at 500 per request) and needs internet access for Leaflet and map tiles.
+6. **A cancellation can miss a device that moved away.** It goes to the shards the alert went to, so a device that has since moved to another shard, or is away for longer than the stream keeps messages, does not hear of it ([ADR 0014](docs/adr/0014-alert-lifecycle-in-the-alert-stream.md)). Give alerts an expiry.
+7. **No exactly-once guarantee** ([Reliability & Failure Behavior](docs/operations.md#reliability--failure-behavior)).
+8. **`total_devices_notified` in the dispatch response is a Postgres count** of registered devices, not a count of live deliveries ([POST /alerts](docs/api.md#post-alerts)). Use the telemetry or `GET /alerts/{id}` for live numbers.
+9. **After a worker crash, tickets name the dead worker until its lease expires** (default 30 s).
+10. **Operator identity is a name tied to a static key** ([What is not covered](docs/security.md#what-is-not-covered)): changes are audited per operator, and keys have a role and an optional expiry. For people, the dashboard has sign-in through an OpenID Connect provider; scripts still use keys. Device registration is open (rate limited only).
+11. **TLS comes only from the production overlay** (Caddy, [`deploy/PRODUCTION.md`](deploy/PRODUCTION.md)) or your Kubernetes ingress, and Postgres, Redis and NATS are single instances in the base and production Compose files. The services can use a NATS cluster, Redis Sentinel and a Postgres failover endpoint ([Operations](docs/operations.md)), and `docker-compose.ha.yml` shows the first two; the Helm chart expects all three to be run separately.
+12. **The dashboard shows real device positions** to anyone with an operator key (capped at 500 per request) and needs internet access for Leaflet and map tiles.
 
 **Operations**
 
-12. **The compose app services read `.env.docker`, not `.env`.** Create it with `.\scripts\gen-secrets.ps1 -Docker` ([Run everything in Docker](#run-everything-in-docker)). Its secrets differ from `.env`, so a host-run process and a container do not accept each other's tokens.
-13. **Registering many devices at once is slow on a dev machine** (database pool contention, [What this does not show](docs/benchmarks.md#what-this-does-not-show)).
-14. **The Docker build is a full release compile** and takes many minutes without a warm BuildKit cache.
-15. **The Rust version is pinned** (`rust-toolchain.toml`, CI, Dockerfile). Upgrading is a deliberate change: bump all three, fix whatever the new lints report, commit.
+13. **The compose app services read `.env.docker`, not `.env`.** Create it with `.\scripts\gen-secrets.ps1 -Docker` ([Run everything in Docker](#run-everything-in-docker)). Its secrets differ from `.env`, so a host-run process and a container do not accept each other's tokens.
+14. **Registering many devices at once is slow on a dev machine** (database pool contention, [What this does not show](docs/benchmarks.md#what-this-does-not-show)).
+15. **The Docker build is a full release compile** and takes many minutes without a warm BuildKit cache.
+16. **The Rust version is pinned** (`rust-toolchain.toml`, CI, Dockerfile). Upgrading is a deliberate change: bump all three, fix whatever the new lints report, commit.
 
 ---
 
@@ -352,9 +365,9 @@ These are listed so no one mistakes the system for something it isn't.
 - [x] Single sign-on for the dashboard (OpenID Connect), with roles from the person's groups
 - [x] Failover of Postgres, Redis (Sentinel) and NATS (cluster) without restarting the services
 - [x] Nightly load run in CI: three load agents against the chart in a three-node kind cluster
+- [x] Alert lifecycle: cancel, update and expire an alert, with the devices told live or on reconnect
 
 **Next**
-- [ ] Alert lifecycle: cancel, update and expire an alert, and tell the devices that got it
 - [ ] Controlled device registration with enrolment keys
 - [ ] Failures under load: lose a worker, Redis or NATS with thousands of devices connected, and measure recovery
 - [ ] Polygon alert areas

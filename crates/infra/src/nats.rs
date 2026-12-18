@@ -8,7 +8,7 @@ use domain::protocol::{
     alert_subject, control_subject, ALERT_STREAM_NAME, ALERT_SUBJECT_WILDCARD,
     TELEMETRY_DELIVERY_SUBJECT,
 };
-use domain::{Alert, AppError, DeliveryTelemetry, ServerMessage};
+use domain::{AlertEvent, AppError, DeliveryTelemetry, ServerMessage};
 use futures_util::StreamExt;
 use uuid::Uuid;
 
@@ -26,6 +26,10 @@ const PUBLISH_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Upper bound on how many stored alerts one replay request reads.
 const MAX_REPLAY_FETCH: usize = 500;
+
+/// How long a replay waits for the stored messages it knows are there. They
+/// normally arrive within milliseconds.
+const REPLAY_FETCH_WAIT: Duration = Duration::from_secs(2);
 
 /// A replay reads the stream this far before the cursor. The cursor is an
 /// alert's `created_at` (the publisher's clock) while the stream orders
@@ -183,19 +187,25 @@ pub async fn publish_durable(
         })?
 }
 
-/// Returns the stored alerts for one shard created strictly after `since`
-/// (oldest first, at most `max`). `since` is compared with each alert's own
-/// `created_at`, so it is exact even when the publisher and the NATS server
+/// Returns what was stored for one shard strictly after `since` (oldest
+/// first, at most `max`): alerts, updates of alerts, and cancellations.
+/// `since` is compared with each event's own time (an alert's `created_at`
+/// or `updated_at`), so it is exact even when the publisher and the NATS server
 /// disagree about the time by up to a minute (see
 /// `REPLAY_CLOCK_SKEW_TOLERANCE_SECS`). Uses a short-lived ephemeral consumer
 /// that is deleted again afterwards. The caller still filters by the
 /// device's location.
+///
+/// Reading fewer messages than the consumer was created with is an error,
+/// not a short result: in a cluster the consumer lives on one of the
+/// servers, and if that one is lost the messages simply stop coming. The
+/// caller can try again, which makes a new consumer.
 pub async fn replay_alerts(
     client: &Client,
     shard_prefix: &str,
     since: DateTime<Utc>,
     max: usize,
-) -> Result<Vec<Alert>, AppError> {
+) -> Result<Vec<AlertEvent>, AppError> {
     let max = max.clamp(1, MAX_REPLAY_FETCH);
     let js = jetstream::new(client.clone());
     let stream = js.get_stream(ALERT_STREAM_NAME).await.map_err(msg_err)?;
@@ -217,31 +227,45 @@ pub async fn replay_alerts(
         .await
         .map_err(msg_err)?;
     let consumer_name = consumer.cached_info().name.clone();
+    let expected = usize::try_from(consumer.cached_info().num_pending)
+        .unwrap_or(usize::MAX)
+        .min(MAX_REPLAY_FETCH);
 
-    let mut alerts = Vec::new();
-    let mut batch = consumer
-        .fetch()
-        .max_messages(MAX_REPLAY_FETCH)
-        .expires(Duration::from_millis(750))
-        .messages()
-        .await
-        .map_err(msg_err)?;
-    while let Some(message) = batch.next().await {
-        let message = message.map_err(msg_err)?;
-        match serde_json::from_slice::<Alert>(&message.payload) {
-            Ok(alert) if alert.created_at.trunc_subsecs(6) > since.trunc_subsecs(6) => {
-                alerts.push(alert)
+    let mut events = Vec::new();
+    let mut received = 0usize;
+    if expected > 0 {
+        let mut batch = consumer
+            .fetch()
+            .max_messages(expected)
+            .expires(REPLAY_FETCH_WAIT)
+            .messages()
+            .await
+            .map_err(msg_err)?;
+        while let Some(message) = batch.next().await {
+            let message = message.map_err(msg_err)?;
+            received += 1;
+            match AlertEvent::parse(&message.payload) {
+                Ok(event) if event.at().trunc_subsecs(6) > since.trunc_subsecs(6) => {
+                    events.push(event)
+                }
+                Ok(_) => {} // from before the cursor: already seen
+                Err(e) => tracing::warn!(error = %e, "skipping unparseable stored alert"),
             }
-            Ok(_) => {} // created at or before the cursor: already seen
-            Err(e) => tracing::warn!(error = %e, "skipping unparseable stored alert"),
         }
     }
-    drop(batch);
 
-    // Best effort: the consumer would also expire by itself.
-    let _ = stream.delete_consumer(&consumer_name).await;
-    alerts.truncate(max);
-    Ok(alerts)
+    // Best effort, and without waiting for it: the consumer would also
+    // expire by itself, and the device is waiting for its alerts.
+    tokio::spawn(async move {
+        let _ = stream.delete_consumer(&consumer_name).await;
+    });
+    if received < expected {
+        return Err(AppError::Messaging(format!(
+            "only {received} of {expected} stored alerts of shard {shard_prefix} could be read"
+        )));
+    }
+    events.truncate(max);
+    Ok(events)
 }
 
 // ---------------------------------------------------------------------

@@ -1,10 +1,10 @@
-//! An alert payload from NATS, as the worker fans it out to the sockets of a
-//! shard. Bad payloads must be rejected, never panic, and a delivered alert
+//! An alert or cancellation payload from NATS, as the worker fans it out to
+//! the sockets of a shard. Bad payloads must be rejected, never panic, and a delivered alert
 //! must only reach sockets inside its circle.
 #![no_main]
 
 use bytes::Bytes;
-use domain::Location;
+use domain::{AlertEvent, Location};
 use fanout_worker::connection_registry::ConnectionRegistry;
 use fanout_worker::subscriber::fanout;
 use libfuzzer_sys::fuzz_target;
@@ -18,8 +18,9 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(result) = fanout(&registry, "tkrt", Bytes::copy_from_slice(data)) {
         let delivered = result.result.delivered;
         assert!(delivered <= 1);
-        if delivered == 1 {
-            assert!(result.alert.contains(&device));
+        match result.event {
+            AlertEvent::Alert(alert) => assert_eq!(delivered == 1, alert.contains(&device)),
+            AlertEvent::Cancelled { .. } => assert_eq!(delivered, 1),
         }
     }
 });

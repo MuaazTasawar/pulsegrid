@@ -497,6 +497,38 @@ pub struct DeliveryRecord {
     pub devices_in_radius: i64,
 }
 
+/// Where an alert is in its life.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AlertStatus {
+    Active,
+    Expired,
+    Cancelled,
+}
+
+/// An alert as stored: its newest revision, and whether it still applies.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AlertRecord {
+    #[serde(flatten)]
+    pub alert: Alert,
+    /// As of the moment the record was read.
+    pub status: AlertStatus,
+    pub cancelled_at: Option<DateTime<Utc>>,
+    pub cancel_reason: Option<String>,
+}
+
+/// What an update changes; None leaves a field as it is.
+#[derive(Debug, Clone, Default)]
+pub struct AlertChanges {
+    pub severity: Option<AlertSeverity>,
+    pub title: Option<String>,
+    pub message: Option<String>,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+const ALERT_COLUMNS: &str = "id, center_lat, center_lon, radius_meters, severity, title, message, \
+     created_at, expires_at, revision, updated_at, cancelled_at, cancel_reason";
+
 #[derive(Clone)]
 pub struct AlertRepository {
     pool: PgPool,
@@ -510,8 +542,9 @@ impl AlertRepository {
     pub async fn insert_alert(&self, alert: &Alert) -> Result<(), AppError> {
         sqlx::query(
             r#"
-            INSERT INTO alerts (id, center_lat, center_lon, radius_meters, severity, title, message, created_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            INSERT INTO alerts (id, center_lat, center_lon, radius_meters, severity, title, message,
+                                created_at, expires_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
             "#,
         )
         .bind(alert.id.0)
@@ -522,10 +555,91 @@ impl AlertRepository {
         .bind(&alert.title)
         .bind(&alert.message)
         .bind(alert.created_at)
+        .bind(alert.expires_at)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
         Ok(())
+    }
+
+    /// Makes the next revision of an alert that still applies at `now`.
+    /// `Conflict` if it was cancelled or has expired. The check and the
+    /// change are one statement, so of two updates at the same moment each
+    /// gets its own revision, and none can follow a cancellation.
+    pub async fn update_alert(
+        &self,
+        id: AlertId,
+        changes: &AlertChanges,
+        now: DateTime<Utc>,
+    ) -> Result<AlertRecord, AppError> {
+        // The time always moves forward, also when two coordinators' clocks
+        // disagree: devices compare it with their replay cursor.
+        let updated = sqlx::query_as::<_, AlertRow>(sqlx::AssertSqlSafe(format!(
+            r#"
+            UPDATE alerts SET
+                severity = COALESCE($2, severity),
+                title = COALESCE($3, title),
+                message = COALESCE($4, message),
+                expires_at = COALESCE($5, expires_at),
+                revision = revision + 1,
+                updated_at = GREATEST($6, COALESCE(updated_at, created_at) + INTERVAL '1 microsecond')
+            WHERE id = $1 AND cancelled_at IS NULL AND (expires_at IS NULL OR expires_at > $6)
+            RETURNING {ALERT_COLUMNS}
+            "#
+        )))
+        .bind(id.0)
+        .bind(changes.severity.map(|s| s.as_str()))
+        .bind(&changes.title)
+        .bind(&changes.message)
+        .bind(changes.expires_at)
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        match updated {
+            Some(row) => row.record(now),
+            None => {
+                let why = match self.get_alert(id).await?.status {
+                    AlertStatus::Cancelled => "was cancelled",
+                    _ => "has expired",
+                };
+                Err(AppError::Conflict(format!(
+                    "alert {} {why} and can no longer be changed",
+                    id.0
+                )))
+            }
+        }
+    }
+
+    /// Cancels an alert. Cancelling it again changes nothing and returns the
+    /// first cancellation, so a caller can repeat a request that did not
+    /// reach every shard.
+    pub async fn cancel_alert(
+        &self,
+        id: AlertId,
+        reason: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<AlertRecord, AppError> {
+        sqlx::query_as::<_, AlertRow>(sqlx::AssertSqlSafe(format!(
+            r#"
+            UPDATE alerts SET
+                cancel_reason = CASE WHEN cancelled_at IS NULL THEN $2 ELSE cancel_reason END,
+                cancelled_at = COALESCE(
+                    cancelled_at,
+                    GREATEST($3, COALESCE(updated_at, created_at) + INTERVAL '1 microsecond')
+                )
+            WHERE id = $1
+            RETURNING {ALERT_COLUMNS}
+            "#
+        )))
+        .bind(id.0)
+        .bind(reason)
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| AppError::NotFound(format!("alert {}", id.0)))?
+        .record(now)
     }
 
     /// Records that an alert was published to a shard, with both the whole
@@ -576,30 +690,29 @@ impl AlertRepository {
         .await
     }
 
-    pub async fn get_alert(&self, id: AlertId) -> Result<Alert, AppError> {
-        let row = sqlx::query_as::<_, AlertRow>(
-            r#"SELECT id, center_lat, center_lon, radius_meters, severity, title, message, created_at
-               FROM alerts WHERE id = $1"#,
-        )
+    pub async fn get_alert(&self, id: AlertId) -> Result<AlertRecord, AppError> {
+        sqlx::query_as::<_, AlertRow>(sqlx::AssertSqlSafe(format!(
+            "SELECT {ALERT_COLUMNS} FROM alerts WHERE id = $1"
+        )))
         .bind(id.0)
         .fetch_optional(&self.pool)
         .await
         .map_err(db_err)?
-        .ok_or_else(|| AppError::NotFound(format!("alert {}", id.0)))?;
-        row.try_into()
+        .ok_or_else(|| AppError::NotFound(format!("alert {}", id.0)))?
+        .record(Utc::now())
     }
 
     /// Newest alerts first.
-    pub async fn recent_alerts(&self, limit: i64) -> Result<Vec<Alert>, AppError> {
-        let rows = sqlx::query_as::<_, AlertRow>(
-            r#"SELECT id, center_lat, center_lon, radius_meters, severity, title, message, created_at
-               FROM alerts ORDER BY created_at DESC LIMIT $1"#,
-        )
+    pub async fn recent_alerts(&self, limit: i64) -> Result<Vec<AlertRecord>, AppError> {
+        let rows = sqlx::query_as::<_, AlertRow>(sqlx::AssertSqlSafe(format!(
+            "SELECT {ALERT_COLUMNS} FROM alerts ORDER BY created_at DESC LIMIT $1"
+        )))
         .bind(limit)
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)?;
-        rows.into_iter().map(Alert::try_from).collect()
+        let now = Utc::now();
+        rows.into_iter().map(|row| row.record(now)).collect()
     }
 
     pub async fn list_deliveries(
@@ -658,22 +771,41 @@ struct AlertRow {
     title: String,
     message: String,
     created_at: DateTime<Utc>,
+    expires_at: Option<DateTime<Utc>>,
+    revision: i32,
+    updated_at: Option<DateTime<Utc>>,
+    cancelled_at: Option<DateTime<Utc>>,
+    cancel_reason: Option<String>,
 }
 
-impl TryFrom<AlertRow> for Alert {
-    type Error = AppError;
-
-    fn try_from(row: AlertRow) -> Result<Self, Self::Error> {
-        let severity = AlertSeverity::parse(&row.severity)
-            .ok_or_else(|| AppError::Database(format!("unknown severity '{}'", row.severity)))?;
-        Ok(Alert {
-            id: AlertId(row.id),
-            center: Location::new(row.center_lat, row.center_lon)?,
-            radius_meters: row.radius_meters,
+impl AlertRow {
+    fn record(self, now: DateTime<Utc>) -> Result<AlertRecord, AppError> {
+        let severity = AlertSeverity::parse(&self.severity)
+            .ok_or_else(|| AppError::Database(format!("unknown severity '{}'", self.severity)))?;
+        let alert = Alert {
+            id: AlertId(self.id),
+            center: Location::new(self.center_lat, self.center_lon)?,
+            radius_meters: self.radius_meters,
             severity,
-            title: row.title,
-            message: row.message,
-            created_at: row.created_at,
+            title: self.title,
+            message: self.message,
+            created_at: self.created_at,
+            expires_at: self.expires_at,
+            revision: self.revision.max(1) as u32,
+            updated_at: self.updated_at,
+        };
+        let status = if self.cancelled_at.is_some() {
+            AlertStatus::Cancelled
+        } else if alert.is_expired(now) {
+            AlertStatus::Expired
+        } else {
+            AlertStatus::Active
+        };
+        Ok(AlertRecord {
+            alert,
+            status,
+            cancelled_at: self.cancelled_at,
+            cancel_reason: self.cancel_reason,
         })
     }
 }

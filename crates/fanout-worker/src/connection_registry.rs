@@ -153,6 +153,27 @@ impl ConnectionRegistry {
         result
     }
 
+    /// Queues a text frame to every connection of `shard_prefix`, wherever
+    /// in the shard its device is. Like an alert, it is skipped for a
+    /// connection whose queue is full.
+    pub fn send_text_to_shard(&self, shard_prefix: &str, text: &str) -> BroadcastResult {
+        let mut result = BroadcastResult::default();
+        let Some(shard) = self.inner.by_shard.get(shard_prefix) else {
+            return result;
+        };
+        for entry in shard.iter() {
+            let message = Outbound::Control {
+                text: text.to_string(),
+                close: false,
+            };
+            match entry.value().sender.try_send(message) {
+                Ok(()) => result.delivered += 1,
+                Err(_) => result.dropped += 1,
+            }
+        }
+        result
+    }
+
     /// Records where a connected device now is. Returns whether the device is
     /// connected to this worker.
     pub fn update_location(&self, device_id: &Uuid, location: Location) -> bool {

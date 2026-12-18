@@ -73,3 +73,23 @@ async fn a_new_device_is_not_sent_alerts_for_other_places() {
     assert!(replay.alert_ids.is_empty(), "{:?}", replay.alert_ids);
     assert_eq!(replay.reported, 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replay_that_cannot_read_the_stream_is_tried_again() {
+    let stack = Stack::start().await;
+    let sent = stack.send_alert(CENTER.0, CENTER.1, 3000.0).await;
+    let missed = sent["alert_id"].as_str().expect("alert_id").to_owned();
+    let device = stack.register(CENTER.0, CENTER.1).await;
+
+    // NATS stops answering, and stays so for longer than the worker waits
+    // for one read (5 s). The device connects all the same.
+    stack.freeze_nats(true);
+    let mut socket = stack.connect(&device).await;
+    let early = socket.next_frame(Duration::from_secs(8)).await;
+    stack.freeze_nats(false);
+    assert!(early.is_none(), "nothing can be replayed yet: {early:?}");
+
+    // The same connection gets what it missed once NATS answers again.
+    let replay = socket.finish_replay_within(Duration::from_secs(30)).await;
+    assert_eq!(replay.alert_ids, vec![missed]);
+}

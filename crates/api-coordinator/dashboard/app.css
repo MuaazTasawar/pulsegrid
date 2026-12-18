@@ -101,3 +101,6 @@ button:disabled { opacity: 0.5; cursor: default; }
 #log .row:last-child { border-bottom: 0; }
 #log .name { font-weight: 600; }
 #log .numbers { color: var(--muted); }
+
+#log .state { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+#log .state button { width: auto; margin: 4px 0 0; padding: 3px 8px; }

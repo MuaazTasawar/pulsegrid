@@ -10,6 +10,8 @@ use crate::metrics::Metrics;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuditAction {
     AlertDispatch,
+    AlertUpdate,
+    AlertCancel,
     DeviceRevoke,
     DeviceDelete,
     /// A known operator was refused: an expired key, or a role too low.
@@ -23,8 +25,10 @@ pub enum AuditAction {
 }
 
 impl AuditAction {
-    pub const ALL: [AuditAction; 7] = [
+    pub const ALL: [AuditAction; 9] = [
         AuditAction::AlertDispatch,
+        AuditAction::AlertUpdate,
+        AuditAction::AlertCancel,
         AuditAction::DeviceRevoke,
         AuditAction::DeviceDelete,
         AuditAction::AccessDenied,
@@ -36,6 +40,8 @@ impl AuditAction {
     pub fn as_str(self) -> &'static str {
         match self {
             AuditAction::AlertDispatch => "alert.dispatch",
+            AuditAction::AlertUpdate => "alert.update",
+            AuditAction::AlertCancel => "alert.cancel",
             AuditAction::DeviceRevoke => "device.revoke",
             AuditAction::DeviceDelete => "device.delete",
             AuditAction::AccessDenied => "access.denied",

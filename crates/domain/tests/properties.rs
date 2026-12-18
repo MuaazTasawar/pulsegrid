@@ -216,6 +216,12 @@ proptest! {
             ServerMessage::Revoked,
             ServerMessage::LocationUpdated { lat, lon },
             ServerMessage::ReplayComplete { replayed },
+            ServerMessage::ShardMoved { shard_prefix: prefix.clone() },
+            ServerMessage::AlertCancelled {
+                alert_id: Uuid::from_u128(replayed as u128),
+                cancelled_at: chrono::Utc::now(),
+                reason: url.clone(),
+            },
         ] {
             let back: ServerMessage = serde_json::from_str(&message.to_json()).expect("parses");
             prop_assert_eq!(back, message);

@@ -4,6 +4,12 @@ What changed, grouped by milestone. There are no numbered releases: `main` is al
 
 ## Unreleased
 
+- **Phase 57, alert lifecycle:**
+  - `POST /alerts` takes `expires_in_seconds`. `PATCH /alerts/{id}` changes the severity, title, message or expiry, and `POST /alerts/{id}/cancel` calls an alert off, with an optional reason. Both need the dispatcher role and are in the audit trail.
+  - Connected devices get an update as the same alert with a higher `revision`, and a cancellation as an `alert_cancelled` message. A device that was away gets only what still applies: the newest revision, or the cancellation, and nothing that has expired.
+  - `GET /alerts` and `GET /alerts/{id}` show each alert's status. The dashboard offers an expiry when sending, and lists recent alerts with their status and a Cancel button.
+  - Migration 0006 only adds columns. An ordinary alert's JSON is unchanged ([ADR 0014](docs/adr/0014-alert-lifecycle-in-the-alert-stream.md)).
+- **Fix: a replay that failed once was never tried again.** When the worker could not read a device's missed alerts, for example while a NATS cluster elected a new leader, it gave up without telling the device, which stayed connected without them. It now tries again until it succeeds or the device disconnects. Reading fewer stored alerts than the stream announced also counts as a failure. This is the likely reason the NATS failover test failed once in CI, whose logs did not keep the cause.
 - **Phase 56, small fixes:**
   - A starting service waits for Postgres, Redis and NATS (`STARTUP_WAIT_SECS`, default 60 seconds in all) instead of exiting and being restarted with a growing back-off. Each try logs the cause. A refused login or an invalid URL still fails at once, and a stop request during the wait is honoured.
   - The nightly load run is centred on a shard border, so both workers get about half of the devices; before, one worker got all of them. The summary lists the devices per worker.

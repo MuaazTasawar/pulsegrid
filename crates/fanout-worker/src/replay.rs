@@ -10,14 +10,24 @@
 //! arrive both live and by replay, so clients must de-duplicate by `id`.
 //! The overlap is deliberate: with clocks that disagree, a duplicate is
 //! acceptable and a lost alert is not.
+//!
+//! Only what still applies is sent: the newest revision of an alert that was
+//! updated, nothing of one that expired, and for one that was cancelled the
+//! cancellation itself, because the device may have received the alert
+//! before it went away.
+//!
+//! A read that fails (Redis or NATS is failing over) is tried again for as
+//! long as the device stays connected. Giving up would leave a connection
+//! that looks healthy while the alerts the device missed are never sent.
 
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use domain::device::Location;
-use domain::{Alert, ServerMessage};
+use domain::{Alert, AlertEvent, AlertId, AppError, ServerMessage};
 use infra::metrics::{Counter, Histogram, Registry, LAG_BUCKETS_SECONDS};
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -33,6 +43,11 @@ pub const ACK_MIN_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_STREAM_READ: usize = 500;
 /// How long the replay task waits for room in a device's queue.
 const SEND_WAIT: Duration = Duration::from_secs(10);
+/// The longest one read of the cursor or the stream may take.
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// The pause after the first failed read; it doubles up to the maximum.
+const FIRST_RETRY_PAUSE: Duration = Duration::from_millis(250);
+const MAX_RETRY_PAUSE: Duration = Duration::from_secs(15);
 
 /// A device with no cursor (new, or one that never acknowledges) is sent the
 /// alerts of the last five minutes.
@@ -81,7 +96,7 @@ impl ReplayMetrics {
             ),
             replay_failures: registry.counter(
                 "pulsegrid_worker_replay_failures_total",
-                "Reconnect replays that could not complete.",
+                "Failed attempts at a reconnect replay. Reads are tried again while the device stays connected.",
             ),
             acks: registry.counter(
                 "pulsegrid_worker_acks_total",
@@ -166,25 +181,120 @@ impl AckBatcher {
     }
 }
 
-/// Chooses what to send from the stored alerts (oldest first): only alerts
-/// whose circle contains the device and that were not created long after the
-/// connection was made (those arrive live). If more than `limit` remain, the
-/// newest `limit` are kept. Returns the serialized alerts, oldest first.
+/// Chooses what to send from the stored events (oldest first).
+///
+/// Of the alerts: the newest revision of each, if its circle contains the
+/// device, it was not cancelled or expired by `now`, and it was not created
+/// long after the connection was made (those arrive live). If more than
+/// `limit` remain, the newest `limit` are kept. Cancellations are always
+/// sent, and do not count towards the limit.
 pub fn plan_replay(
-    alerts: Vec<Alert>,
+    events: Vec<AlertEvent>,
     location: &Location,
     connected_at: DateTime<Utc>,
+    now: DateTime<Utc>,
     limit: usize,
-) -> Vec<Bytes> {
+) -> Vec<Outbound> {
     let upper = connected_at + replay_overlap();
-    let mut payloads: Vec<Bytes> = alerts
-        .into_iter()
-        .filter(|alert| alert.created_at < upper && alert.contains(location))
-        .filter_map(|alert| serde_json::to_vec(&alert).ok().map(Bytes::from))
-        .collect();
-    let skip = payloads.len().saturating_sub(limit);
-    payloads.drain(..skip);
-    payloads
+    let mut cancelled: HashSet<Uuid> = HashSet::new();
+    let mut newest: HashMap<AlertId, u32> = HashMap::new();
+    for event in &events {
+        match event {
+            AlertEvent::Alert(alert) => {
+                let revision = newest.entry(alert.id).or_default();
+                *revision = alert.revision.max(*revision);
+            }
+            AlertEvent::Cancelled { alert_id, .. } => {
+                cancelled.insert(*alert_id);
+            }
+        }
+    }
+    let mut applies = |alert: &Alert| {
+        alert.created_at < upper
+            && alert.contains(location)
+            && !alert.is_expired(now)
+            && !cancelled.contains(&alert.id.0)
+            // Taken out, so that a revision stored twice is sent once.
+            && newest.get(&alert.id) == Some(&alert.revision)
+            && newest.remove(&alert.id).is_some()
+    };
+
+    let mut alerts = 0usize;
+    let mut plan: Vec<Outbound> = Vec::new();
+    for event in events {
+        match event {
+            AlertEvent::Alert(alert) => {
+                if applies(&alert) {
+                    if let Ok(json) = serde_json::to_vec(&alert) {
+                        plan.push(Outbound::Alert(json.into()));
+                        alerts += 1;
+                    }
+                }
+            }
+            AlertEvent::Cancelled {
+                alert_id,
+                cancelled_at,
+                reason,
+            } => plan.push(Outbound::Control {
+                text: ServerMessage::AlertCancelled {
+                    alert_id,
+                    cancelled_at,
+                    reason,
+                }
+                .to_json(),
+                close: false,
+            }),
+        }
+    }
+    let mut skip = alerts.saturating_sub(limit);
+    plan.retain(|outbound| {
+        let dropped = skip > 0 && matches!(outbound, Outbound::Alert(_));
+        if dropped {
+            skip -= 1;
+        }
+        !dropped
+    });
+    plan
+}
+
+/// The pause before attempt `attempt + 1` (the first attempt is 1): doubling,
+/// and spread by the device's id, so that devices that failed together do
+/// not all try again at the same moment.
+fn retry_pause(attempt: u32, device_id: Uuid) -> Duration {
+    let full = FIRST_RETRY_PAUSE
+        .saturating_mul(1 << attempt.saturating_sub(1).min(16))
+        .min(MAX_RETRY_PAUSE);
+    full.mul_f64(0.5 + (device_id.as_u128() % 1000) as f64 / 2000.0)
+}
+
+/// Runs `read` until it succeeds. None if the connection went away first.
+async fn read_until_ok<T, F, Fut>(
+    failures: &Counter,
+    device_id: Uuid,
+    what: &'static str,
+    sender: &mpsc::Sender<Outbound>,
+    mut read: F,
+) -> Option<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, AppError>>,
+{
+    let mut attempt = 0u32;
+    loop {
+        attempt = attempt.saturating_add(1);
+        let error = match tokio::time::timeout(READ_TIMEOUT, read()).await {
+            Ok(Ok(value)) => return Some(value),
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => format!("no answer within {} s", READ_TIMEOUT.as_secs()),
+        };
+        failures.inc();
+        let pause = retry_pause(attempt, device_id);
+        tracing::warn!(%device_id, what, attempt, %error, retry_in = ?pause, "replay read failed");
+        tokio::select! {
+            _ = sender.closed() => return None,
+            _ = tokio::time::sleep(pause) => {}
+        }
+    }
 }
 
 /// Replays the alerts a device missed and tells it when that is done. Runs as
@@ -198,42 +308,33 @@ pub async fn run_replay(
     sender: mpsc::Sender<Outbound>,
 ) {
     let started = Instant::now();
-    let since = match state.ack_cursors.get(device_id).await {
-        Ok(Some(cursor)) => cursor,
-        Ok(None) => connected_at - no_cursor_window(),
-        Err(e) => {
-            state.replay_metrics.replay_failures.inc();
-            tracing::warn!(%device_id, error = ?e, "could not read the replay cursor");
-            return;
-        }
-    };
+    let failures = &state.replay_metrics.replay_failures;
+    let cursor = read_until_ok(failures, device_id, "cursor", &sender, || {
+        state.ack_cursors.get(device_id)
+    });
+    let Some(cursor) = cursor.await else { return };
+    // Read once and kept: an alert that arrives live and is acknowledged
+    // while the stream is being retried moves the stored cursor past the
+    // ones still missing.
+    let since = cursor.unwrap_or_else(|| connected_at - no_cursor_window());
 
-    let stored = match infra::nats::replay_alerts(
-        &state.nats,
-        &shard_prefix,
-        since,
-        MAX_STREAM_READ,
-    )
-    .await
-    {
-        Ok(alerts) => alerts,
-        Err(e) => {
-            state.replay_metrics.replay_failures.inc();
-            tracing::warn!(%device_id, error = ?e, "could not read stored alerts for replay");
-            return;
-        }
-    };
+    let stored = read_until_ok(failures, device_id, "stored alerts", &sender, || {
+        infra::nats::replay_alerts(&state.nats, &shard_prefix, since, MAX_STREAM_READ)
+    });
+    let Some(stored) = stored.await else { return };
 
-    let payloads = plan_replay(
+    let plan = plan_replay(
         stored,
         &location,
         connected_at,
+        Utc::now(),
         state.config.replay_max_alerts,
     );
     let mut replayed = 0usize;
-    for payload in payloads {
-        match tokio::time::timeout(SEND_WAIT, sender.send(Outbound::Alert(payload))).await {
-            Ok(Ok(())) => replayed += 1,
+    for outbound in plan {
+        let is_alert = matches!(outbound, Outbound::Alert(_));
+        match tokio::time::timeout(SEND_WAIT, sender.send(outbound)).await {
+            Ok(Ok(())) => replayed += usize::from(is_alert),
             // the connection is gone, or the device is not reading
             _ => {
                 state.replay_metrics.replay_failures.inc();
@@ -264,6 +365,7 @@ pub async fn run_replay(
 mod tests {
     use super::*;
     use crate::connection_registry::ConnectionRegistry;
+    use bytes::Bytes;
     use domain::AlertSeverity;
 
     fn loc(lat: f64, lon: f64) -> Location {
@@ -283,17 +385,137 @@ mod tests {
         alert
     }
 
-    fn titles(payloads: &[Bytes]) -> Vec<String> {
-        payloads
-            .iter()
-            .map(|p| serde_json::from_slice::<Alert>(p).unwrap().title)
+    /// The title of each alert and the word "cancelled" for a cancellation.
+    fn titles(plan: &[Outbound]) -> Vec<String> {
+        plan.iter()
+            .map(|outbound| match outbound {
+                Outbound::Alert(p) => serde_json::from_slice::<Alert>(p).unwrap().title,
+                Outbound::Control { text, close: false } if text.contains("alert_cancelled") => {
+                    "cancelled".into()
+                }
+                other => panic!("unexpected {other:?}"),
+            })
             .collect()
+    }
+
+    /// Plans for a device at the usual place that connected now.
+    fn plan(alerts: Vec<Alert>, connected_at: DateTime<Utc>, limit: usize) -> Vec<Outbound> {
+        plan_replay(
+            alerts.into_iter().map(AlertEvent::Alert).collect(),
+            &loc(24.8607, 67.0011),
+            connected_at,
+            connected_at,
+            limit,
+        )
+    }
+
+    fn revise(alert: &Alert, revision: u32, title: &str) -> Alert {
+        Alert {
+            title: title.into(),
+            revision,
+            updated_at: Some(alert.created_at + ChronoDuration::seconds(revision as i64)),
+            ..alert.clone()
+        }
+    }
+
+    fn cancel(alert: &Alert) -> AlertEvent {
+        AlertEvent::Cancelled {
+            alert_id: alert.id.0,
+            cancelled_at: alert.created_at + ChronoDuration::seconds(30),
+            reason: None,
+        }
+    }
+
+    #[test]
+    fn only_the_newest_revision_is_replayed_and_only_once() {
+        let now = Utc::now();
+        let a = alert_at(24.8607, 67.0011, now - ChronoDuration::minutes(3), "a1");
+        let b = alert_at(24.8607, 67.0011, now - ChronoDuration::minutes(2), "b1");
+        let (a2, a3) = (revise(&a, 2, "a2"), revise(&a, 3, "a3"));
+        // Revisions can be stored out of order, and one can be stored twice.
+        let stored = vec![a, a3.clone(), a2, b, a3];
+        assert_eq!(titles(&plan(stored, now, 50)), ["a3", "b1"]);
+    }
+
+    #[test]
+    fn expired_alerts_are_not_replayed_unless_an_update_extended_them() {
+        let now = Utc::now();
+        let make = |title: &str, secs: i64| {
+            alert_at(24.8607, 67.0011, now - ChronoDuration::minutes(3), title)
+                .expiring_in(secs)
+                .unwrap()
+        };
+        let extended = make("short", 60);
+        let mut longer = revise(&extended, 2, "extended");
+        longer.expires_at = Some(now + ChronoDuration::minutes(5));
+        let stored = vec![make("over", 179), make("on", 181), extended, longer];
+        assert_eq!(titles(&plan(stored, now, 50)), ["on", "extended"]);
+    }
+
+    #[test]
+    fn a_cancelled_alert_is_replaced_by_its_cancellation() {
+        let now = Utc::now();
+        let at = now - ChronoDuration::minutes(3);
+        let a = alert_at(24.8607, 67.0011, at, "a");
+        let b = alert_at(24.8607, 67.0011, at, "b");
+        let seen_before = alert_at(24.8607, 67.0011, at, "seen before going offline");
+        let events = vec![
+            AlertEvent::Alert(a.clone()),
+            cancel(&a),
+            // An update that crossed the cancellation changes nothing.
+            AlertEvent::Alert(revise(&a, 2, "late")),
+            cancel(&seen_before),
+            AlertEvent::Alert(b),
+        ];
+        let plan = plan_replay(events, &loc(24.8607, 67.0011), now, now, 1);
+        // The limit is about alerts, not cancellations.
+        assert_eq!(titles(&plan), ["cancelled", "cancelled", "b"]);
+    }
+
+    #[test]
+    fn retries_slow_down_and_are_spread_out() {
+        let full = |attempt| retry_pause(attempt, Uuid::from_u128(999));
+        let half = |attempt| retry_pause(attempt, Uuid::from_u128(1000));
+        assert_eq!(half(1), FIRST_RETRY_PAUSE / 2);
+        assert_eq!(half(3), FIRST_RETRY_PAUSE * 2);
+        for attempt in [1, 2, 3, 10, 40, u32::MAX] {
+            assert!(full(attempt) > half(attempt));
+            assert!(full(attempt) <= MAX_RETRY_PAUSE);
+        }
+        assert_eq!(half(u32::MAX), MAX_RETRY_PAUSE / 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_read_is_tried_again_until_the_connection_ends() {
+        let failures = Counter::default();
+        let (sender, receiver) = mpsc::channel(1);
+        let mut calls = 0;
+        let value = read_until_ok(&failures, Uuid::nil(), "test", &sender, || {
+            calls += 1;
+            let call = calls;
+            async move {
+                match call {
+                    1 => Err(AppError::Messaging("no leader".into())),
+                    2 => std::future::pending().await, // never answers
+                    n => Ok(n),
+                }
+            }
+        })
+        .await;
+        assert_eq!(value, Some(3));
+        assert_eq!(failures.get(), 2);
+
+        drop(receiver);
+        let gone: Option<()> = read_until_ok(&failures, Uuid::nil(), "test", &sender, || async {
+            Err(AppError::Messaging("still down".into()))
+        })
+        .await;
+        assert_eq!(gone, None);
     }
 
     #[test]
     fn replay_keeps_alerts_inside_the_circle_and_not_from_the_future() {
         let connected_at = Utc::now();
-        let device = loc(24.8607, 67.0011);
         let alerts = vec![
             alert_at(
                 24.8607,
@@ -323,8 +545,10 @@ mod tests {
             ),
         ];
 
-        let payloads = plan_replay(alerts, &device, connected_at, 50);
-        assert_eq!(titles(&payloads), ["inside-old", "inside-overlap"]);
+        assert_eq!(
+            titles(&plan(alerts, connected_at, 50)),
+            ["inside-old", "inside-overlap"]
+        );
     }
 
     #[test]
@@ -341,9 +565,8 @@ mod tests {
             })
             .collect();
 
-        let payloads = plan_replay(alerts, &loc(24.8607, 67.0011), connected_at, 2);
         assert_eq!(
-            titles(&payloads),
+            titles(&plan(alerts, connected_at, 2)),
             ["a3", "a4"],
             "the newest two, oldest first"
         );
@@ -359,8 +582,8 @@ mod tests {
             "x",
         );
         let expected = serde_json::to_vec(&alert).unwrap();
-        let payloads = plan_replay(vec![alert], &loc(24.8607, 67.0011), connected_at, 10);
-        assert_eq!(payloads, [Bytes::from(expected)]);
+        let sent = plan(vec![alert], connected_at, 10);
+        assert_eq!(sent, [Outbound::Alert(Bytes::from(expected))]);
     }
 
     fn t(secs: i64) -> DateTime<Utc> {

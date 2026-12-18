@@ -98,7 +98,8 @@ async fn the_nats_server_leading_the_alert_stream_dies() {
     // them, though one was stored by the server that died.
     let newcomer = stack.register(CENTER.0, CENTER.1).await;
     let mut fresh = stack.connect(&newcomer).await;
-    let replay = fresh.finish_replay().await;
+    // Reading the stream can fail at first too; the worker tries again.
+    let replay = fresh.finish_replay_within(FAILOVER).await;
     for id in [&before, &after] {
         assert!(
             replay.alert_ids.contains(id),

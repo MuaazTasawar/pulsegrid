@@ -7,6 +7,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::alert::Alert;
+
 /// Name of the JetStream stream that durably stores published alerts.
 pub const ALERT_STREAM_NAME: &str = "ALERTS";
 /// Prefix of the per-shard alert subjects: `alerts.geo.<shard_prefix>`.
@@ -61,6 +63,60 @@ pub enum ServerMessage {
     /// ticket, which names the new worker, and reconnect. Missed alerts are
     /// replayed as after any reconnect.
     ShardMoved { shard_prefix: String },
+    /// An operator called an alert off. Sent to every device connected in
+    /// the alert's shards, also those outside its circle: one of them may
+    /// have received the alert and moved since. A device that does not know
+    /// the alert ignores it.
+    AlertCancelled {
+        alert_id: Uuid,
+        cancelled_at: DateTime<Utc>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+}
+
+/// What the alert subjects (`alerts.geo.<shard>`) and the stream behind them
+/// carry: an alert, or the news that one was cancelled. Cancellations go the
+/// same way as alerts so that they are stored, and a device that was away
+/// hears of them too.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AlertEvent {
+    /// A new alert, or a new revision of one.
+    Alert(Alert),
+    Cancelled {
+        alert_id: Uuid,
+        cancelled_at: DateTime<Utc>,
+        reason: Option<String>,
+    },
+}
+
+impl AlertEvent {
+    pub fn parse(payload: &[u8]) -> Result<Self, serde_json::Error> {
+        let not_an_alert = match serde_json::from_slice::<Alert>(payload) {
+            Ok(alert) => return Ok(Self::Alert(alert)),
+            Err(e) => e,
+        };
+        match serde_json::from_slice(payload) {
+            Ok(ServerMessage::AlertCancelled {
+                alert_id,
+                cancelled_at,
+                reason,
+            }) => Ok(Self::Cancelled {
+                alert_id,
+                cancelled_at,
+                reason,
+            }),
+            _ => Err(not_an_alert),
+        }
+    }
+
+    /// When it happened, compared with a device's replay cursor.
+    pub fn at(&self) -> DateTime<Utc> {
+        match self {
+            Self::Alert(alert) => alert.revised_at(),
+            Self::Cancelled { cancelled_at, .. } => *cancelled_at,
+        }
+    }
 }
 
 impl ServerMessage {
@@ -73,12 +129,24 @@ impl ServerMessage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMessage {
-    /// Acknowledges an alert. Echo the alert's `id` and `created_at`; the
-    /// worker stores `created_at` as the device's replay cursor.
+    /// Acknowledges an alert. Echo the alert's `id` and, as `created_at`,
+    /// its `updated_at` if it has one and its `created_at` if not (for a
+    /// cancellation, its `cancelled_at`); the worker stores that time as the
+    /// device's replay cursor.
     Ack {
         alert_id: Uuid,
         created_at: DateTime<Utc>,
     },
+}
+
+/// What a delivery report is about.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryKind {
+    #[default]
+    Alert,
+    Update,
+    Cancellation,
 }
 
 /// What a worker reports after fanning one alert out to one shard.
@@ -86,6 +154,9 @@ pub enum ClientMessage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DeliveryTelemetry {
     pub alert_id: Uuid,
+    /// Absent in the reports of older workers, which only know alerts.
+    #[serde(default)]
+    pub kind: DeliveryKind,
     pub shard_prefix: String,
     /// Sockets the alert was queued to.
     pub delivered: usize,
@@ -140,6 +211,55 @@ mod tests {
         assert_eq!(v["lat"], 24.9);
         let back: ServerMessage = serde_json::from_str(&m.to_json()).unwrap();
         assert_eq!(back, m);
+    }
+
+    #[test]
+    fn alert_events_tell_alerts_from_cancellations() {
+        let alert = Alert::new(
+            crate::device::Location::new(24.8607, 67.0011).unwrap(),
+            100.0,
+            crate::alert::AlertSeverity::Info,
+            "t".into(),
+            "m".into(),
+        )
+        .unwrap();
+        let bytes = serde_json::to_vec(&alert).unwrap();
+        let event = AlertEvent::parse(&bytes).unwrap();
+        assert_eq!(event.at(), alert.created_at);
+        assert_eq!(event, AlertEvent::Alert(alert.clone()));
+
+        let at = alert.created_at + chrono::Duration::seconds(9);
+        for reason in [None, Some("false alarm".to_string())] {
+            let message = ServerMessage::AlertCancelled {
+                alert_id: alert.id.0,
+                cancelled_at: at,
+                reason: reason.clone(),
+            };
+            let event = AlertEvent::parse(message.to_json().as_bytes()).unwrap();
+            assert_eq!(event.at(), at);
+            assert_eq!(
+                event,
+                AlertEvent::Cancelled {
+                    alert_id: alert.id.0,
+                    cancelled_at: at,
+                    reason
+                }
+            );
+        }
+
+        // Control messages for one device have no business here.
+        for bad in [r#"{"type":"revoked"}"#, "{}", "not json", ""] {
+            assert!(AlertEvent::parse(bad.as_bytes()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_report_without_a_kind_is_about_an_alert() {
+        let old = r#"{"alert_id":"29be0c7d-3a52-4b0e-9d1e-7f1f0c6b9a11","shard_prefix":"tkrt",
+            "delivered":1,"dropped":0,"filtered_out":0,"broadcast_duration_us":5,
+            "worker_id":"w","at":"2026-10-21T10:15:30Z"}"#;
+        let report: DeliveryTelemetry = serde_json::from_str(old).unwrap();
+        assert_eq!(report.kind, DeliveryKind::Alert);
     }
 
     #[test]

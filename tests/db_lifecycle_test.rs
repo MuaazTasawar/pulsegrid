@@ -252,7 +252,7 @@ async fn alert_audit_trail_is_idempotent_and_retention_cascades() {
     alerts.insert_alert(&recent).await.unwrap();
 
     // Round trip through Postgres (timestamptz keeps microseconds).
-    let fetched = alerts.get_alert(recent.id).await.unwrap();
+    let fetched = alerts.get_alert(recent.id).await.unwrap().alert;
     assert_eq!(fetched.id, recent.id);
     assert_eq!(fetched.severity, AlertSeverity::Warning);
     assert_eq!(fetched.title, "Test alert");
@@ -271,8 +271,8 @@ async fn alert_audit_trail_is_idempotent_and_retention_cascades() {
     // Newest first.
     let listed = alerts.recent_alerts(10).await.unwrap();
     assert_eq!(listed.len(), 2);
-    assert_eq!(listed[0].id, recent.id);
-    assert_eq!(listed[1].id, old.id);
+    assert_eq!(listed[0].alert.id, recent.id);
+    assert_eq!(listed[1].alert.id, old.id);
 
     // The second write for the same (alert, shard) is ignored.
     let first = ShardCounts {

@@ -32,12 +32,14 @@ const els = {
   severity: $('severity'),
   title: $('title'),
   message: $('message'),
+  expires: $('expires'),
   send: $('send'),
   result: $('result'),
   showDevices: $('show-devices'),
   clearDevices: $('clear-devices'),
   devicesNote: $('devices-note'),
   log: $('log'),
+  logNote: $('log-note'),
 };
 
 // ---------------------------------------------------------------- the map
@@ -144,12 +146,14 @@ function ripple(alert) {
 // ----------------------------------------------------------------- alerts
 
 const alerts = new Map(); // alert_id -> record, oldest first
+let maySend = false; // whether this key or session may send and cancel
 
 function alertRecord(id) {
   let record = alerts.get(id);
   if (!record) {
     record = {
       id, title: null, center: null, radius: 0, rippled: false,
+      status: 'active', expiresAt: null, cancelling: false,
       delivered: 0, dropped: 0, filteredOut: 0, shards: new Set(), maxUs: 0,
     };
     alerts.set(id, record);
@@ -167,14 +171,75 @@ function maybeRipple(record) {
 
 function onDelivery(t) {
   const record = alertRecord(t.alert_id);
+  flashShard(t);
+  if (t.kind === 'cancellation') record.status = 'cancelled';
+  if (t.kind && t.kind !== 'alert') {
+    // Not a delivery of the alert itself: its numbers stay as they are.
+    renderLog();
+    return;
+  }
   record.delivered += t.delivered;
   record.dropped += t.dropped;
   record.filteredOut += t.filtered_out;
   record.shards.add(t.shard_prefix);
   record.maxUs = Math.max(record.maxUs, t.broadcast_duration_us);
-  flashShard(t);
   maybeRipple(record);
   renderLog();
+}
+
+function statusOf(record) {
+  if (record.status !== 'active') return record.status;
+  if (!record.expiresAt) return 'active';
+  return record.expiresAt <= Date.now()
+    ? 'expired'
+    : 'active until ' + new Date(record.expiresAt).toLocaleString();
+}
+
+// Fills in what the stream does not say: titles, and what became of alerts
+// sent before this page was opened.
+async function loadRecent() {
+  try {
+    const response = await fetch('/alerts?limit=' + MAX_ALERTS_SHOWN, { headers: authHeaders() });
+    if (!response.ok) return;
+    for (const alert of (await response.json()).reverse()) {
+      const record = alertRecord(alert.id);
+      record.title = alert.title;
+      if (record.status !== 'cancelled') record.status = alert.status;
+      record.expiresAt = alert.expires_at ? Date.parse(alert.expires_at) : null;
+    }
+    renderLog();
+  } catch (_) {
+    // Only a convenience; the stream still works.
+  }
+}
+
+async function cancelAlert(record) {
+  const name = record.title || 'alert ' + record.id.slice(0, 8);
+  if (!window.confirm('Cancel "' + name + '"? Devices that received it are told, and this cannot be undone.')) return;
+  record.cancelling = true;
+  renderLog();
+  try {
+    const response = await fetch('/alerts/' + encodeURIComponent(record.id) + '/cancel', {
+      method: 'POST',
+      headers: authHeaders({ 'X-PulseGrid-CSRF': '1' }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (response.ok) record.status = 'cancelled';
+    if (response.status === 207) {
+      record.status = 'active'; // keep the button: repeating it is safe
+      els.logNote.textContent = 'Cancelled, but these shards were not told: ' +
+        data.failed_shards.join(', ') + '. Cancel again to retry.';
+    } else if (response.ok) {
+      els.logNote.textContent = 'Cancelled "' + name + '".';
+    } else {
+      els.logNote.textContent = 'Refused (HTTP ' + response.status + '): ' + (data.error || 'no details');
+    }
+  } catch (error) {
+    els.logNote.textContent = 'Could not cancel: ' + error.message;
+  } finally {
+    record.cancelling = false;
+    renderLog();
+  }
 }
 
 function renderLog() {
@@ -189,11 +254,27 @@ function renderLog() {
 
     const numbers = document.createElement('div');
     numbers.className = 'numbers';
-    numbers.textContent =
-      'delivered ' + record.delivered + ', dropped ' + record.dropped +
+    numbers.textContent = record.shards.size === 0
+      ? 'no deliveries seen by this page'
+      : 'delivered ' + record.delivered + ', dropped ' + record.dropped +
       ', shards ' + record.shards.size + ', slowest fan-out ' + record.maxUs + ' \u00b5s';
 
-    row.append(name, numbers);
+    const status = statusOf(record);
+    const state = document.createElement('div');
+    state.className = 'state';
+    const label = document.createElement('span');
+    label.textContent = status;
+    state.append(label);
+    if (maySend && status.startsWith('active')) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = record.cancelling ? 'Cancelling\u2026' : 'Cancel alert';
+      button.disabled = record.cancelling;
+      button.addEventListener('click', () => cancelAlert(record));
+      state.append(button);
+    }
+
+    row.append(name, numbers, state);
     els.log.append(row);
   }
 }
@@ -210,6 +291,7 @@ async function sendAlert() {
     title: els.title.value.trim() || 'Dashboard test',
     message: els.message.value.trim() || 'Sent from the dashboard',
   };
+  if (els.expires.value) body.expires_in_seconds = Number(els.expires.value);
 
   els.send.disabled = true;
   els.result.textContent = 'Sending\u2026';
@@ -228,6 +310,7 @@ async function sendAlert() {
     record.title = body.title;
     record.center = L.latLng(body.lat, body.lon);
     record.radius = body.radius_meters;
+    if (body.expires_in_seconds) record.expiresAt = Date.now() + body.expires_in_seconds * 1000;
     maybeRipple(record);
     renderLog();
     els.result.textContent = response.status === 207
@@ -331,6 +414,7 @@ async function showIdentity() {
   els.identity.textContent = '';
   els.sendNote.hidden = true;
   els.send.disabled = false;
+  maySend = false;
   try {
     const response = await fetch('/dashboard/whoami', { headers: authHeaders() });
     if (!response.ok) return false;
@@ -340,10 +424,12 @@ async function showIdentity() {
       text += (signedIn ? '; session ends ' : '; key expires ') + new Date(me.expires_at).toLocaleString();
     }
     els.identity.textContent = text + '.';
-    if (me.role === 'viewer') {
+    maySend = me.role !== 'viewer';
+    if (!maySend) {
       els.sendNote.hidden = false;
       els.send.disabled = true;
     }
+    loadRecent();
     return true;
   } catch (_) {
     // The stream reports connection problems; nothing to add here.
@@ -422,6 +508,8 @@ async function signOut() {
   els.signOut.hidden = true;
   els.signIn.hidden = false;
   els.identity.textContent = '';
+  maySend = false;
+  renderLog();
   setStatus('signed out');
 }
 els.signOut.addEventListener('click', signOut);

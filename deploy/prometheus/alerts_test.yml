@@ -349,7 +349,7 @@ tests:
               instance: "fanout-worker:8081"
             exp_annotations:
               summary: "Reconnect replays are failing"
-              description: "3 replays for reconnecting devices could not complete in the last 15 minutes. Devices may be missing alerts sent while they were offline."
+              description: "3 attempts to replay missed alerts failed in the last 15 minutes. They are tried again while the devices stay connected; until one succeeds, those devices are missing alerts sent while they were offline. Check NATS and Redis."
 
   - name: a slow fan-out is reported
     interval: 1m

@@ -60,7 +60,10 @@ pub fn handle_control(registry: &ConnectionRegistry, subject: &str, payload: &[u
             }
         }
         // Produced by workers for devices, never meant to arrive here.
-        ServerMessage::ReplayComplete { .. } | ServerMessage::ShardMoved { .. } => Handled::Ignored,
+        // Cancellations go to whole shards, with the alerts.
+        ServerMessage::ReplayComplete { .. }
+        | ServerMessage::ShardMoved { .. }
+        | ServerMessage::AlertCancelled { .. } => Handled::Ignored,
     }
 }
 

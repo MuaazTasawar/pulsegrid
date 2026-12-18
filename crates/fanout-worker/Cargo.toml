@@ -26,5 +26,6 @@ domain = { path = "../domain" }
 infra = { path = "../infra" }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 proptest.workspace = true
 tower = { version = "0.5", features = ["util"] }

@@ -1,11 +1,14 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use domain::device::Location;
-use domain::{Alert, AlertId, AlertSeverity, AppError};
+use chrono::Utc;
+use domain::{Alert, AlertId, AppError, ServerMessage};
 use futures_util::future::BoxFuture;
 use futures_util::stream::{self, StreamExt};
-use infra::db::{AlertRepository, DeliveryRecord, DeviceRepository, ShardCounts};
+use infra::db::{
+    AlertChanges, AlertRecord, AlertRepository, AlertStatus, DeliveryRecord, DeviceRepository,
+    ShardCounts,
+};
 use infra::redis::AlertStats;
 use infra::AlertStatsStore;
 use serde::Serialize;
@@ -130,10 +133,29 @@ pub fn summarize(
     }
 }
 
+/// What an update or a cancellation did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LifecycleResult {
+    pub alert_id: String,
+    pub status: AlertStatus,
+    pub revision: u32,
+    pub shards_targeted: usize,
+    pub shards_published: usize,
+    /// Shards that could NOT be told. When this is not empty the API answers
+    /// 207; send the same request again to reach them.
+    pub failed_shards: Vec<String>,
+}
+
+impl LifecycleResult {
+    pub fn is_partial(&self) -> bool {
+        !self.failed_shards.is_empty()
+    }
+}
+
 /// An alert with its audit trail and the live delivery numbers.
 #[derive(Debug, Serialize)]
 pub struct AlertDetails {
-    pub alert: Alert,
+    pub alert: AlertRecord,
     pub deliveries: Vec<DeliveryRecord>,
     /// What the fanout workers actually pushed to live sockets. None until a
     /// worker has reported (or if the report expired).
@@ -166,18 +188,93 @@ impl AlertDispatchService {
         }
     }
 
-    pub async fn dispatch(
+    /// Publishes to every shard and sorts them by outcome, logging and
+    /// counting the failures.
+    async fn publish(&self, prefixes: &[String], payload: &[u8]) -> (Vec<String>, Vec<String>) {
+        let outcomes = publish_to_shards(self.publisher.as_ref(), prefixes, payload).await;
+        let mut published = Vec::new();
+        let mut failed = Vec::new();
+        for (prefix, outcome) in outcomes {
+            match outcome {
+                Ok(()) => published.push(prefix),
+                Err(e) => {
+                    tracing::error!(
+                        shard = %prefix,
+                        error = ?e,
+                        "failed to publish to shard: devices there will NOT receive it"
+                    );
+                    self.metrics.alert_shard_failures.inc(&prefix);
+                    failed.push(prefix);
+                }
+            }
+        }
+        failed.sort();
+        self.metrics
+            .alert_shards_published
+            .add(published.len() as u64);
+        if !failed.is_empty() {
+            self.metrics.alerts_partial.inc();
+        }
+        (published, failed)
+    }
+
+    /// Publishes news about an alert to the shards the alert itself went to
+    /// (its area never changes, so they are the same).
+    async fn publish_change(
         &self,
-        lat: f64,
-        lon: f64,
-        radius_meters: f64,
-        severity: AlertSeverity,
-        title: String,
-        message: String,
-    ) -> Result<DispatchResult, AppError> {
+        record: &AlertRecord,
+        payload: &[u8],
+    ) -> Result<LifecycleResult, AppError> {
+        let prefixes = record.alert.target_shard_prefixes()?;
+        let (published, failed_shards) = self.publish(&prefixes, payload).await;
+        Ok(LifecycleResult {
+            alert_id: record.alert.id.0.to_string(),
+            status: record.status,
+            revision: record.alert.revision,
+            shards_targeted: prefixes.len(),
+            shards_published: published.len(),
+            failed_shards,
+        })
+    }
+
+    /// Changes an alert that still applies and sends the new revision to the
+    /// devices inside its circle.
+    pub async fn update(
+        &self,
+        id: AlertId,
+        changes: AlertChanges,
+    ) -> Result<LifecycleResult, AppError> {
+        let record = self.alerts.update_alert(id, &changes, Utc::now()).await?;
+        let payload =
+            serde_json::to_vec(&record.alert).map_err(|e| AppError::Internal(e.into()))?;
+        let result = self.publish_change(&record, &payload).await?;
+        self.metrics.alerts_updated.inc();
+        Ok(result)
+    }
+
+    /// Cancels an alert and tells the devices in its shards.
+    pub async fn cancel(
+        &self,
+        id: AlertId,
+        reason: Option<&str>,
+    ) -> Result<LifecycleResult, AppError> {
+        let now = Utc::now();
+        let record = self.alerts.cancel_alert(id, reason, now).await?;
+        let message = ServerMessage::AlertCancelled {
+            alert_id: id.0,
+            cancelled_at: record.cancelled_at.unwrap_or(now),
+            reason: record.cancel_reason.clone(),
+        };
+        let result = self
+            .publish_change(&record, message.to_json().as_bytes())
+            .await?;
+        self.metrics.alerts_cancelled.inc();
+        Ok(result)
+    }
+
+    /// Saves a new alert and publishes it to every shard its circle touches.
+    pub async fn dispatch(&self, alert: Alert) -> Result<DispatchResult, AppError> {
         let started = Instant::now();
-        let center = Location::new(lat, lon)?;
-        let alert = Alert::new(center, radius_meters, severity, title, message)?;
 
         // Resolve the shards before saving anything, so a request that cannot
         // be routed (for example a huge radius next to a pole) leaves no
@@ -186,23 +283,7 @@ impl AlertDispatchService {
         self.alerts.insert_alert(&alert).await?;
 
         let payload = serde_json::to_vec(&alert).map_err(|e| AppError::Internal(e.into()))?;
-        let outcomes = publish_to_shards(self.publisher.as_ref(), &shard_prefixes, &payload).await;
-
-        let mut ok_prefixes = Vec::new();
-        let mut failed_shards = Vec::new();
-        for (prefix, outcome) in outcomes {
-            match outcome {
-                Ok(()) => ok_prefixes.push(prefix),
-                Err(e) => {
-                    tracing::error!(
-                        shard = %prefix,
-                        error = ?e,
-                        "failed to publish alert to shard: devices there will NOT receive it"
-                    );
-                    failed_shards.push(prefix);
-                }
-            }
-        }
+        let (ok_prefixes, failed_shards) = self.publish(&shard_prefixes, &payload).await;
 
         let alert_ref = &alert;
         let published: Vec<ShardDispatch> = stream::iter(ok_prefixes)
@@ -242,17 +323,8 @@ impl AlertDispatchService {
 
         self.metrics.alerts_dispatched.inc();
         self.metrics
-            .alert_shards_published
-            .add(result.shards_published as u64);
-        for shard in &result.failed_shards {
-            self.metrics.alert_shard_failures.inc(shard);
-        }
-        self.metrics
             .alert_target_shards
             .observe(shard_prefixes.len() as f64);
-        if result.is_partial() {
-            self.metrics.alerts_partial.inc();
-        }
         self.metrics
             .alert_dispatch_duration
             .observe_duration(started.elapsed());
@@ -279,7 +351,7 @@ impl AlertDispatchService {
     }
 
     /// Newest alerts first.
-    pub async fn recent(&self, limit: i64) -> Result<Vec<Alert>, AppError> {
+    pub async fn recent(&self, limit: i64) -> Result<Vec<AlertRecord>, AppError> {
         self.alerts.recent_alerts(limit).await
     }
 }

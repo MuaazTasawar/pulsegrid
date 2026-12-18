@@ -245,14 +245,16 @@ sequenceDiagram
     Note over W: no cursor (new device): use "five minutes ago"
     W->>N: short-lived consumer on alerts.geo.PREFIX, starting 60 s before the cursor
     N-->>W: stored alerts
-    W->>W: keep alerts created after the cursor whose circle contains the device,<br/>newest REPLAY_MAX_ALERTS, oldest first
+    Note over W,N: a failed read is tried again while the device stays connected
+    W->>W: after the cursor: newest revision of each alert whose circle contains the device,<br/>not expired or cancelled, newest REPLAY_MAX_ALERTS, oldest first
     W-->>D: binary frames, one per replayed alert
+    W-->>D: text alert_cancelled, one per cancellation
     W-->>D: text {"type":"replay_complete","replayed":N}
     D->>W: text {"type":"ack","alert_id":"...","created_at":"..."}
     W->>R: advance the cursor (first ack at once, later ones batched)
 ```
 
-The 60-second margin exists because an alert's `created_at` comes from the coordinator's clock while JetStream orders by the server's clock; the exact cut is made on `created_at` afterwards.
+The 60-second margin exists because an alert's `created_at` comes from the coordinator's clock while JetStream orders by the server's clock; the exact cut is made on `created_at` (or `updated_at`, `cancelled_at`) afterwards.
 
 ### Revocation
 
@@ -287,6 +289,7 @@ stateDiagram-v2
     Authorizing --> Connected: 101 Switching Protocols
     Connected --> Connected: replay task sends missed alerts, then replay_complete
     Connected --> Connected: alert in the queue -> binary frame
+    Connected --> Connected: cancellation in the queue -> text frame
     Connected --> Connected: ack from the device -> replay cursor
     Connected --> Connected: ping every 25 s, presence refresh every 20 s
     Connected --> Closing: client Close or socket error
@@ -340,7 +343,7 @@ pulsegrid/
 ├── tests/                        # integration-tests crate (testcontainers)
 │   ├── common/mod.rs            # harness: containers + in-process coordinator and worker
 │   ├── alert_dispatch_test.rs, db_lifecycle_test.rs, redis_nats_test.rs
-│   ├── e2e_fanout_test.rs, replay_test.rs, security_test.rs, resilience_test.rs
+│   ├── e2e_fanout_test.rs, replay_test.rs, lifecycle_test.rs, security_test.rs, resilience_test.rs
 │   └── outage_test.rs, audit_test.rs
 ├── fuzz/                         # cargo-fuzz targets (nightly, outside the workspace)
 │   ├── fuzz_targets/            # client_frame, alert_payload, control_message, routing, operator_keys, device_token
@@ -464,7 +467,7 @@ flowchart LR
 | **Writer** | The only task that writes to the socket. Sends alerts as binary frames, control messages as text frames, a WebSocket ping every 25 s, and answers the close handshake. A write that takes longer than 10 s ends the connection. |
 | **Reader** | Reads acknowledgements (any frame, including a pong, counts as activity) and notices the client leaving. |
 | **Heartbeat** | Every 20 s refreshes the Redis presence record. Closes a connection that has sent nothing for 90 s. |
-| **Replay** | One-shot: sends the alerts the device missed, then `replay_complete`. |
+| **Replay** | Sends the alerts and cancellations the device missed, then `replay_complete`, and ends. A read that fails is tried again, with growing pauses, for as long as the connection lasts. |
 
 When the connection ends, the worker gives the writer up to 1 s to send its Close reply (aborting it immediately would reset the connection without a closing handshake), then aborts the tasks, writes the last pending acknowledgement, and cleans up the registry and the presence record, but only if they still belong to this connection.
 
@@ -474,8 +477,8 @@ When the connection ends, the worker gives the writer up to 1 s to send its Clos
 
 | Frame | Content |
 |---|---|
-| Binary | One alert as UTF-8 JSON: `id`, `center` (`lat`, `lon`), `radius_meters`, `severity`, `title`, `message`, `created_at` |
-| Text | A control message: `{"type":"replay_complete","replayed":N}`, `{"type":"shard_changed","shard_prefix":"...","ws_url":"..."}`, `{"type":"shard_moved","shard_prefix":"..."}` or `{"type":"revoked"}` |
+| Binary | One alert as UTF-8 JSON: `id`, `center` (`lat`, `lon`), `radius_meters`, `severity`, `title`, `message`, `created_at`, and, if they apply, `expires_at`, `revision`, `updated_at` |
+| Text | A control message: `{"type":"replay_complete","replayed":N}`, `{"type":"shard_changed","shard_prefix":"...","ws_url":"..."}`, `{"type":"shard_moved","shard_prefix":"..."}`, `{"type":"revoked"}` or `{"type":"alert_cancelled","alert_id":"...","cancelled_at":"..."}` |
 
 **Graceful shutdown.** On SIGTERM or Ctrl+C the worker closes all sockets, waits up to 15 s for the server to finish, stops its tasks and **releases its shard leases**, so a replacement can claim the shards at once.
 

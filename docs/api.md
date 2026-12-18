@@ -9,6 +9,8 @@ Every HTTP and WebSocket endpoint of the coordinator and the worker.
 - [PUT /devices/location](#put-deviceslocation)
 - [DELETE /devices/me](#delete-devicesme)
 - [POST /alerts](#post-alerts)
+- [PATCH /alerts/{id}](#patch-alertsid)
+- [POST /alerts/{id}/cancel](#post-alertsidcancel)
 - [GET /alerts and GET /alerts/{id}](#get-alerts-and-get-alertsid)
 - [Admin endpoints](#admin-endpoints)
 - [Dashboard endpoints](#dashboard-endpoints)
@@ -26,6 +28,8 @@ All JSON errors from the coordinator have the shape `{"error": "<message>"}`. "O
 | `PUT /devices/location` | device | Update the device's position |
 | `DELETE /devices/me` | device | Deregister the device |
 | `POST /alerts` | operator (dispatcher) | Dispatch an alert |
+| `PATCH /alerts/{id}` | operator (dispatcher) | Change an alert and send the new revision |
+| `POST /alerts/{id}/cancel` | operator (dispatcher) | Call an alert off and tell the devices |
 | `GET /alerts`, `GET /alerts/{id}` | operator (viewer) | Recent alerts; one alert with its delivery details |
 | `POST /admin/devices/{id}/revoke` | operator (admin) | Block a device and close its socket |
 | `DELETE /admin/devices/{id}` | operator (admin) | Deregister any device |
@@ -121,7 +125,8 @@ Dispatches an alert to every shard overlapping the circle. **Requires** the oper
   "radius_meters": 5000,                 // 1 .. 500000
   "severity": "critical",                // "info" | "warning" | "critical" (lowercase)
   "title": "Earthquake Warning",         // 1..200 chars
-  "message": "Magnitude 5.2 detected nearby"   // 1..2000 chars
+  "message": "Magnitude 5.2 detected nearby",  // 1..2000 chars
+  "expires_in_seconds": 3600             // optional, 1 .. 2592000 (30 days)
 }
 
 // Response 200 (all shards published) or 207 (some failed), abridged
@@ -147,9 +152,41 @@ Dispatches an alert to every shard overlapping the circle. **Requires** the oper
 
 > **Reading `total_devices_notified`:** it is the sum of **registered devices** (Postgres rows) in the successfully published shards. It is a database count, **not** a count of live sockets that received the message. For live delivery use `GET /alerts/{id}` or the worker's telemetry (`delivered`, `dropped`, `filtered_out`).
 
+An alert without `expires_in_seconds` applies until it is cancelled.
+
+## `PATCH /alerts/{id}`
+
+Changes an alert that still applies and sends the new revision to the devices inside its circle. **Requires** the operator key. **Rate limit:** as `POST /alerts`, but counted separately from it, together with cancelling.
+
+```jsonc
+// Request: at least one of these fields
+{ "severity": "warning", "title": "...", "message": "...", "expires_in_seconds": 600 }   // counted from now
+
+// Response 200 (all shards published) or 207 (some failed)
+{ "alert_id": "29be0c7d-...", "status": "active", "revision": 2,
+  "shards_targeted": 4, "shards_published": 4, "failed_shards": [] }
+```
+
+The area cannot be changed, and an expiry cannot be removed, only moved. To warn another area, cancel the alert and send a new one.
+
+| Status | When |
+|---|---|
+| `200` | Every shard was published |
+| `207` | The change is saved, but the shards in `failed_shards` were **not** told. Send the request again (it makes another revision) |
+| `400` | Nothing to change, or a value out of range |
+| `404` | Unknown alert |
+| `409` | The alert was cancelled or has expired |
+| `422` | An unknown field, such as `radius_meters` |
+
+## `POST /alerts/{id}/cancel`
+
+Calls an alert off. Every device connected in the alert's shards is sent `alert_cancelled`; a device that is away gets it when it reconnects. **Requires** the operator key. The body is optional: `{"reason": "false alarm"}` (1 to 500 characters, shown to devices).
+
+Answers like `PATCH`, with `"status": "cancelled"`. It cannot be undone, and it is safe to repeat: the first time and reason stay and are published again. Do that after a `207`. `404` for an unknown alert.
+
 ## `GET /alerts` and `GET /alerts/{id}`
 
-Operator only. `GET /alerts?limit=N` lists the newest alerts first (default 20, at most 100). `GET /alerts/{id}` returns the alert, the shards it was published to, and what the workers reported delivering to live sockets. `404` for an unknown id.
+Operator only. Each alert has its newest content, a `status` (`active`, `expired` or `cancelled`), `cancelled_at` and `cancel_reason`, and, if they apply, `expires_at`, `revision` (left out for the first) and `updated_at`. `GET /alerts?limit=N` lists the newest alerts first (default 20, at most 100). `GET /alerts/{id}` returns the alert, the shards it was published to, and what the workers reported delivering to live sockets when it was first sent (updates are not added). `404` for an unknown id.
 
 ## Admin endpoints
 
@@ -158,20 +195,20 @@ Operator only. `GET /alerts?limit=N` lists the newest alerts first (default 20, 
 | `POST /admin/devices/{id}/revoke` | The device's token stops working **at once** (`ws-ticket` answers `401`), and any open socket is sent `{"type":"revoked"}` and closed. The device record stays. `204` on success. |
 | `DELETE /admin/devices/{id}` | Deregisters the device. `204` on success, `404` if unknown. |
 | `POST /admin/sessions/revoke` | Ends every dashboard sign-in session at once (operator keys are not affected). `{"revoked":true,"generation":3}`; `404` when sign-in is off. |
-| `GET /admin/audit` | The audit trail, newest first. Optional filters `operator` (a key's name, or `sso:<name>` for a signed-in person), `action` (`alert.dispatch`, `device.revoke`, `device.delete`, `access.denied`, `session.start`, `session.end`, `sessions.revoke`) and `target` (an alert or device id); `limit` (default 50, at most 200) and `before` (the smallest `id` of the previous page) for paging. An unknown action or an invalid operator name is a `400`. |
+| `GET /admin/audit` | The audit trail, newest first. Optional filters `operator` (a key's name, or `sso:<name>` for a signed-in person), `action` (`alert.dispatch`, `alert.update`, `alert.cancel`, `device.revoke`, `device.delete`, `access.denied`, `session.start`, `session.end`, `sessions.revoke`) and `target` (an alert or device id); `limit` (default 50, at most 200) and `before` (the smallest `id` of the previous page) for paging. An unknown action or an invalid operator name is a `400`. |
 
-Every successful `POST /alerts`, revoke and delete is recorded with the name and role of the operator whose key was used. So is every request of a known operator that was refused, as `access.denied` with the method and path as the target and `expired` or `forbidden` as the outcome. A request with an unknown key names no one and is not recorded.
+Every successful dispatch, update and cancellation of an alert, revoke and delete is recorded with the name and role of the operator whose key was used. So is every request of a known operator that was refused, as `access.denied` with the method and path as the target and `expired` or `forbidden` as the outcome. A request with an unknown key names no one and is not recorded.
 
 ```json
 [{"id":42,"at":"2026-12-08T10:15:02.511Z","operator":"alice","role":"dispatcher","action":"alert.dispatch",
   "target":"6f1c...","outcome":"ok","request_id":"7d3e..."}]
 ```
 
-`outcome` is `partial` for an alert that answered `207`. `role` is empty for entries written before roles existed. Send your own `X-Request-Id` to find the entry again easily.
+`outcome` is `partial` for an alert, update or cancellation that answered `207`. `role` is empty for entries written before roles existed. Send your own `X-Request-Id` to find the entry again easily.
 
 ## Dashboard endpoints
 
-"operator" below means an operator key in `X-API-Key` or, when [sign-in](security.md) is on, the dashboard session cookie. With the cookie, a request other than `GET`, `HEAD` or `OPTIONS` (here and on `POST /alerts` and `/admin/*`) must also send `X-PulseGrid-CSRF: 1`, or it gets `403`.
+"operator" below means an operator key in `X-API-Key` or, when [sign-in](security.md) is on, the dashboard session cookie. With the cookie, a request other than `GET`, `HEAD` or `OPTIONS` (here and on `/alerts` and `/admin/*`) must also send `X-PulseGrid-CSRF: 1`, or it gets `403`.
 
 | Endpoint | Auth | Notes |
 |---|---|---|
@@ -182,8 +219,10 @@ Every successful `POST /alerts`, revoke and delete is recorded with the name and
 
 ```jsonc
 // event: delivery   (data is one JSON object)
-{ "alert_id": "...", "shard_prefix": "tkrt", "delivered": 50, "dropped": 0,
+{ "alert_id": "...", "kind": "alert", "shard_prefix": "tkrt", "delivered": 50, "dropped": 0,
   "filtered_out": 0, "broadcast_duration_us": 146, "worker_id": "...", "at": "2026-11-01T11:13:25.62Z" }
+
+// kind is "alert", "update" or "cancellation"
 
 // GET /dashboard/devices response
 { "devices": [ { "id": "...", "lat": 24.86, "lon": 67.0, "shard_prefix": "tkrt" } ],
@@ -206,15 +245,21 @@ Upgrades to a WebSocket. The one-time ticket from `POST /devices/ws-ticket` is t
 | `429` | WebSocket connect rate limit exceeded |
 | `503` | A backend (Redis) is unavailable |
 
-After the upgrade the worker first sends any replayed alerts as binary frames, then `{"type":"replay_complete","replayed":N}`. From then on:
+After the upgrade the worker first sends any replayed alerts as binary frames, then `{"type":"replay_complete","replayed":N}`. `N` counts alerts; cancellations the device missed are sent too and not counted. If NATS or Redis is failing over, the replay is tried again until it succeeds or the device disconnects, and live alerts can arrive before it is complete. From then on:
 
 | Direction | Frame | Content |
 |---|---|---|
-| server → device | binary | One alert as UTF-8 JSON (`id`, `center`, `radius_meters`, `severity`, `title`, `message`, `created_at`) |
-| server → device | text | `{"type":"replay_complete","replayed":N}`, `{"type":"shard_changed","shard_prefix":"…","ws_url":"…"}`, `{"type":"shard_moved","shard_prefix":"…"}`, `{"type":"revoked"}` |
-| device → server | text | `{"type":"ack","alert_id":"…","created_at":"…"}`: echo the alert's `id` and `created_at`; the worker stores `created_at` as the replay cursor |
+| server → device | binary | One alert as UTF-8 JSON (`id`, `center`, `radius_meters`, `severity`, `title`, `message`, `created_at`, and, if they apply, `expires_at`, `revision`, `updated_at`) |
+| server → device | text | `{"type":"replay_complete","replayed":N}`, `{"type":"shard_changed","shard_prefix":"…","ws_url":"…"}`, `{"type":"shard_moved","shard_prefix":"…"}`, `{"type":"revoked"}`, `{"type":"alert_cancelled","alert_id":"…","cancelled_at":"…","reason":"…"}` (`reason` may be left out) |
+| device → server | text | `{"type":"ack","alert_id":"…","created_at":"…"}`: echo the alert's `id` and the time of what you received: `updated_at` if the alert has one, otherwise `created_at`, or a cancellation's `cancelled_at`. The worker stores it as the replay cursor |
 | both | ping / pong / close | The worker pings every 25 s, closes a connection silent for 90 s, and answers a client's close handshake |
 | device → server | any | A message or frame over 16 KiB closes the connection; acknowledgements are about 100 bytes |
+
+**What a device must do with alerts:**
+
+- The same `id` can arrive more than once. Keep the one with the highest `revision` (no `revision` means 1).
+- Stop showing an alert at its `expires_at`.
+- On `alert_cancelled`, remove the alert, and ignore any later frame with that `id`. If the `id` is unknown, ignore the message.
 
 `shard_moved` means the device's shard was handed to another worker of a [pool](adr/0011-worker-pools-with-rendezvous-hashing.md) (a scale up or down). The connection is closed after it; request a new ticket, which names the new worker, and reconnect. If the ticket's `ws_url` is `null`, retry after a second or two: the new worker is claiming the shard. Alerts sent in between are replayed.
 

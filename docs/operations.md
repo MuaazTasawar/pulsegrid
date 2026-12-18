@@ -19,6 +19,9 @@ How the system behaves when a dependency fails, what it logs and measures, and h
 | **Audit write fails after a successful publish** | Logged as an error; delivery is not rolled back. |
 | **Slow or stalled WebSocket client** | Its bounded queue fills; further alerts to **that device** are dropped (`dropped` counter in the telemetry). Other devices are unaffected. |
 | **Device offline or reconnecting when an alert is sent** | It does not get the live push, but the alert is stored in JetStream. On reconnect the worker replays what the device missed: the alerts after its acknowledgement cursor (or the last five minutes for a new device) whose circle contains it, newest `REPLAY_MAX_ALERTS`, within `ALERT_STREAM_MAX_AGE_SECS`. Covered by `replay_test`. |
+| **A replay cannot read the stream or the cursor** | It is tried again with pauses that double from 250 ms to 15 s, until it succeeds or the device disconnects. Each failed try is logged (`replay read failed`) and counted. Receiving fewer stored messages than the stream announced counts as a failure too. The connection gets live alerts meanwhile, and `replay_complete` only once the replay is done (covered by `replay_test`, which freezes NATS). |
+| **An alert is updated or cancelled while a device is away** | On reconnect it is sent only what still applies: the newest revision, or the cancellation, within `ALERT_STREAM_MAX_AGE_SECS`. A device that has moved to a shard the alert did not target does not hear of it; an expiry limits how long that matters. Covered by `lifecycle_test`. |
+| **An update or cancellation fails for some shards** | It is saved and answers `207` with `failed_shards`. Send it again; repeating a cancellation keeps the first time and reason. |
 | **Publisher and NATS server clocks disagree** | Replay reads the stream from 60 s before the cursor and makes the exact cut on the alert's own `created_at`, so an alert is not skipped (covered by `redis_nats_test`). |
 | **Redis unavailable** | Dispatch and live delivery do not need Redis: alerts still reach connected devices. Device requests are refused with `503`, because the revocation list cannot be checked (fail closed), and so are WebSocket upgrades. When Redis is back, tickets and new connections work again without a restart (covered by `outage_test`). |
 | **Redis loses its data** | Tickets, presence and cursors are short-lived and rebuilt; the worker re-claims its shard leases on the next renewal (every `SHARD_LEASE_TTL_SECS / 3`), and each ticket request re-publishes the device's location. Revocations are also kept in Postgres, so a revoked device stays locked out (covered by `outage_test`). |
@@ -96,18 +99,20 @@ Both binaries serve `/metrics`. Metrics are hand-rolled (`crates/infra/src/metri
 | `pulsegrid_http_request_duration_seconds{method, route}` | coordinator | histogram | Time to produce a response, per route |
 | `pulsegrid_alert_dispatch_duration_seconds` | coordinator | histogram | Accepting an alert → published to every shard |
 | `pulsegrid_alert_target_shards` | coordinator | histogram | Shards one alert was routed to |
-| `pulsegrid_alerts_dispatched_total`, `pulsegrid_alerts_partial_total` | coordinator | counter | Alerts sent, and those that missed at least one shard |
+| `pulsegrid_alerts_dispatched_total`, `pulsegrid_alerts_updated_total`, `pulsegrid_alerts_cancelled_total` | coordinator | counter | Alerts sent, updated and cancelled |
+| `pulsegrid_alerts_partial_total` | coordinator | counter | Alerts, updates and cancellations that missed at least one shard |
 | `pulsegrid_alert_shards_published_total`, `pulsegrid_alert_shard_failures_total{shard}` | coordinator | counter | Shard publishes acknowledged, and failed ones by shard |
 | `pulsegrid_audit_entries_written_total`, `pulsegrid_audit_write_failures_total` | coordinator | counter | Audit trail writes; failures should stay at zero |
 | `pulsegrid_operator_key_lockout_timestamp_seconds{operator}` | coordinator | gauge | When an operator's last key expires (Unix time); operators with a key that never expires are not listed |
 | devices, tickets, revocations, retention | coordinator | counter | `pulsegrid_devices_registered_total`, `pulsegrid_ws_tickets_issued_total`, `pulsegrid_admin_revocations_total`, `pulsegrid_retention_*` |
 | `pulsegrid_ws_connections_current`, `pulsegrid_ws_connections_by_shard{shard}` | worker | gauge | Open WebSockets, in total and per shard |
 | `pulsegrid_ws_connects_total`, `pulsegrid_ws_rejects_total{reason}` | worker | counter | Accepted and refused connections |
-| `pulsegrid_worker_alert_delivery_lag_seconds` | worker | histogram | An alert's creation on the coordinator → queued on this worker's sockets: the whole path, including the database write and NATS. Contains any clock difference between the hosts |
+| `pulsegrid_worker_alert_delivery_lag_seconds` | worker | histogram | An alert's creation (or its update or cancellation) on the coordinator → queued on this worker's sockets: the whole path, including the database write and NATS. Contains any clock difference between the hosts |
 | `pulsegrid_worker_broadcast_duration_seconds` | worker | histogram | Fanning one alert out to one shard's sockets |
-| `pulsegrid_worker_alerts_{received,delivered,dropped,filtered_out}_total{shard}` | worker | counter | Per shard: alerts received, queued to sockets, skipped because a queue was full, devices outside the circle |
+| `pulsegrid_worker_alerts_{received,delivered,dropped,filtered_out}_total{shard}` | worker | counter | Per shard: alerts received, queued to sockets, skipped because a queue was full, devices outside the circle. Updates count as alerts |
+| `pulsegrid_worker_cancellations_delivered_total` | worker | counter | Cancellations queued to sockets |
 | `pulsegrid_worker_replay_duration_seconds` | worker | histogram | Time for a reconnect replay that completed |
-| `pulsegrid_worker_replays_total`, `pulsegrid_worker_replayed_alerts_total`, `pulsegrid_worker_replay_failures_total` | worker | counter | Replays, alerts they sent, and replays that could not finish |
+| `pulsegrid_worker_replays_total`, `pulsegrid_worker_replayed_alerts_total`, `pulsegrid_worker_replay_failures_total` | worker | counter | Replays, alerts they sent, and failed attempts (each is tried again) |
 | `pulsegrid_worker_lease_healthy`, `pulsegrid_worker_subscriptions_up` | worker | gauge | Shard leases held, NATS subscriptions active |
 | `pulsegrid_worker_shards_held` | worker | gauge | Shards this worker holds right now |
 | `pulsegrid_worker_pool_shards`, `pulsegrid_worker_pool_shards_held`, `pulsegrid_worker_pool_members`, `pulsegrid_worker_pool_connections` | worker | gauge, by `pool` | Pool mode: the pool's size, the shards this worker holds of it, the live members it sees, and its connections (the default autoscaling input) |

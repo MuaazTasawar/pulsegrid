@@ -17,6 +17,7 @@ pub struct WorkerMetrics {
     pub alerts_dropped: Arc<CounterVec>,
     pub alerts_filtered_out: Arc<CounterVec>,
     pub alerts_invalid: Arc<Counter>,
+    pub cancellations_delivered: Arc<Counter>,
     pub broadcast_duration: Arc<Histogram>,
     pub delivery_lag: Arc<Histogram>,
     pub control_messages: Arc<CounterVec>,
@@ -56,7 +57,7 @@ impl WorkerMetrics {
             ),
             alerts_received: registry.counter_vec(
                 "pulsegrid_worker_alerts_received_total",
-                "Alerts received from NATS, by shard.",
+                "Alerts and updates of alerts received from NATS, by shard.",
                 "shard",
             ),
             alerts_delivered: registry.counter_vec(
@@ -78,6 +79,10 @@ impl WorkerMetrics {
                 "pulsegrid_worker_alerts_invalid_total",
                 "Alert messages that could not be parsed.",
             ),
+            cancellations_delivered: registry.counter(
+                "pulsegrid_worker_cancellations_delivered_total",
+                "Alert cancellations queued to a device socket.",
+            ),
             broadcast_duration: registry.histogram(
                 "pulsegrid_worker_broadcast_duration_seconds",
                 "Time to fan one alert out to the local sockets of one shard.",
@@ -85,7 +90,7 @@ impl WorkerMetrics {
             ),
             delivery_lag: registry.histogram(
                 "pulsegrid_worker_alert_delivery_lag_seconds",
-                "Time from an alert's creation on the coordinator to its queueing on this worker's sockets. Includes the database write, the NATS publish and any clock difference between the two hosts.",
+                "Time from an alert's creation (or update) on the coordinator to its queueing on this worker's sockets. Includes the database write, the NATS publish and any clock difference between the two hosts.",
                 LAG_BUCKETS_SECONDS,
             ),
             control_messages: registry.counter_vec(

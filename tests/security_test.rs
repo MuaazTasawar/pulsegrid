@@ -28,6 +28,8 @@ async fn operator_endpoints_refuse_requests_without_a_valid_key() {
     });
     let cases: Vec<(Method, String)> = vec![
         (Method::POST, "/alerts".to_owned()),
+        (Method::PATCH, format!("/alerts/{id}")),
+        (Method::POST, format!("/alerts/{id}/cancel")),
         (Method::GET, "/alerts".to_owned()),
         (Method::GET, format!("/alerts/{id}")),
         (Method::GET, "/dashboard/stream".to_owned()),
@@ -79,6 +81,8 @@ async fn each_role_reaches_only_its_own_routes() {
         ),
         (Method::GET, "/dashboard/whoami".to_owned(), 0),
         (Method::POST, "/alerts".to_owned(), 1),
+        (Method::PATCH, format!("/alerts/{id}"), 1),
+        (Method::POST, format!("/alerts/{id}/cancel"), 1),
         (Method::POST, format!("/admin/devices/{id}/revoke"), 2),
         (Method::DELETE, format!("/admin/devices/{id}"), 2),
         (Method::GET, "/admin/audit".to_owned(), 2),

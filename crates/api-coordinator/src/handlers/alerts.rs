@@ -2,14 +2,17 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
-use domain::{Alert, AlertId, AlertSeverity};
+use chrono::Utc;
+use domain::alert::expiry_after;
+use domain::{Alert, AlertId, AlertSeverity, Location};
+use infra::db::{AlertChanges, AlertRecord};
 use serde::Deserialize;
 use uuid::Uuid;
 use validator::Validate;
 
 use crate::errors::ApiError;
 use crate::extractors::operator_auth::Operator;
-use crate::services::alert_dispatch_service::AlertDetails;
+use crate::services::alert_dispatch_service::{AlertDetails, LifecycleResult};
 use crate::services::audit_service::AuditAction;
 use crate::AppState;
 use domain::AppError;
@@ -28,6 +31,16 @@ pub struct DispatchAlertRequest {
     pub title: String,
     #[validate(length(min = 1, max = 2000))]
     pub message: String,
+    /// How long the alert applies. Left out: until it is cancelled.
+    pub expires_in_seconds: Option<i64>,
+}
+
+fn status_and_outcome(partial: bool) -> (StatusCode, &'static str) {
+    if partial {
+        (StatusCode::MULTI_STATUS, "partial")
+    } else {
+        (StatusCode::OK, "ok")
+    }
 }
 
 /// `POST /alerts` (operators). Answers 200 when every shard was published,
@@ -41,23 +54,19 @@ pub async fn dispatch_alert(
         .validate()
         .map_err(|e| AppError::Validation(e.to_string()))?;
 
-    let result = state
-        .alert_dispatch_service
-        .dispatch(
-            payload.lat,
-            payload.lon,
-            payload.radius_meters,
-            payload.severity,
-            payload.title,
-            payload.message,
-        )
-        .await?;
+    let mut alert = Alert::new(
+        Location::new(payload.lat, payload.lon)?,
+        payload.radius_meters,
+        payload.severity,
+        payload.title,
+        payload.message,
+    )?;
+    if let Some(seconds) = payload.expires_in_seconds {
+        alert = alert.expiring_in(seconds)?;
+    }
+    let result = state.alert_dispatch_service.dispatch(alert).await?;
 
-    let (status, outcome) = if result.is_partial() {
-        (StatusCode::MULTI_STATUS, "partial")
-    } else {
-        (StatusCode::OK, "ok")
-    };
+    let (status, outcome) = status_and_outcome(result.is_partial());
     state
         .audit
         .record(
@@ -69,6 +78,107 @@ pub async fn dispatch_alert(
         .await;
 
     Ok((status, Json(result)))
+}
+
+/// What to change; at least one field. Unknown fields are refused, so that
+/// an attempt to move an alert (`lat`, `radius_meters`) is not silently
+/// ignored.
+#[derive(Debug, Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateAlertRequest {
+    pub severity: Option<AlertSeverity>,
+    #[validate(length(min = 1, max = 200))]
+    pub title: Option<String>,
+    #[validate(length(min = 1, max = 2000))]
+    pub message: Option<String>,
+    /// Counted from now, not from when the alert was sent.
+    pub expires_in_seconds: Option<i64>,
+}
+
+impl UpdateAlertRequest {
+    fn into_changes(self) -> Result<AlertChanges, AppError> {
+        self.validate()
+            .map_err(|e| AppError::Validation(e.to_string()))?;
+        if self.title.as_deref().is_some_and(|t| t.trim().is_empty()) {
+            return Err(AppError::Validation("alert title cannot be empty".into()));
+        }
+        let changes = AlertChanges {
+            severity: self.severity,
+            title: self.title,
+            message: self.message,
+            expires_at: self
+                .expires_in_seconds
+                .map(|s| expiry_after(Utc::now(), s))
+                .transpose()?,
+        };
+        if changes.severity.is_none()
+            && changes.title.is_none()
+            && changes.message.is_none()
+            && changes.expires_at.is_none()
+        {
+            return Err(AppError::Validation(
+                "nothing to change: give severity, title, message or expires_in_seconds".into(),
+            ));
+        }
+        Ok(changes)
+    }
+}
+
+#[derive(Debug, Default, Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+pub struct CancelAlertRequest {
+    /// Shown to the devices.
+    #[validate(length(min = 1, max = 500))]
+    pub reason: Option<String>,
+}
+
+async fn finish_change(
+    state: &AppState,
+    operator: &Operator,
+    action: AuditAction,
+    result: LifecycleResult,
+) -> (StatusCode, Json<LifecycleResult>) {
+    let (status, outcome) = status_and_outcome(result.is_partial());
+    state
+        .audit
+        .record(operator, action, &result.alert_id, outcome)
+        .await;
+    (status, Json(result))
+}
+
+/// `PATCH /alerts/{id}` (operators): changes an alert that still applies and
+/// sends the new revision to the devices in its circle. 409 once the alert
+/// was cancelled or has expired.
+pub async fn update_alert(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    operator: Operator,
+    Json(payload): Json<UpdateAlertRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let result = state
+        .alert_dispatch_service
+        .update(AlertId(id), payload.into_changes()?)
+        .await?;
+    Ok(finish_change(&state, &operator, AuditAction::AlertUpdate, result).await)
+}
+
+/// `POST /alerts/{id}/cancel` (operators), with an optional body. Safe to
+/// repeat: the first cancellation stands and is published again.
+pub async fn cancel_alert(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    operator: Operator,
+    payload: Option<Json<CancelAlertRequest>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let payload = payload.map(|Json(p)| p).unwrap_or_default();
+    payload
+        .validate()
+        .map_err(|e| AppError::Validation(e.to_string()))?;
+    let result = state
+        .alert_dispatch_service
+        .cancel(AlertId(id), payload.reason.as_deref())
+        .await?;
+    Ok(finish_change(&state, &operator, AuditAction::AlertCancel, result).await)
 }
 
 #[derive(Debug, Deserialize)]
@@ -85,7 +195,7 @@ pub fn clamp_limit(limit: Option<i64>) -> i64 {
 pub async fn list_alerts(
     State(state): State<AppState>,
     Query(query): Query<ListAlertsQuery>,
-) -> Result<Json<Vec<Alert>>, ApiError> {
+) -> Result<Json<Vec<AlertRecord>>, ApiError> {
     let alerts = state
         .alert_dispatch_service
         .recent(clamp_limit(query.limit))
@@ -129,5 +239,31 @@ mod tests {
             r#"{"lat":1,"lon":2,"radius_meters":100,"severity":"Critical","title":"t","message":"m"}"#,
         );
         assert!(upper.is_err());
+    }
+
+    fn changes(json: &str) -> Result<AlertChanges, String> {
+        serde_json::from_str::<UpdateAlertRequest>(json)
+            .map_err(|e| e.to_string())?
+            .into_changes()
+            .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn an_update_names_what_it_changes_and_cannot_move_the_alert() {
+        let ok = changes(r#"{"severity":"info","expires_in_seconds":60}"#).unwrap();
+        assert_eq!(ok.severity, Some(AlertSeverity::Info));
+        assert!(ok.expires_at.unwrap() > Utc::now());
+        assert!(ok.title.is_none() && ok.message.is_none());
+        for bad in [
+            "{}",
+            r#"{"title":""}"#,
+            r#"{"title":"  "}"#,
+            r#"{"message":""}"#,
+            r#"{"expires_in_seconds":0}"#,
+            r#"{"expires_in_seconds":2592001}"#,
+            r#"{"title":"t","radius_meters":10}"#,
+        ] {
+            assert!(changes(bad).is_err(), "{bad}");
+        }
     }
 }

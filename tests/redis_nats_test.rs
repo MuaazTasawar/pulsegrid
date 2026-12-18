@@ -100,6 +100,24 @@ fn uniq() -> String {
     Uuid::new_v4().simple().to_string()[..8].to_string()
 }
 
+/// What replay reads, when only alerts were stored.
+async fn stored_alerts(
+    client: &infra::nats::Client,
+    shard: &str,
+    since: chrono::DateTime<Utc>,
+    max: usize,
+) -> Vec<Alert> {
+    infra::nats::replay_alerts(client, shard, since, max)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|event| match event {
+            domain::AlertEvent::Alert(alert) => alert,
+            other => panic!("not an alert: {other:?}"),
+        })
+        .collect()
+}
+
 fn alert_at(lat: f64, lon: f64, title: &str) -> Alert {
     Alert::new(
         Location::new(lat, lon).unwrap(),
@@ -333,18 +351,13 @@ async fn durable_publish_and_replay_since_a_timestamp() {
             .unwrap();
     assert!(seq2 > seq1);
 
-    let all =
-        infra::nats::replay_alerts(&n.client, &shard, cutoff - ChronoDuration::seconds(60), 50)
-            .await
-            .unwrap();
+    let all = stored_alerts(&n.client, &shard, cutoff - ChronoDuration::seconds(60), 50).await;
     let titles: Vec<&str> = all.iter().map(|a| a.title.as_str()).collect();
     assert_eq!(titles, ["first", "second"], "oldest first");
     assert_eq!(all[0].id, first.id);
     assert_eq!(all[1].severity, AlertSeverity::Critical);
 
-    let recent = infra::nats::replay_alerts(&n.client, &shard, cutoff, 50)
-        .await
-        .unwrap();
+    let recent = stored_alerts(&n.client, &shard, cutoff, 50).await;
     let titles: Vec<&str> = recent.iter().map(|a| a.title.as_str()).collect();
     assert_eq!(titles, ["second"]);
 
@@ -382,9 +395,7 @@ async fn replay_is_not_fooled_by_clock_skew_between_publisher_and_server() {
     // The device acknowledged "already-acked", so that is its cursor. Asking
     // the server for "everything after the cursor" by server time alone
     // would return nothing (the server thinks both are older than that).
-    let replayed = infra::nats::replay_alerts(&n.client, &shard, acked.created_at, 50)
-        .await
-        .unwrap();
+    let replayed = stored_alerts(&n.client, &shard, acked.created_at, 50).await;
     let titles: Vec<&str> = replayed.iter().map(|a| a.title.as_str()).collect();
     assert_eq!(titles, ["from-a-fast-clock"]);
 }
@@ -414,15 +425,11 @@ async fn replay_respects_the_limit_and_isolates_shards() {
     .await
     .unwrap();
 
-    let limited = infra::nats::replay_alerts(&n.client, &shard_a, since, 3)
-        .await
-        .unwrap();
+    let limited = stored_alerts(&n.client, &shard_a, since, 3).await;
     assert_eq!(limited.len(), 3);
     assert!(limited.iter().all(|a| a.title.starts_with('a')));
 
-    let only_b = infra::nats::replay_alerts(&n.client, &shard_b, since, 50)
-        .await
-        .unwrap();
+    let only_b = stored_alerts(&n.client, &shard_b, since, 50).await;
     assert_eq!(only_b.len(), 1);
     assert_eq!(only_b[0].title, "b0");
 }
@@ -490,6 +497,7 @@ async fn control_and_telemetry_messages_are_delivered() {
         .unwrap();
     let report = DeliveryTelemetry {
         alert_id: Uuid::new_v4(),
+        kind: domain::DeliveryKind::Update,
         shard_prefix: "tkrt".into(),
         delivered: 12,
         dropped: 1,
@@ -508,4 +516,5 @@ async fn control_and_telemetry_messages_are_delivered() {
     let parsed: DeliveryTelemetry = serde_json::from_slice(&got.payload).unwrap();
     assert_eq!(parsed.alert_id, report.alert_id);
     assert_eq!(parsed.delivered, 12);
+    assert_eq!(parsed.kind, domain::DeliveryKind::Update);
 }

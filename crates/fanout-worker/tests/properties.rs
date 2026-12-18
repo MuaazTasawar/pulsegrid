@@ -5,7 +5,8 @@
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Duration as ChronoDuration, TimeZone, Utc};
-use domain::{Alert, AlertId, AlertSeverity, Location};
+use domain::{Alert, AlertEvent, AlertId, AlertSeverity, Location};
+use fanout_worker::connection_registry::Outbound;
 use fanout_worker::replay::{plan_replay, AckBatcher, AckOutcome};
 use proptest::prelude::*;
 
@@ -103,6 +104,9 @@ proptest! {
                 title: format!("alert {i}"),
                 message: "m".into(),
                 created_at: connected_at + ChronoDuration::seconds(*offset),
+                expires_at: None,
+                revision: 1,
+                updated_at: None,
             })
             .collect();
         // The stream hands alerts over oldest first.
@@ -115,9 +119,15 @@ proptest! {
             .collect();
         let expected = &eligible[eligible.len().saturating_sub(limit)..];
 
-        let sent: Vec<AlertId> = plan_replay(stored, &device, connected_at, limit)
+        let events = stored.into_iter().map(AlertEvent::Alert).collect();
+        let sent: Vec<AlertId> = plan_replay(events, &device, connected_at, connected_at, limit)
             .iter()
-            .map(|bytes| serde_json::from_slice::<Alert>(bytes).expect("an alert").id)
+            .map(|outbound| match outbound {
+                Outbound::Alert(bytes) => {
+                    serde_json::from_slice::<Alert>(bytes).expect("an alert").id
+                }
+                other => panic!("only alerts were stored, got {other:?}"),
+            })
             .collect();
         prop_assert_eq!(&sent[..], expected);
     }

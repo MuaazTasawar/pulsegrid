@@ -97,7 +97,7 @@ groups:
           severity: warning
         annotations:
           summary: "Reconnect replays are failing"
-          description: "{{ $value | printf \"%.0f\" }} replays for reconnecting devices could not complete in the last 15 minutes. Devices may be missing alerts sent while they were offline."
+          description: "{{ $value | printf \"%.0f\" }} attempts to replay missed alerts failed in the last 15 minutes. They are tried again while the devices stay connected; until one succeeds, those devices are missing alerts sent while they were offline. Check NATS and Redis."
 
   - name: pulsegrid-latency
     rules:
