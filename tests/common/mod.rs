@@ -342,6 +342,34 @@ impl Stack {
         }
     }
 
+    /// Makes an enrolment key as alice (an admin) and returns the key.
+    pub async fn create_enrolment_key(&self, name: &str, max_devices: Option<i32>) -> String {
+        let (status, body) = self
+            .operator_send(
+                reqwest::Method::POST,
+                "/admin/enrolment-keys",
+                Some(json!({ "name": name, "max_devices": max_devices })),
+            )
+            .await;
+        assert_eq!(status, 201, "create enrolment key: {body}");
+        body["key"].as_str().expect("key in the answer").to_owned()
+    }
+
+    /// `POST /devices/register` with an optional enrolment key; returns the
+    /// status and the answer's body.
+    pub async fn try_register(&self, lat: f64, lon: f64, key: Option<&str>) -> (u16, Value) {
+        let mut request = self
+            .http
+            .post(self.url("/devices/register"))
+            .json(&json!({ "lat": lat, "lon": lon }));
+        if let Some(key) = key {
+            request = request.header("X-Enrolment-Key", key);
+        }
+        let response = request.send().await.expect("register request");
+        let status = response.status().as_u16();
+        (status, response.json().await.unwrap_or(Value::Null))
+    }
+
     /// The full `POST /devices/ws-ticket` answer: `ws_url`, `ticket`, `shard_prefix`.
     pub async fn ticket(&self, device: &Device) -> Value {
         self.http

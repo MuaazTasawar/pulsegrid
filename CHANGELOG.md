@@ -4,6 +4,12 @@ What changed, grouped by milestone. There are no numbered releases: `main` is al
 
 ## Unreleased
 
+- **Phase 58, controlled device registration:**
+  - An admin makes enrolment keys with `POST /admin/enrolment-keys`, lists them with `GET /admin/enrolment-keys` and revokes them with `POST /admin/enrolment-keys/{id}/revoke`. A key can expire and be limited to a number of devices, and is shown only when it is made; only its hash is stored.
+  - With `DEVICE_ENROLMENT=key` a device sends a key in `X-Enrolment-Key` to register. The limit holds exactly when many devices register at once. A refusal is `401` and does not say why, and `pulsegrid_device_registrations_refused_total` counts refusals.
+  - Revoking a key with `"revoke_devices": true` also revokes the devices that registered with it, tells them and closes their sockets.
+  - Making and revoking keys is in the audit trail. loadgen takes `--enrolment-key`. The Helm chart has `coordinator.deviceEnrolment`. `helm test` takes a key from a secret (`tests.enrolmentKeySecret`); without one it checks that registration is refused and says what it skipped. Migration 0007 adds a table and a column. See [ADR 0015](docs/adr/0015-enrolment-keys-for-device-registration.md).
+  - **Changed default:** in production (`PULSEGRID_ENV=production`) registration now needs a key. Devices registered before keep working. Set `DEVICE_ENROLMENT=open` to keep registration open.
 - **Phase 57, alert lifecycle:**
   - `POST /alerts` takes `expires_in_seconds`. `PATCH /alerts/{id}` changes the severity, title, message or expiry, and `POST /alerts/{id}/cancel` calls an alert off, with an optional reason. Both need the dispatcher role and are in the audit trail.
   - Connected devices get an update as the same alert with a higher `revision`, and a cancellation as an `alert_cancelled` message. A device that was away gets only what still applies: the newest revision, or the cancellation, and nothing that has expired.

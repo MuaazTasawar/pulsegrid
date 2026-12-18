@@ -32,6 +32,7 @@ use tokio::task::JoinHandle;
 pub struct AppState {
     pub device_service: DeviceService,
     pub alert_dispatch_service: AlertDispatchService,
+    pub enrolment: services::enrolment_service::EnrolmentService,
     pub retention: RetentionService,
     pub telemetry: TelemetryService,
     pub audit: services::audit_service::AuditService,
@@ -146,6 +147,12 @@ pub async fn build_state(config: &Config) -> Result<AppState, AppError> {
 
     let device_repo = infra::DeviceRepository::new(pool.clone());
     let alert_repo = infra::AlertRepository::new(pool.clone());
+    let enrolment_keys = infra::EnrolmentKeyRepository::new(pool.clone());
+    if config.device_enrolment == config::DeviceEnrolment::Open
+        && config.environment.is_production()
+    {
+        tracing::warn!("DEVICE_ENROLMENT=open: anyone can register a device");
+    }
 
     let device_service = DeviceService::new(DeviceServiceParts {
         repo: device_repo.clone(),
@@ -155,6 +162,8 @@ pub async fn build_state(config: &Config) -> Result<AppState, AppError> {
         tickets: infra::WsTicketStore::new(redis.clone()),
         shards: shard_registry.clone(),
         nats: nats.clone(),
+        enrolment_keys: enrolment_keys.clone(),
+        enrolment: config.device_enrolment,
         location_ttl_secs: (config.device_retention_days as u64 + 1) * 86_400,
         revocation_ttl_secs: config.token_ttl_hours as u64 * 3_600 + 86_400,
         ws_ticket_ttl_secs: config.ws_ticket_ttl_secs,
@@ -184,6 +193,7 @@ pub async fn build_state(config: &Config) -> Result<AppState, AppError> {
     Ok(AppState {
         device_service,
         alert_dispatch_service,
+        enrolment: services::enrolment_service::EnrolmentService::new(enrolment_keys),
         retention,
         telemetry: TelemetryService::new(),
         audit: services::audit_service::AuditService::new(audit, metrics.clone()),

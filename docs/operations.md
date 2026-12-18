@@ -104,7 +104,7 @@ Both binaries serve `/metrics`. Metrics are hand-rolled (`crates/infra/src/metri
 | `pulsegrid_alert_shards_published_total`, `pulsegrid_alert_shard_failures_total{shard}` | coordinator | counter | Shard publishes acknowledged, and failed ones by shard |
 | `pulsegrid_audit_entries_written_total`, `pulsegrid_audit_write_failures_total` | coordinator | counter | Audit trail writes; failures should stay at zero |
 | `pulsegrid_operator_key_lockout_timestamp_seconds{operator}` | coordinator | gauge | When an operator's last key expires (Unix time); operators with a key that never expires are not listed |
-| devices, tickets, revocations, retention | coordinator | counter | `pulsegrid_devices_registered_total`, `pulsegrid_ws_tickets_issued_total`, `pulsegrid_admin_revocations_total`, `pulsegrid_retention_*` |
+| devices, tickets, revocations, retention | coordinator | counter | `pulsegrid_devices_registered_total`, `pulsegrid_device_registrations_refused_total{reason}` (`missing` or `invalid` enrolment key), `pulsegrid_ws_tickets_issued_total`, `pulsegrid_admin_revocations_total`, `pulsegrid_retention_*` |
 | `pulsegrid_ws_connections_current`, `pulsegrid_ws_connections_by_shard{shard}` | worker | gauge | Open WebSockets, in total and per shard |
 | `pulsegrid_ws_connects_total`, `pulsegrid_ws_rejects_total{reason}` | worker | counter | Accepted and refused connections |
 | `pulsegrid_worker_alert_delivery_lag_seconds` | worker | histogram | An alert's creation (or its update or cancellation) on the coordinator → queued on this worker's sockets: the whole path, including the database write and NATS. Contains any clock difference between the hosts |

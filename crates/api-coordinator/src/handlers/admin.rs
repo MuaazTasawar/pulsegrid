@@ -3,12 +3,14 @@ use axum::http::StatusCode;
 use axum::Json;
 use domain::AppError;
 use infra::db::{AuditFilter, OperatorAction};
-use serde::Deserialize;
+use infra::enrolment::EnrolmentKey;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::errors::ApiError;
 use crate::extractors::operator_auth::Operator;
 use crate::services::audit_service::AuditAction;
+use crate::services::enrolment_service::KeyRequest;
 use crate::AppState;
 
 /// `POST /admin/devices/{id}/revoke` (operators): the device's token stops
@@ -40,6 +42,110 @@ pub async fn delete_device(
         .record(&operator, AuditAction::DeviceDelete, &id.to_string(), "ok")
         .await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateEnrolmentKeyRequest {
+    /// What the key is for, e.g. the team or batch of devices it goes to.
+    pub name: String,
+    /// The key stops working this long after it is made. Default: never.
+    pub expires_in_seconds: Option<i64>,
+    /// How many devices may register with it. Default: no limit.
+    pub max_devices: Option<i32>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CreatedEnrolmentKey {
+    /// The key. It is shown only in this answer and cannot be read back.
+    pub key: String,
+    #[serde(flatten)]
+    pub record: EnrolmentKey,
+}
+
+/// `POST /admin/enrolment-keys` (admins): makes an enrolment key.
+pub async fn create_enrolment_key(
+    State(state): State<AppState>,
+    operator: Operator,
+    Json(body): Json<CreateEnrolmentKeyRequest>,
+) -> Result<(StatusCode, Json<CreatedEnrolmentKey>), ApiError> {
+    let (record, key) = state
+        .enrolment
+        .create(&KeyRequest {
+            name: &body.name,
+            expires_in_seconds: body.expires_in_seconds,
+            max_devices: body.max_devices,
+            created_by: &operator.name,
+        })
+        .await?;
+    state
+        .audit
+        .record(
+            &operator,
+            AuditAction::EnrolmentKeyCreate,
+            &record.id.to_string(),
+            "ok",
+        )
+        .await;
+    Ok((
+        StatusCode::CREATED,
+        Json(CreatedEnrolmentKey { key, record }),
+    ))
+}
+
+/// `GET /admin/enrolment-keys` (admins): every key, newest first, without
+/// the keys themselves.
+pub async fn list_enrolment_keys(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<EnrolmentKey>>, ApiError> {
+    Ok(Json(state.enrolment.list().await?))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevokeEnrolmentKeyRequest {
+    /// Also revoke every device that registered with the key, e.g. when the
+    /// key leaked and was used to register devices that should not exist.
+    #[serde(default)]
+    pub revoke_devices: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RevokedEnrolmentKey {
+    #[serde(flatten)]
+    pub record: EnrolmentKey,
+    /// Devices revoked by this call (0 unless `revoke_devices` was asked for).
+    pub devices_revoked: usize,
+}
+
+/// `POST /admin/enrolment-keys/{id}/revoke` (admins): no device can register
+/// with the key any more. Devices that already did keep working unless the
+/// body asks for `"revoke_devices": true`. Revoking again is harmless.
+pub async fn revoke_enrolment_key(
+    State(state): State<AppState>,
+    operator: Operator,
+    Path(id): Path<Uuid>,
+    body: Option<Json<RevokeEnrolmentKeyRequest>>,
+) -> Result<Json<RevokedEnrolmentKey>, ApiError> {
+    let with_devices = body.is_some_and(|Json(b)| b.revoke_devices);
+    let revocation = state.enrolment.revoke(id, with_devices).await?;
+    let devices = revocation.devices_revoked;
+    let failed = state.device_service.finish_revocations(&devices).await;
+    state.metrics.admin_revocations.add(devices.len() as u64);
+    let outcome = if failed == 0 { "ok" } else { "partial" };
+    state
+        .audit
+        .record(
+            &operator,
+            AuditAction::EnrolmentKeyRevoke,
+            &id.to_string(),
+            outcome,
+        )
+        .await;
+    Ok(Json(RevokedEnrolmentKey {
+        record: revocation.key,
+        devices_revoked: devices.len(),
+    }))
 }
 
 #[derive(Debug, Default, Deserialize)]

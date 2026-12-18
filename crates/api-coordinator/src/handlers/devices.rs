@@ -1,5 +1,6 @@
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use validator::Validate;
@@ -8,6 +9,10 @@ use crate::errors::ApiError;
 use crate::extractors::auth_device::AuthDevice;
 use crate::AppState;
 use domain::AppError;
+use serde_json::json;
+
+/// The header a device sends its enrolment key in.
+pub const ENROLMENT_KEY_HEADER: &str = "x-enrolment-key";
 
 #[derive(Debug, Deserialize, Validate)]
 pub struct RegisterDeviceRequest {
@@ -29,18 +34,36 @@ pub struct RegisterDeviceResponse {
     pub ws_url: Option<String>,
 }
 
+/// `POST /devices/register`. With `DEVICE_ENROLMENT=key` it needs a valid
+/// enrolment key in `X-Enrolment-Key`; a key that is sent is checked in any
+/// mode. A refusal is 401 and does not say whether the key was unknown,
+/// revoked, expired or used up.
 pub async fn register(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(payload): Json<RegisterDeviceRequest>,
-) -> Result<Json<RegisterDeviceResponse>, ApiError> {
+) -> Result<Response, ApiError> {
     payload
         .validate()
         .map_err(|e| AppError::Validation(e.to_string()))?;
 
-    let (device, token) = state
+    let key = headers
+        .get(ENROLMENT_KEY_HEADER)
+        .map(|v| v.to_str().unwrap_or_default().trim())
+        .filter(|v| !v.is_empty());
+    let (device, token) = match state
         .device_service
-        .register(payload.lat, payload.lon)
-        .await?;
+        .register(payload.lat, payload.lon, key)
+        .await
+    {
+        Ok(registered) => registered,
+        Err(AppError::Unauthorized) => {
+            let reason = if key.is_some() { "invalid" } else { "missing" };
+            state.metrics.registrations_refused.inc(reason);
+            return Ok(enrolment_refused());
+        }
+        Err(e) => return Err(e.into()),
+    };
     state.metrics.devices_registered.inc();
 
     let ws_url = state
@@ -54,7 +77,18 @@ pub async fn register(
         token,
         shard_prefix: device.shard_prefix,
         ws_url,
-    }))
+    })
+    .into_response())
+}
+
+fn enrolment_refused() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({
+            "error": "registration needs a valid enrolment key in the X-Enrolment-Key header"
+        })),
+    )
+        .into_response()
 }
 
 #[derive(Debug, Deserialize, Validate)]

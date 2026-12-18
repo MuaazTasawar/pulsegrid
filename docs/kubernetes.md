@@ -146,6 +146,15 @@ helm test pulsegrid -n pulsegrid --logs
 
 The test pod checks that the coordinator and every worker group are ready, registers a device at `tests.lat`/`tests.lon`, asks for a WebSocket ticket (which needs a worker holding that shard) and deregisters the device again. With `tests.dispatchAlert=true` it also sends a 100 m `info` alert at that point; that is off by default because on a live release it would reach any real device standing there.
 
+When registration is controlled (`coordinator.deviceEnrolment: key`, the default when `environment` is `production`), the test needs an [enrolment key](api.md#enrolment-keys) to register its device. Without one it checks readiness and that registration is refused, passes, and says that the remaining steps were skipped. To run them all, put a key in a secret and name it:
+
+```bash
+kubectl -n pulsegrid create secret generic pulsegrid-test-key --from-literal=enrolment-key=pgek_...
+helm upgrade pulsegrid deploy/helm/pulsegrid -n pulsegrid --reuse-values --set tests.enrolmentKeySecret=pulsegrid-test-key
+```
+
+Each test run takes one of the key's places.
+
 ## Upgrades and rollbacks
 
 ```bash

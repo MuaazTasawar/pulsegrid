@@ -95,3 +95,7 @@ path = "sso_keycloak_test.rs"
 [[test]]
 name = "ha_test"
 path = "ha_test.rs"
+
+[[test]]
+name = "enrolment_test"
+path = "enrolment_test.rs"

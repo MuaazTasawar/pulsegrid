@@ -1,8 +1,14 @@
 use domain::device::Location;
 use domain::{AppError, Device, DeviceId, ServerMessage, TokenSigner};
 use infra::redis::DeviceLocationRecord;
-use infra::{DeviceLocationStore, DeviceRepository, RevocationStore, ShardRegistry, WsTicketStore};
+use infra::{
+    DeviceLocationStore, DeviceRepository, EnrolmentKeyRepository, RevocationStore, ShardRegistry,
+    WsTicketStore,
+};
 use uuid::Uuid;
+
+use crate::config::DeviceEnrolment;
+use crate::services::enrolment_service::{hash_key, looks_like_key};
 
 /// Everything the device service needs, bundled so `DeviceService::new`
 /// stays readable.
@@ -15,6 +21,9 @@ pub struct DeviceServiceParts {
     pub tickets: WsTicketStore,
     pub shards: ShardRegistry,
     pub nats: infra::nats::Client,
+    pub enrolment_keys: EnrolmentKeyRepository,
+    /// Whether registering needs an enrolment key.
+    pub enrolment: DeviceEnrolment,
     /// How long a device's location record stays in Redis.
     pub location_ttl_secs: u64,
     /// How long a revocation outlives the longest-lived token.
@@ -75,15 +84,44 @@ impl DeviceService {
         }
     }
 
-    pub async fn register(&self, lat: f64, lon: f64) -> Result<(Device, String), AppError> {
+    /// Registers a device. `enrolment_key` is what the device sent in
+    /// `X-Enrolment-Key`. A key that is sent is always checked, even when
+    /// registration is open, so the device is counted against it; without
+    /// one, registration works only when it is open. A missing or unusable
+    /// key is `Unauthorized`, with no hint of which it was.
+    pub async fn register(
+        &self,
+        lat: f64,
+        lon: f64,
+        enrolment_key: Option<&str>,
+    ) -> Result<(Device, String), AppError> {
         let location = Location::new(lat, lon)?;
         let device = Device::register(location)?;
-        self.p.repo.insert(&device).await?;
+
+        let key_id = match enrolment_key {
+            Some(key) => {
+                if !looks_like_key(key) {
+                    return Err(AppError::Unauthorized);
+                }
+                let key_id = self.p.enrolment_keys.enrol(&device, &hash_key(key)).await?;
+                Some(key_id.ok_or(AppError::Unauthorized)?)
+            }
+            None if self.p.enrolment == DeviceEnrolment::Key => return Err(AppError::Unauthorized),
+            None => {
+                self.p.repo.insert(&device).await?;
+                None
+            }
+        };
 
         if let Err(e) = self.publish_location(&device).await {
-            // Do not leave a device behind that no worker could ever verify.
+            // Do not leave a device behind that no worker could ever verify,
+            // nor a key's place taken by it.
             if let Err(cleanup) = self.p.repo.delete(device.id).await {
                 tracing::error!(error = ?cleanup, "could not roll back device registration");
+            } else if let Some(key_id) = key_id {
+                if let Err(cleanup) = self.p.enrolment_keys.release(key_id).await {
+                    tracing::warn!(%key_id, error = ?cleanup, "could not give back an enrolment key's place");
+                }
             }
             return Err(e);
         }
@@ -198,6 +236,27 @@ impl DeviceService {
             .await?;
         self.notify_device(device_id, &ServerMessage::Revoked).await;
         Ok(())
+    }
+
+    /// For devices already marked revoked in the database (a revoked
+    /// enrolment key's devices): their tokens stop working at once and any
+    /// live socket is told to close. Returns how many could not be put on
+    /// the fast list; those are still refused, by the database check.
+    pub async fn finish_revocations(&self, device_ids: &[Uuid]) -> usize {
+        let mut failed = 0;
+        for &device_id in device_ids {
+            if let Err(e) = self
+                .p
+                .revocations
+                .revoke(device_id, self.p.revocation_ttl_secs)
+                .await
+            {
+                tracing::warn!(%device_id, error = ?e, "could not add a device to the revocation list");
+                failed += 1;
+            }
+            self.notify_device(device_id, &ServerMessage::Revoked).await;
+        }
+        failed
     }
 
     /// Deregisters the device: its token stops working at once, its data is

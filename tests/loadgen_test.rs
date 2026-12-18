@@ -14,10 +14,11 @@ use tokio::net::TcpListener;
 
 const TOKEN: &str = "loadgen-test-token-0123456789";
 
-async fn start_agent(stack: &Stack, name: &str) -> String {
+async fn start_agent(stack: &Stack, name: &str, enrolment_key: Option<String>) -> String {
     let target = Target {
         coordinator: stack.url(""),
         operator_key: OPERATOR_KEY.to_owned(),
+        enrolment_key,
     };
     let agent = Agent::new(target, TOKEN.to_owned(), name.to_owned()).expect("agent");
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -47,9 +48,12 @@ fn spec(devices: usize) -> Spec {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_agents_run_together_and_their_results_add_up() {
-    let stack = Stack::start().await;
-    let a = start_agent(&stack, "a").await;
-    let b = start_agent(&stack, "b").await;
+    // Registration is controlled here, so the agents' devices register with
+    // an enrolment key, as they would against a production coordinator.
+    let stack = Stack::start_with(&[("DEVICE_ENROLMENT", "key".to_owned())]).await;
+    let key = stack.create_enrolment_key("load test", None).await;
+    let a = start_agent(&stack, "a", Some(key.clone())).await;
+    let b = start_agent(&stack, "b", Some(key)).await;
 
     let mut conductor = Conductor::new(vec![a, b], TOKEN.to_owned()).expect("conductor");
     conductor.poll = Duration::from_millis(100);
@@ -81,7 +85,7 @@ async fn two_agents_run_together_and_their_results_add_up() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_agent_refuses_a_wrong_token_and_runs_one_thing_at_a_time() {
     let stack = Stack::start().await;
-    let a = start_agent(&stack, "a").await;
+    let a = start_agent(&stack, "a", None).await;
     let http = reqwest::Client::new();
 
     let status = http

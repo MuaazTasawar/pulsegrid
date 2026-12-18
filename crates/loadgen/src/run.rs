@@ -106,6 +106,8 @@ impl Spec {
 pub struct Target {
     pub coordinator: String,
     pub operator_key: String,
+    /// Sent as `X-Enrolment-Key` when registering devices.
+    pub enrolment_key: Option<String>,
 }
 
 /// One alert frame arriving on one device's socket.
@@ -249,22 +251,40 @@ where
     }
 }
 
+/// How a device reaches the coordinator.
+#[derive(Clone)]
+struct Api {
+    http: reqwest::Client,
+    base: String,
+    /// Sent as `X-Enrolment-Key` when registering.
+    enrolment_key: Option<Arc<str>>,
+}
+
 /// Registers one device, gets a ticket, connects to the worker the
 /// coordinator names, and starts a task that reads frames until the socket
 /// ends. Registration, and the ticket with the connection (a ticket works
 /// once), are each retried like a real device would.
 async fn connect_device(
-    http: reqwest::Client,
-    base: String,
+    api: Api,
     idx: usize,
     point: (f64, f64),
     arrivals: mpsc::UnboundedSender<Arrival>,
     ready: mpsc::UnboundedSender<()>,
     retries: Arc<AtomicUsize>,
 ) -> Result<Connected> {
+    let Api {
+        http,
+        base,
+        enrolment_key,
+    } = api;
     let registered: Value = with_retries(&retries, || async {
-        http.post(format!("{base}/devices/register"))
-            .json(&json!({ "lat": point.0, "lon": point.1 }))
+        let mut request = http
+            .post(format!("{base}/devices/register"))
+            .json(&json!({ "lat": point.0, "lon": point.1 }));
+        if let Some(key) = &enrolment_key {
+            request = request.header("X-Enrolment-Key", key.as_ref());
+        }
+        request
             .send()
             .await
             .context("POST /devices/register")?
@@ -366,6 +386,11 @@ pub async fn prepare(spec: Spec, target: Target, name: String) -> Result<Prepare
     let (arrival_tx, arrival_rx) = mpsc::unbounded_channel::<Arrival>();
     let (ready_tx, mut ready_rx) = mpsc::unbounded_channel::<()>();
     let retries = Arc::new(AtomicUsize::new(0));
+    let api = Api {
+        http: http.clone(),
+        base: base.clone(),
+        enrolment_key: target.enrolment_key.as_deref().map(Arc::from),
+    };
 
     eprintln!(
         "-> registering and connecting {} devices ({} at a time)",
@@ -374,8 +399,7 @@ pub async fn prepare(spec: Spec, target: Target, name: String) -> Result<Prepare
     let results: Vec<Result<Connected>> = stream::iter(points.into_iter().enumerate())
         .map(|(idx, point)| {
             connect_device(
-                http.clone(),
-                base.clone(),
+                api.clone(),
                 idx,
                 point,
                 arrival_tx.clone(),
@@ -453,6 +477,7 @@ pub async fn prepare(spec: Spec, target: Target, name: String) -> Result<Prepare
         target: Target {
             coordinator: base,
             operator_key: target.operator_key,
+            enrolment_key: target.enrolment_key,
         },
         http,
         name,

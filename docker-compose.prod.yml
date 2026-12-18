@@ -84,6 +84,9 @@ services:
     ports: !reset []
     environment:
       PULSEGRID_ENV: production
+      # New devices need an enrolment key (see docs/api.md); set open to let
+      # anyone register.
+      DEVICE_ENROLMENT: ${DEVICE_ENROLMENT:-key}
       TRUST_PROXY_HEADERS: "true"
       RATE_LIMIT_DISABLED: "false"
       # The database URL, which contains the password, is a Docker secret too.

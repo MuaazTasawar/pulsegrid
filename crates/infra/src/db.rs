@@ -68,7 +68,7 @@ fn is_failover_state(code: &str) -> bool {
 /// reported as "service unavailable" and not as an internal error. So are
 /// lost connections and a server that refuses writes, which is what a
 /// failover looks like from here; those also make the pool reconnect.
-fn db_err(e: sqlx::Error) -> AppError {
+pub(crate) fn db_err(e: sqlx::Error) -> AppError {
     match e {
         sqlx::Error::PoolTimedOut => {
             AppError::ServiceUnavailable("the database is busy, try again shortly".into())

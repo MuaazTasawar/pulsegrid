@@ -22,10 +22,14 @@ pub enum AuditAction {
     SessionEnd,
     /// An admin ended every dashboard session.
     SessionsRevoke,
+    /// An admin made an enrolment key.
+    EnrolmentKeyCreate,
+    /// An admin revoked an enrolment key (and maybe its devices).
+    EnrolmentKeyRevoke,
 }
 
 impl AuditAction {
-    pub const ALL: [AuditAction; 9] = [
+    pub const ALL: [AuditAction; 11] = [
         AuditAction::AlertDispatch,
         AuditAction::AlertUpdate,
         AuditAction::AlertCancel,
@@ -35,6 +39,8 @@ impl AuditAction {
         AuditAction::SessionStart,
         AuditAction::SessionEnd,
         AuditAction::SessionsRevoke,
+        AuditAction::EnrolmentKeyCreate,
+        AuditAction::EnrolmentKeyRevoke,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -48,6 +54,8 @@ impl AuditAction {
             AuditAction::SessionStart => "session.start",
             AuditAction::SessionEnd => "session.end",
             AuditAction::SessionsRevoke => "sessions.revoke",
+            AuditAction::EnrolmentKeyCreate => "enrolment_key.create",
+            AuditAction::EnrolmentKeyRevoke => "enrolment_key.revoke",
         }
     }
 

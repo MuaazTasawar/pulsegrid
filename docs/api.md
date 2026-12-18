@@ -23,7 +23,7 @@ All JSON errors from the coordinator have the shape `{"error": "<message>"}`. "O
 
 | Method and path | Auth | Purpose |
 |---|---|---|
-| `POST /devices/register` | none (rate limited) | Register a device, get a token |
+| `POST /devices/register` | enrolment key when `DEVICE_ENROLMENT=key` (rate limited) | Register a device, get a token |
 | `POST /devices/ws-ticket` | device | Get a one-time WebSocket ticket and the worker's URL |
 | `PUT /devices/location` | device | Update the device's position |
 | `DELETE /devices/me` | device | Deregister the device |
@@ -34,6 +34,8 @@ All JSON errors from the coordinator have the shape `{"error": "<message>"}`. "O
 | `POST /admin/devices/{id}/revoke` | operator (admin) | Block a device and close its socket |
 | `DELETE /admin/devices/{id}` | operator (admin) | Deregister any device |
 | `GET /admin/audit` | operator (admin) | Who did what: the audit trail of privileged actions |
+| `POST /admin/enrolment-keys`, `GET /admin/enrolment-keys` | operator (admin) | Make an enrolment key; list them |
+| `POST /admin/enrolment-keys/{id}/revoke` | operator (admin) | Stop a key, and optionally the devices that used it |
 | `GET /dashboard`, `/dashboard/app.js`, `/dashboard/app.css` | none | The dashboard page and its assets |
 | `GET /dashboard/stream` | operator (viewer) | Server-Sent Events of delivery reports |
 | `GET /dashboard/devices` | operator (viewer) | Registered devices inside a circle |
@@ -50,8 +52,10 @@ All JSON errors from the coordinator have the shape `{"error": "<message>"}`. "O
 
 Registers a device at a location and issues its token. **Rate limit:** default 5 req/s, burst 10, per client IP.
 
+**Enrolment key.** With `DEVICE_ENROLMENT=key` (the default when `PULSEGRID_ENV=production`) the request needs an enrolment key, made by an admin with [`POST /admin/enrolment-keys`](#enrolment-keys), in the `X-Enrolment-Key` header. With `DEVICE_ENROLMENT=open` (the default otherwise) a key is optional, but one that is sent is still checked and counted. Each registration takes one of the key's places; deleting the device later does not give it back.
+
 ```jsonc
-// Request
+// Request (X-Enrolment-Key: pgek_...)
 { "lat": 24.8607, "lon": 67.0011 }
 
 // Response 200 (further fields may be present)
@@ -66,6 +70,7 @@ Registers a device at a location and issues its token. **Rate limit:** default 5
 |---|---|
 | `200` | Registered |
 | `400` | `lat` ∉ [-90, 90] or `lon` ∉ [-180, 180] |
+| `401` | No enrolment key when one is needed, or a key that is unknown, revoked, expired or used up. The answer does not say which. |
 | `429` | Rate limit exceeded |
 | `500` | Database or other internal failure |
 
@@ -195,16 +200,46 @@ Operator only. Each alert has its newest content, a `status` (`active`, `expired
 | `POST /admin/devices/{id}/revoke` | The device's token stops working **at once** (`ws-ticket` answers `401`), and any open socket is sent `{"type":"revoked"}` and closed. The device record stays. `204` on success. |
 | `DELETE /admin/devices/{id}` | Deregisters the device. `204` on success, `404` if unknown. |
 | `POST /admin/sessions/revoke` | Ends every dashboard sign-in session at once (operator keys are not affected). `{"revoked":true,"generation":3}`; `404` when sign-in is off. |
-| `GET /admin/audit` | The audit trail, newest first. Optional filters `operator` (a key's name, or `sso:<name>` for a signed-in person), `action` (`alert.dispatch`, `alert.update`, `alert.cancel`, `device.revoke`, `device.delete`, `access.denied`, `session.start`, `session.end`, `sessions.revoke`) and `target` (an alert or device id); `limit` (default 50, at most 200) and `before` (the smallest `id` of the previous page) for paging. An unknown action or an invalid operator name is a `400`. |
+| `GET /admin/audit` | The audit trail, newest first. Optional filters `operator` (a key's name, or `sso:<name>` for a signed-in person), `action` (`alert.dispatch`, `alert.update`, `alert.cancel`, `device.revoke`, `device.delete`, `access.denied`, `session.start`, `session.end`, `sessions.revoke`, `enrolment_key.create`, `enrolment_key.revoke`) and `target` (an alert or device id); `limit` (default 50, at most 200) and `before` (the smallest `id` of the previous page) for paging. An unknown action or an invalid operator name is a `400`. |
 
-Every successful dispatch, update and cancellation of an alert, revoke and delete is recorded with the name and role of the operator whose key was used. So is every request of a known operator that was refused, as `access.denied` with the method and path as the target and `expired` or `forbidden` as the outcome. A request with an unknown key names no one and is not recorded.
+Every successful dispatch, update and cancellation of an alert, revoke and delete, and every enrolment key made or revoked, is recorded with the name and role of the operator whose key was used. So is every request of a known operator that was refused, as `access.denied` with the method and path as the target and `expired` or `forbidden` as the outcome. A request with an unknown key names no one and is not recorded.
 
 ```json
 [{"id":42,"at":"2026-12-08T10:15:02.511Z","operator":"alice","role":"dispatcher","action":"alert.dispatch",
   "target":"6f1c...","outcome":"ok","request_id":"7d3e..."}]
 ```
 
-`outcome` is `partial` for an alert, update or cancellation that answered `207`. `role` is empty for entries written before roles existed. Send your own `X-Request-Id` to find the entry again easily.
+`outcome` is `partial` for an alert, update or cancellation that answered `207`, and for a key revocation whose devices could not all be put on the fast revocation list in Redis (they are still refused, by the database check). `role` is empty for entries written before roles existed. Send your own `X-Request-Id` to find the entry again easily.
+
+### Enrolment keys
+
+A key is `pgek_` and 43 random characters. Only its SHA-256 hash is stored, so the key is in the answer that makes it and nowhere else: keep it then. See [ADR 0015](adr/0015-enrolment-keys-for-device-registration.md).
+
+```jsonc
+// POST /admin/enrolment-keys
+{ "name": "field team, Karachi", "expires_in_seconds": 2592000, "max_devices": 500 }
+
+// Response 201
+{
+  "key": "pgek_4bX...",              // shown only here
+  "id": "0b5e...", "name": "field team, Karachi", "key_prefix": "pgek_4bX9k2Q",
+  "created_by": "alice", "created_at": "2026-12-18T09:00:00Z",
+  "expires_at": "2027-01-17T09:00:00Z", "max_devices": 500,
+  "devices_enrolled": 0, "revoked_at": null, "status": "active"
+}
+```
+
+| Field | Rule |
+|---|---|
+| `name` | Required. 1 to 64 characters, no control characters. |
+| `expires_in_seconds` | Optional, 1 to 31,536,000 (a year). Without it the key does not expire. |
+| `max_devices` | Optional, 1 to 10,000,000. Without it there is no limit. |
+
+`400` for a value outside these rules, `422` for a missing name or an unknown field.
+
+`GET /admin/enrolment-keys` lists every key, newest first, without the keys themselves. `status` is `active`, `expired`, `used_up` (`max_devices` registrations made) or `revoked`.
+
+`POST /admin/enrolment-keys/{id}/revoke` stops the key: no device can register with it any more. Devices that already did keep working, unless the body is `{"revoke_devices": true}`: then each of them is revoked as by `POST /admin/devices/{id}/revoke` (tokens stop working at once, open sockets are told and closed). Use that when a key leaked and was used to register devices that should not exist. The answer is the key, as listed, with `devices_revoked`. Revoking again is harmless and keeps the first `revoked_at`; `404` for an unknown id.
 
 ## Dashboard endpoints
 

@@ -203,6 +203,17 @@ unset new
 $COMPOSE up -d --force-recreate api-coordinator backup postgres-exporter
 ```
 
+## Device enrolment
+
+New devices need an enrolment key (`DEVICE_ENROLMENT` defaults to `key`
+here). An admin makes one per batch of devices with
+`POST /admin/enrolment-keys`, gives it a limit and an expiry, and builds it
+into the app or hands it to whoever installs it. The key is shown only in
+the answer that made it. If one leaks, revoke it with
+`{"revoke_devices": true}` to cut off the devices it registered too. Set
+`DEVICE_ENROLMENT=open` in `.env.docker` to let anyone register instead. See
+[docs/api.md](../docs/api.md#enrolment-keys).
+
 ## Check that it is closed and working
 
 From another machine (replace the names):
@@ -231,9 +242,18 @@ From any machine with the repository and Rust installed, using a real
 domain (the load generator trusts public certificates only). Keep it small:
 production rate limits are on, so a big burst is throttled by design.
 
+Registration needs an enrolment key in production (`DEVICE_ENROLMENT=key`),
+so make one for the test first, limited to the devices it will register, and
+revoke it afterwards (with an admin key):
+
 ```sh
+curl -s https://api.example.com/admin/enrolment-keys \
+    -H "X-API-Key: <an admin key>" -H "Content-Type: application/json" \
+    -d '{"name":"end-to-end proof","max_devices":8,"expires_in_seconds":3600}'
+# The answer's "key" is shown only once.
+
 cargo run --release -p loadgen -- --coordinator https://api.example.com \
-    --operator-key "<one of OPERATOR_API_KEYS>" \
+    --operator-key "<one of OPERATOR_API_KEYS>" --enrolment-key "<the pgek_ key>" \
     --devices 8 --alerts 3 --interval-ms 1000
 ```
 

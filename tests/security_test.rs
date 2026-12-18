@@ -40,6 +40,9 @@ async fn operator_endpoints_refuse_requests_without_a_valid_key() {
         (Method::POST, format!("/admin/devices/{id}/revoke")),
         (Method::DELETE, format!("/admin/devices/{id}")),
         (Method::GET, "/admin/audit".to_owned()),
+        (Method::POST, "/admin/enrolment-keys".to_owned()),
+        (Method::GET, "/admin/enrolment-keys".to_owned()),
+        (Method::POST, format!("/admin/enrolment-keys/{id}/revoke")),
     ];
 
     for (method, path) in &cases {
@@ -86,6 +89,13 @@ async fn each_role_reaches_only_its_own_routes() {
         (Method::POST, format!("/admin/devices/{id}/revoke"), 2),
         (Method::DELETE, format!("/admin/devices/{id}"), 2),
         (Method::GET, "/admin/audit".to_owned(), 2),
+        (Method::POST, "/admin/enrolment-keys".to_owned(), 2),
+        (Method::GET, "/admin/enrolment-keys".to_owned(), 2),
+        (
+            Method::POST,
+            format!("/admin/enrolment-keys/{id}/revoke"),
+            2,
+        ),
     ];
     let keys = [(VIEWER_KEY, 0u8), (DISPATCHER_KEY, 1), (OPERATOR_KEY, 2)];
 

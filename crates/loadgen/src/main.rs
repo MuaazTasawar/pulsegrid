@@ -51,6 +51,10 @@ struct TargetArgs {
     /// Operator API key. Default: OPERATOR_API_KEYS from the environment or ./.env.
     #[arg(long)]
     operator_key: Option<String>,
+    /// Enrolment key the devices register with, for a coordinator that
+    /// needs one (DEVICE_ENROLMENT=key).
+    #[arg(long, env = "PULSEGRID_ENROLMENT_KEY", hide_env_values = true)]
+    enrolment_key: Option<String>,
 }
 
 impl TargetArgs {
@@ -58,6 +62,7 @@ impl TargetArgs {
         Ok(Target {
             coordinator: self.coordinator,
             operator_key: find_operator_key(self.operator_key)?,
+            enrolment_key: self.enrolment_key.filter(|k| !k.trim().is_empty()),
         })
     }
 }

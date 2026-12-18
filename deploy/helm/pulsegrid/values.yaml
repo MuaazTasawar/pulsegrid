@@ -67,6 +67,10 @@ coordinator:
     auditDays: 730
     sweepIntervalMinutes: 60
   alertStreamMaxAgeSecs: 3600
+  # Who may register a device (DEVICE_ENROLMENT): key (needs an enrolment
+  # key made with POST /admin/enrolment-keys) or open (anyone). Empty: key
+  # when environment is production, open otherwise.
+  deviceEnrolment: ""
   # Dashboard sign-in through an OpenID Connect provider (Keycloak, Entra
   # ID, Okta, Google, ...). The client secret goes in
   # secrets.oidcClientSecret, or under oidc-client-secret in an existing
@@ -235,3 +239,7 @@ tests:
   # release it would reach any real device standing there. The first entry
   # of OPERATOR_API_KEYS must be allowed to dispatch.
   dispatchAlert: false
+  # Name of a secret whose `enrolment-key` entry is a key made with
+  # POST /admin/enrolment-keys. Needed to test more than readiness when
+  # registration is controlled; each test run uses one of the key's places.
+  enrolmentKeySecret: ""

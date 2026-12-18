@@ -90,6 +90,10 @@ spec:
               value: {{ $c.alertStreamMaxAgeSecs | quote }}
             - name: NATS_STREAM_REPLICAS
               value: {{ $.Values.config.natsStreamReplicas | quote }}
+            {{- with $c.deviceEnrolment }}
+            - name: DEVICE_ENROLMENT
+              value: {{ . | quote }}
+            {{- end }}
             {{- if $c.sso.enabled }}
             - name: OIDC_ISSUER_URL
               value: {{ $c.sso.issuerUrl | quote }}

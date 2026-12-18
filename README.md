@@ -59,7 +59,7 @@ and one **test crate**:
 
 | Crate | Role |
 |---|---|
-| `integration-tests` (`tests/`) | 68 integration and end-to-end tests that start real Postgres, Redis and NATS with `testcontainers`, and, for the end-to-end ones, run the real coordinator and worker in-process. |
+| `integration-tests` (`tests/`) | 73 integration and end-to-end tests that start real Postgres, Redis and NATS with `testcontainers`, and, for the end-to-end ones, run the real coordinator and worker in-process. |
 
 ---
 
@@ -199,7 +199,7 @@ The start order does not matter any more: a device learns where to connect from 
 
 **By hand**, the full path:
 
-**1. Register a device** (Karachi) and note `device_id`, `token` and `shard_prefix`:
+**1. Register a device** (Karachi) and note `device_id`, `token` and `shard_prefix`. Registration is open in development; in production the device also sends an enrolment key that an admin made, as `-H "X-Enrolment-Key: pgek_..."` ([enrolment keys](docs/api.md#enrolment-keys)).
 
 ```bash
 curl -s -X POST http://localhost:8090/devices/register \
@@ -323,16 +323,17 @@ These are listed so no one mistakes the system for something it isn't.
 7. **No exactly-once guarantee** ([Reliability & Failure Behavior](docs/operations.md#reliability--failure-behavior)).
 8. **`total_devices_notified` in the dispatch response is a Postgres count** of registered devices, not a count of live deliveries ([POST /alerts](docs/api.md#post-alerts)). Use the telemetry or `GET /alerts/{id}` for live numbers.
 9. **After a worker crash, tickets name the dead worker until its lease expires** (default 30 s).
-10. **Operator identity is a name tied to a static key** ([What is not covered](docs/security.md#what-is-not-covered)): changes are audited per operator, and keys have a role and an optional expiry. For people, the dashboard has sign-in through an OpenID Connect provider; scripts still use keys. Device registration is open (rate limited only).
+10. **Operator identity is a name tied to a static key** ([What is not covered](docs/security.md#what-is-not-covered)): changes are audited per operator, and keys have a role and an optional expiry. For people, the dashboard has sign-in through an OpenID Connect provider; scripts still use keys.
 11. **TLS comes only from the production overlay** (Caddy, [`deploy/PRODUCTION.md`](deploy/PRODUCTION.md)) or your Kubernetes ingress, and Postgres, Redis and NATS are single instances in the base and production Compose files. The services can use a NATS cluster, Redis Sentinel and a Postgres failover endpoint ([Operations](docs/operations.md)), and `docker-compose.ha.yml` shows the first two; the Helm chart expects all three to be run separately.
-12. **The dashboard shows real device positions** to anyone with an operator key (capped at 500 per request) and needs internet access for Leaflet and map tiles.
+12. **An enrolment key is shared by a batch of devices.** In production a device needs one to register; whoever has a copy can register devices until it is revoked, expires or runs out of places ([ADR 0015](docs/adr/0015-enrolment-keys-for-device-registration.md)). Keys are managed through the API only. Outside production registration is open (rate limited only) unless `DEVICE_ENROLMENT=key` is set.
+13. **The dashboard shows real device positions** to anyone with an operator key (capped at 500 per request) and needs internet access for Leaflet and map tiles.
 
 **Operations**
 
-13. **The compose app services read `.env.docker`, not `.env`.** Create it with `.\scripts\gen-secrets.ps1 -Docker` ([Run everything in Docker](#run-everything-in-docker)). Its secrets differ from `.env`, so a host-run process and a container do not accept each other's tokens.
-14. **Registering many devices at once is slow on a dev machine** (database pool contention, [What this does not show](docs/benchmarks.md#what-this-does-not-show)).
-15. **The Docker build is a full release compile** and takes many minutes without a warm BuildKit cache.
-16. **The Rust version is pinned** (`rust-toolchain.toml`, CI, Dockerfile). Upgrading is a deliberate change: bump all three, fix whatever the new lints report, commit.
+14. **The compose app services read `.env.docker`, not `.env`.** Create it with `.\scripts\gen-secrets.ps1 -Docker` ([Run everything in Docker](#run-everything-in-docker)). Its secrets differ from `.env`, so a host-run process and a container do not accept each other's tokens.
+15. **Registering many devices at once is slow on a dev machine** (database pool contention, [What this does not show](docs/benchmarks.md#what-this-does-not-show)).
+16. **The Docker build is a full release compile** and takes many minutes without a warm BuildKit cache.
+17. **The Rust version is pinned** (`rust-toolchain.toml`, CI, Dockerfile). Upgrading is a deliberate change: bump all three, fix whatever the new lints report, commit.
 
 ---
 
@@ -366,9 +367,9 @@ These are listed so no one mistakes the system for something it isn't.
 - [x] Failover of Postgres, Redis (Sentinel) and NATS (cluster) without restarting the services
 - [x] Nightly load run in CI: three load agents against the chart in a three-node kind cluster
 - [x] Alert lifecycle: cancel, update and expire an alert, with the devices told live or on reconnect
+- [x] Controlled device registration with enrolment keys that expire, run out and can be revoked with their devices
 
 **Next**
-- [ ] Controlled device registration with enrolment keys
 - [ ] Failures under load: lose a worker, Redis or NATS with thousands of devices connected, and measure recovery
 - [ ] Polygon alert areas
 - [ ] Published benchmark results at 10,000+ devices on separate hosts

@@ -37,6 +37,13 @@ spec:
           value: {{ .Values.tests.lon | quote }}
         - name: DISPATCH_ALERT
           value: {{ .Values.tests.dispatchAlert | quote }}
+        {{- with .Values.tests.enrolmentKeySecret }}
+        - name: ENROLMENT_KEY
+          valueFrom:
+            secretKeyRef:
+              name: {{ . | quote }}
+              key: enrolment-key
+        {{- end }}
         {{- if .Values.tests.dispatchAlert }}
         {{- include "pulsegrid.secretEnv" (dict "ctx" . "name" "OPERATOR_API_KEYS" "key" "operator-api-keys") | nindent 8 }}
         {{- end }}
@@ -57,9 +64,19 @@ spec:
           done
 
           echo "-> registering a device at ($LAT, $LON)"
-          device=$(curl -fsS --max-time 5 -X POST "$COORDINATOR/devices/register" \
+          key="${ENROLMENT_KEY:-}"
+          status=$(curl -sS --max-time 5 -o /tmp/device.json -w '%{http_code}' \
+            -X POST "$COORDINATOR/devices/register" \
+            ${key:+-H "X-Enrolment-Key: $key"} \
             -H 'Content-Type: application/json' -d "{\"lat\":$LAT,\"lon\":$LON}") \
-            || fail "registration refused"
+            || fail "registration request failed"
+          if [ "$status" = "401" ] && [ -z "$key" ]; then
+            echo "   refused without an enrolment key, as it should be (DEVICE_ENROLMENT=key)"
+            echo "OK, but the ticket and alert steps were SKIPPED: set tests.enrolmentKeySecret to run them"
+            exit 0
+          fi
+          [ "$status" = "200" ] || fail "registration answered $status: $(cat /tmp/device.json)"
+          device=$(cat /tmp/device.json)
           token=$(echo "$device" | field token)
           shard=$(echo "$device" | field shard_prefix)
           [ -n "$token" ] || fail "no token in $device"

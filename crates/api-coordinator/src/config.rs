@@ -28,6 +28,16 @@ pub enum JwtConfig {
     },
 }
 
+/// Who may register a device (`DEVICE_ENROLMENT`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceEnrolment {
+    /// Anyone may register (the default outside production).
+    Open,
+    /// `POST /devices/register` needs a valid enrolment key in the
+    /// `X-Enrolment-Key` header (the default in production).
+    Key,
+}
+
 /// A rate limit: `per_sec` requests per second per client, with room for
 /// `burst` requests at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +86,8 @@ pub struct Config {
     /// `STARTUP_WAIT_SECS`: how long to wait at startup for dependencies that
     /// are not reachable yet. 0 tries each of them once.
     pub startup_wait_secs: u64,
+    /// `DEVICE_ENROLMENT`: open registration, or enrolment keys only.
+    pub device_enrolment: DeviceEnrolment,
     /// Dashboard sign-in through an OpenID Connect provider (`OIDC_*`).
     pub sso: Option<crate::sso::SsoConfig>,
 }
@@ -325,6 +337,21 @@ impl Config {
             return Err(cfg_err("STARTUP_WAIT_SECS must be at most 3600"));
         }
 
+        let device_enrolment = match get("DEVICE_ENROLMENT")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            None | Some("") if production => DeviceEnrolment::Key,
+            None | Some("") => DeviceEnrolment::Open,
+            Some("open") => DeviceEnrolment::Open,
+            Some("key") => DeviceEnrolment::Key,
+            Some(other) => {
+                return Err(cfg_err(format!(
+                    "DEVICE_ENROLMENT must be 'open' or 'key', got '{other}'"
+                )))
+            }
+        };
+
         Ok(Self {
             environment,
             database_url,
@@ -344,6 +371,7 @@ impl Config {
             alert_stream_max_age_secs,
             nats_stream_replicas,
             startup_wait_secs,
+            device_enrolment,
             sso,
         })
     }
@@ -472,6 +500,42 @@ mod tests {
             v.insert(key, value);
             assert!(load(&v).is_err(), "{key}={value} should be rejected");
         }
+    }
+
+    #[test]
+    fn registration_needs_a_key_by_default_only_in_production() {
+        assert_eq!(
+            load(&base()).unwrap().device_enrolment,
+            DeviceEnrolment::Open
+        );
+
+        let strong = "s".repeat(40);
+        let key = "k".repeat(40);
+        let mut prod = base();
+        prod.insert("PULSEGRID_ENV", "production");
+        prod.insert("JWT_SECRET", &strong);
+        prod.insert("OPERATOR_API_KEYS", &key);
+        assert_eq!(load(&prod).unwrap().device_enrolment, DeviceEnrolment::Key);
+
+        for (value, want) in [
+            ("open", DeviceEnrolment::Open),
+            (" KEY ", DeviceEnrolment::Key),
+            ("", DeviceEnrolment::Key),
+        ] {
+            let mut v = prod.clone();
+            v.insert("DEVICE_ENROLMENT", value);
+            assert_eq!(load(&v).unwrap().device_enrolment, want, "{value:?}");
+        }
+        let mut dev_key = base();
+        dev_key.insert("DEVICE_ENROLMENT", "key");
+        assert_eq!(
+            load(&dev_key).unwrap().device_enrolment,
+            DeviceEnrolment::Key
+        );
+
+        let mut bad = base();
+        bad.insert("DEVICE_ENROLMENT", "closed");
+        assert!(load(&bad).is_err());
     }
 
     #[test]

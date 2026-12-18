@@ -24,6 +24,7 @@ pub struct Metrics {
     pub http_requests: Arc<Family<Counter>>,
     pub http_duration: Arc<Family<Histogram>>,
     pub devices_registered: Arc<Counter>,
+    pub registrations_refused: Arc<CounterVec>,
     pub devices_deleted: Arc<Counter>,
     pub ws_tickets_issued: Arc<Counter>,
     pub shard_changes: Arc<Counter>,
@@ -70,6 +71,11 @@ impl Metrics {
             ),
             devices_registered: registry
                 .counter("pulsegrid_devices_registered_total", "Devices registered."),
+            registrations_refused: registry.counter_vec(
+                "pulsegrid_device_registrations_refused_total",
+                "Device registrations refused for their enrolment key, by reason (missing, invalid).",
+                "reason",
+            ),
             devices_deleted: registry.counter(
                 "pulsegrid_devices_deleted_total",
                 "Devices deregistered by their owner or an operator.",

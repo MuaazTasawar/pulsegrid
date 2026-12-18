@@ -28,6 +28,7 @@ All configuration is via environment variables (a `.env` file is loaded with `do
 | `OIDC_SESSION_TTL_SECS` | coordinator | ❌ | `28800` | How long a dashboard session lasts (8 hours); 300 to 604800. Sessions do not renew themselves. |
 | `COORDINATOR_PORT` | coordinator | ❌ | `8080` | HTTP listen port (`.env.example` sets `8090`). |
 | `LOG_FORMAT` | both | ❌ | `pretty` | `pretty` or `json` (one JSON object per line). |
+| `DEVICE_ENROLMENT` | coordinator | ❌ | `key` in production, `open` otherwise | `key`: `POST /devices/register` needs an enrolment key (`X-Enrolment-Key`) that an admin made with `POST /admin/enrolment-keys`. `open`: anyone may register, and a key that is sent is still checked. Anything else stops the service from starting. In the Helm chart: `coordinator.deviceEnrolment`. |
 | `RATE_LIMIT_REGISTER_PER_SEC` / `_BURST` | coordinator | ❌ | `5` / `10` in `.env.example` | Registration limit: requests **per second** per client IP, plus a burst allowance. |
 | `RATE_LIMIT_LOCATION_PER_SEC` / `_BURST` | coordinator | ❌ | `10` / `20` in `.env.example` | Limit for device calls such as location updates, and for operator reads. |
 | `RATE_LIMIT_ALERTS_PER_SEC` / `_BURST` | coordinator | ❌ | `2` / `5` in `.env.example` | Limit for `POST /alerts`. |

@@ -148,6 +148,10 @@
           "type": "integer",
           "minimum": 1
         },
+        "deviceEnrolment": {
+          "type": "string",
+          "enum": ["", "open", "key"]
+        },
         "sso": {
           "type": "object",
           "additionalProperties": false,
@@ -515,6 +519,9 @@
         },
         "dispatchAlert": {
           "type": "boolean"
+        },
+        "enrolmentKeySecret": {
+          "type": "string"
         }
       }
     }
