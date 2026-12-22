@@ -213,8 +213,8 @@ pub async fn build_state(config: &Config) -> Result<AppState, AppError> {
     })
 }
 
-/// Starts the long-running background jobs (the retention sweep and the
-/// delivery-telemetry feed for the dashboard). Tests that build the state
+/// Starts the long-running background jobs (the retention sweep, the
+/// delivery-telemetry feed for the dashboard and the alert stream's keeper). Tests that build the state
 /// skip this on purpose.
 pub fn start_background_tasks(state: &AppState, config: &Config) -> Vec<JoinHandle<()>> {
     vec![
@@ -222,6 +222,11 @@ pub fn start_background_tasks(state: &AppState, config: &Config) -> Vec<JoinHand
             config.retention_sweep_interval_minutes * 60,
         )),
         state.telemetry.spawn(state.nats.clone()),
+        infra::nats::spawn_stream_keeper(
+            state.nats.clone(),
+            Duration::from_secs(config.alert_stream_max_age_secs),
+            config.nats_stream_replicas,
+        ),
     ]
 }
 

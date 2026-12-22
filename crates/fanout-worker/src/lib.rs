@@ -1,3 +1,4 @@
+pub mod catch_up;
 pub mod config;
 pub mod connection_registry;
 pub mod control;
@@ -159,7 +160,8 @@ pub async fn build_state(config: Config) -> Result<WorkerState, AppError> {
 }
 
 /// Starts the lease renewal (fixed shards) or the pool's rebalancing loop,
-/// the per-shard alert subscribers and the control message subscriber.
+/// the per-shard alert subscribers, the control message subscriber and the
+/// alert stream's keeper.
 /// Abort the handles to stop them; per-shard subscriptions are stopped with
 /// `state.subscriptions.stop_all()`.
 pub fn start_background_tasks(state: &WorkerState) -> Vec<JoinHandle<()>> {
@@ -177,6 +179,11 @@ pub fn start_background_tasks(state: &WorkerState) -> Vec<JoinHandle<()>> {
         Ownership::Pool(pool) => tasks.push(pool.spawn(state)),
     }
     tasks.push(control::spawn_control_subscriber(state));
+    tasks.push(infra::nats::spawn_stream_keeper(
+        state.nats.clone(),
+        Duration::from_secs(state.config.alert_stream_max_age_secs),
+        state.config.nats_stream_replicas,
+    ));
     tasks
 }
 

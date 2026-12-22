@@ -68,6 +68,84 @@ impl<'de> Deserialize<'de> for Hist {
     }
 }
 
+/// What happened to connections and to sending in a run with `--reconnect`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct RecoveryReport {
+    /// Connections that ended without the device wanting it.
+    pub connections_lost: usize,
+    /// Connections dropped by `--drop-per-sec`.
+    pub dropped_on_purpose: usize,
+    /// Tries to reconnect that failed.
+    pub failed_reconnects: usize,
+    /// Devices not connected, or not done with their replay, at the end.
+    pub devices_down_at_end: usize,
+    /// From losing the connection to having a new one.
+    pub reconnect_time: Hist,
+    /// From losing the connection to the end of the new one's replay: how
+    /// long a device was without alerts.
+    pub recovery_time: Hist,
+    /// Alert frames that arrived before that replay was complete.
+    pub caught_up_deliveries: u64,
+    /// The longest time in which no alert was accepted in full.
+    pub send_outage_secs: f64,
+    /// The last alert was refused.
+    pub sending_down_at_end: bool,
+}
+
+impl RecoveryReport {
+    fn add(&mut self, other: &RecoveryReport) {
+        self.connections_lost += other.connections_lost;
+        self.dropped_on_purpose += other.dropped_on_purpose;
+        self.failed_reconnects += other.failed_reconnects;
+        self.devices_down_at_end += other.devices_down_at_end;
+        // Same bounds everywhere, so adding cannot fail.
+        for (mine, theirs) in [
+            (&mut self.reconnect_time, &other.reconnect_time),
+            (&mut self.recovery_time, &other.recovery_time),
+        ] {
+            mine.0.add(&theirs.0).expect("same bounds");
+        }
+        self.caught_up_deliveries += other.caught_up_deliveries;
+        self.send_outage_secs = self.send_outage_secs.max(other.send_outage_secs);
+        self.sending_down_at_end |= other.sending_down_at_end;
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "connections_lost": self.connections_lost,
+            "dropped_on_purpose": self.dropped_on_purpose,
+            "failed_reconnects": self.failed_reconnects,
+            "devices_down_at_end": self.devices_down_at_end,
+            "reconnect_ms": summarize(&self.reconnect_time.0),
+            "recovery_ms": summarize(&self.recovery_time.0),
+            "caught_up_deliveries": self.caught_up_deliveries,
+            "send_outage_secs": self.send_outage_secs,
+            "sending_down_at_end": self.sending_down_at_end,
+        })
+    }
+
+    fn print(&self) {
+        println!(
+            "recovery:   {} connections lost, {} dropped on purpose, {} failed reconnect(s), {} device(s) still down",
+            self.connections_lost,
+            self.dropped_on_purpose,
+            self.failed_reconnects,
+            self.devices_down_at_end
+        );
+        println!(
+            "            alerts could not be sent for {:.1} s{}",
+            self.send_outage_secs,
+            if self.sending_down_at_end {
+                ", and still cannot"
+            } else {
+                ""
+            }
+        );
+        print_latency("loss to reconnected", &summarize(&self.reconnect_time.0));
+        print_latency("loss to caught up", &summarize(&self.recovery_time.0));
+    }
+}
+
 /// What one load generator (one machine) measured in one run.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct MachineReport {
@@ -98,6 +176,9 @@ pub struct MachineReport {
     pub post_latency: Hist,
     /// Examples of what went wrong, for the report.
     pub errors: Vec<String>,
+    /// Only in a run with `--reconnect`.
+    #[serde(default)]
+    pub recovery: Option<RecoveryReport>,
 }
 
 /// Several machines' reports, put together.
@@ -113,10 +194,13 @@ pub struct Combined {
     pub alerts_failed: usize,
     pub expected_deliveries: usize,
     pub unique_deliveries: usize,
+    /// Measured alerts that did not reach every connected device.
+    pub alerts_incomplete: usize,
     pub duplicate_deliveries: u64,
     pub window_secs: f64,
     pub delivery_latency: Histogram<u64>,
     pub post_latency: Histogram<u64>,
+    pub recovery: Option<RecoveryReport>,
 }
 
 impl Combined {
@@ -129,12 +213,19 @@ impl Combined {
             .flat_map(|m| m.measured_alerts.iter().copied())
             .collect();
         let devices_connected: usize = machines.iter().map(|m| m.devices_connected).sum();
-        let unique_deliveries: usize = machines
+        let reached: Vec<usize> = measured
             .iter()
-            .flat_map(|m| m.devices_reached.iter())
-            .filter(|(id, _)| measured.contains(id))
-            .map(|(_, n)| *n)
-            .sum();
+            .map(|id| {
+                machines
+                    .iter()
+                    .filter_map(|m| m.devices_reached.get(id))
+                    .sum()
+            })
+            .collect();
+        let mut recovery: Option<RecoveryReport> = None;
+        for r in machines.iter().filter_map(|m| m.recovery.as_ref()) {
+            recovery.get_or_insert_with(Default::default).add(r);
+        }
         let mut per_worker = BTreeMap::new();
         let mut delivery = new_hist();
         let mut post = new_hist();
@@ -155,12 +246,14 @@ impl Combined {
             alerts_measured: measured.len(),
             alerts_failed: machines.iter().map(|m| m.alerts_failed).sum(),
             expected_deliveries: measured.len() * devices_connected,
-            unique_deliveries,
+            unique_deliveries: reached.iter().sum(),
+            alerts_incomplete: reached.iter().filter(|n| **n < devices_connected).count(),
             duplicate_deliveries: machines.iter().map(|m| m.duplicate_deliveries).sum(),
             // The machines start together, so the longest window covers them all.
             window_secs: machines.iter().map(|m| m.window_secs).fold(0.0, f64::max),
             delivery_latency: delivery,
             post_latency: post,
+            recovery,
             machines,
         }
     }
@@ -183,7 +276,7 @@ impl Combined {
 
     /// The JSON report. With one machine it has exactly the fields a
     /// single run always had, which `bench.ps1` and `bench-summary.ps1` read;
-    /// with several it adds `machines`.
+    /// with several it adds `machines`, and with `--reconnect` `recovery`.
     pub fn to_json(&self, warmup_alerts: usize, interval_ms: u64) -> Value {
         let mut report = json!({
             "devices_requested": self.devices_requested,
@@ -197,6 +290,7 @@ impl Combined {
             "interval_ms": interval_ms,
             "expected_deliveries": self.expected_deliveries,
             "unique_deliveries": self.unique_deliveries,
+            "alerts_incomplete": self.alerts_incomplete,
             "duplicate_deliveries": self.duplicate_deliveries,
             "delivery_ratio": self.delivery_ratio(),
             "window_secs": self.window_secs,
@@ -204,6 +298,9 @@ impl Combined {
             "delivery_latency_ms": summarize(&self.delivery_latency),
             "post_alerts_ms": summarize(&self.post_latency),
         });
+        if let Some(recovery) = &self.recovery {
+            report["recovery"] = recovery.to_json();
+        }
         if self.machines.len() > 1 {
             report["machines"] = self
                 .machines
@@ -259,6 +356,9 @@ impl Combined {
             self.deliveries_per_sec(),
             self.window_secs
         );
+        if let Some(recovery) = &self.recovery {
+            recovery.print();
+        }
         println!("latency, request sent -> frame received on the device:");
         print_latency("delivery", &summarize(&self.delivery_latency));
         print_latency("POST /alerts returns", &summarize(&self.post_latency));
@@ -377,6 +477,13 @@ mod tests {
             // replayed alert and a warm-up alert are not counted.
             devices_reached: BTreeMap::from([(a1, 10), (a2, 10), (b1, 9), (old, 10), (warmup, 10)]),
             window_secs: 2.0,
+            recovery: Some(RecoveryReport {
+                connections_lost: 6,
+                recovery_time: hist(&[1_000_000; 6]),
+                send_outage_secs: 1.0,
+                sending_down_at_end: true,
+                ..Default::default()
+            }),
             ..Default::default()
         };
         let b = MachineReport {
@@ -391,6 +498,12 @@ mod tests {
             devices_reached: BTreeMap::from([(a1, 5), (a2, 5), (b1, 5)]),
             duplicate_deliveries: 2,
             window_secs: 4.0,
+            recovery: Some(RecoveryReport {
+                connections_lost: 4,
+                recovery_time: hist(&[2_000_000; 4]),
+                send_outage_secs: 3.5,
+                ..Default::default()
+            }),
             ..Default::default()
         };
         let m = Combined::merge(vec![a, b]);
@@ -401,6 +514,8 @@ mod tests {
         assert_eq!(m.alerts_measured, 3);
         assert_eq!(m.expected_deliveries, 45);
         assert_eq!(m.unique_deliveries, 10 + 10 + 9 + 5 + 5 + 5);
+        // b1 missed one device.
+        assert_eq!(m.alerts_incomplete, 1);
         assert_eq!(m.duplicate_deliveries, 2);
         assert_eq!(m.window_secs, 4.0);
         assert!((m.deliveries_per_sec() - 44.0 / 4.0).abs() < 1e-9);
@@ -408,6 +523,10 @@ mod tests {
         let json = m.to_json(2, 500);
         assert_eq!(json["unique_deliveries"], 44);
         assert_eq!(json["machines"].as_array().unwrap().len(), 2);
+        assert_eq!(json["recovery"]["connections_lost"], 10);
+        assert_eq!(json["recovery"]["recovery_ms"]["samples"], 10);
+        assert_eq!(json["recovery"]["send_outage_secs"], 3.5);
+        assert_eq!(json["recovery"]["sending_down_at_end"], true);
         let single = Combined::merge(vec![m.machines[0].clone()]).to_json(2, 500);
         assert!(single.get("machines").is_none());
     }

@@ -44,7 +44,7 @@ flowchart LR
 
 ## Nightly load run
 
-`.github/workflows/nightly-load.yml` runs every night at 02:23 UTC and on demand. It installs the chart in a three-node kind cluster, drives three load agents with `loadgen conduct`, checks the merged result against thresholds, compares it with the previous night, and keeps it as an artifact. See [Benchmarks](benchmarks.md#nightly-load-run).
+`.github/workflows/nightly-load.yml` runs every night at 02:23 UTC and on demand. It installs the chart in a three-node kind cluster, drives three load agents with `loadgen conduct`, checks the merged result against thresholds, compares it with the previous night, and keeps it as an artifact. Then it kills a worker, Redis and NATS in turn while devices are connected, and checks that every device comes back and no accepted alert is missing. See [Benchmarks](benchmarks.md#nightly-load-run).
 
 ## Dependency audit
 

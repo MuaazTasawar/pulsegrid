@@ -1,4 +1,6 @@
 target/
+fuzz/
+backups/
 .git/
 .github/
 .idea/

@@ -59,7 +59,7 @@ and one **test crate**:
 
 | Crate | Role |
 |---|---|
-| `integration-tests` (`tests/`) | 73 integration and end-to-end tests that start real Postgres, Redis and NATS with `testcontainers`, and, for the end-to-end ones, run the real coordinator and worker in-process. |
+| `integration-tests` (`tests/`) | 77 integration and end-to-end tests that start real Postgres, Redis and NATS with `testcontainers`, and, for the end-to-end ones, run the real coordinator and worker in-process. |
 
 ---
 
@@ -312,7 +312,7 @@ These are listed so no one mistakes the system for something it isn't.
 **Measurement and testing**
 
 1. **Benchmarks come from one machine at one load level.** Single runs vary a lot in the tail; `scripts\bench-repeat.ps1` measures that spread ([Run-to-run variance](docs/benchmarks.md#run-to-run-variance)). Quote no number from this repository as a capacity claim.
-2. **No automated tests for TLS, real devices or multiple hosts.** Postgres, Redis and NATS outages are tested for a few seconds each ([Reliability & Failure Behavior](docs/operations.md#reliability--failure-behavior)); long outages and the loss of NATS's stored stream are not.
+2. **No automated tests for TLS, real devices or multiple hosts.** Postgres, Redis and NATS outages are tested for a few seconds each ([Reliability & Failure Behavior](docs/operations.md#reliability--failure-behavior)); the nightly [failure runs](docs/benchmarks.md#failures-under-load) kill a worker, Redis and NATS under load. Long outages are not tested.
 3. **The CI workflow, including the Docker build, only proves what it runs.** It is configured in `.github/workflows/ci.yml`; check the Actions tab for the current result.
 
 **Behavior and design**
@@ -368,9 +368,9 @@ These are listed so no one mistakes the system for something it isn't.
 - [x] Nightly load run in CI: three load agents against the chart in a three-node kind cluster
 - [x] Alert lifecycle: cancel, update and expire an alert, with the devices told live or on reconnect
 - [x] Controlled device registration with enrolment keys that expire, run out and can be revoked with their devices
+- [x] Failures under load: a worker, Redis and NATS killed every night with thousands of devices connected, and the recovery measured
 
 **Next**
-- [ ] Failures under load: lose a worker, Redis or NATS with thousands of devices connected, and measure recovery
 - [ ] Polygon alert areas
 - [ ] Published benchmark results at 10,000+ devices on separate hosts
 

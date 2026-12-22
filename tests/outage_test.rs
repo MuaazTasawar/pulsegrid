@@ -9,7 +9,10 @@ mod common;
 
 use std::time::{Duration, Instant};
 
+use common::ha::Endpoint;
 use common::{Device, Frame, Stack, OPERATOR_KEY};
+use domain::protocol::ALERT_STREAM_NAME;
+use fanout_worker::connection_registry::CONNECTION_CHANNEL_CAPACITY;
 use serde_json::{json, Value};
 
 const CENTER: (f64, f64) = (24.8607, 67.0011);
@@ -229,6 +232,94 @@ async fn nats_outage_reports_failed_shards_then_delivery_resumes() {
     stack.start_nats().await;
     stack.wait_ready_status(200, RECOVERY).await;
     alerts_flow_again(&stack, &mut socket).await;
+}
+
+/// NATS comes back without its data, as a server whose disk was lost would.
+/// The services make the alert stream again instead of answering `207` until
+/// someone restarts them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_alert_stream_is_made_again_after_nats_loses_its_data() {
+    let stack = Stack::start().await;
+    let device = stack.register(CENTER.0, CENTER.1).await;
+    let mut socket = stack.connect(&device).await;
+    socket.finish_replay().await;
+
+    let client = infra::nats::connect(&stack.nats_url)
+        .await
+        .expect("connect to nats");
+    infra::nats::jetstream::new(client)
+        .delete_stream(ALERT_STREAM_NAME)
+        .await
+        .expect("delete the stream");
+    stack.stop_nats().await;
+    stack.start_nats().await;
+
+    stack.wait_ready_status(200, RECOVERY).await;
+    let delivered = alerts_flow_again(&stack, &mut socket).await;
+    // It is stored again too: a device that was not there is sent it.
+    let late = stack.register(CENTER.0, CENTER.1).await;
+    let replay = stack.connect(&late).await.finish_replay().await;
+    assert!(
+        replay.alerts.iter().any(|a| a["id"] == delivered.as_str()),
+        "the alert was not stored"
+    );
+}
+
+/// Only the worker loses NATS; the coordinator keeps sending alerts. The
+/// devices notice nothing (their sockets stay open), so they would never ask
+/// for a replay: the worker has to fetch what it missed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_that_lost_nats_catches_up_for_its_connected_devices() {
+    let mut stack = Stack::start().await;
+    let nats_port: u16 = stack
+        .nats_url
+        .rsplit(':')
+        .next()
+        .and_then(|p| p.trim_end_matches('/').parse().ok())
+        .expect("port of NATS");
+    let link = Endpoint::start(nats_port).await;
+    stack
+        .restart_worker_with_nats(&format!("nats://127.0.0.1:{}", link.port))
+        .await;
+    let device = stack.register(CENTER.0, CENTER.1).await;
+    let mut socket = stack.connect(&device).await;
+    socket.finish_replay().await;
+    let (status, before, _) = post_alert(&stack).await;
+    assert_eq!(status, 200, "{before}");
+    let first = socket.next_alert(Duration::from_secs(10)).await;
+    assert_eq!(first.expect("live alert")["id"], before["alert_id"]);
+
+    // Nothing listens on port 1.
+    link.move_to(1);
+    let worker_nats = stack.worker.as_ref().expect("worker").state.nats.clone();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while infra::nats::is_connected(&worker_nats) {
+        assert!(Instant::now() < deadline, "the worker still has NATS");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let mut missed = Vec::new();
+    // More than a device's queue holds.
+    for _ in 0..CONNECTION_CHANNEL_CAPACITY + 6 {
+        let (status, body, _) = post_alert(&stack).await;
+        assert_eq!(status, 200, "{body}");
+        missed.push(body["alert_id"].clone());
+    }
+    assert!(
+        socket.next_alert(Duration::from_secs(2)).await.is_none(),
+        "an alert arrived without NATS"
+    );
+
+    link.move_to(nats_port);
+    let mut received = Vec::new();
+    while let Some(alert) = socket.next_alert(Duration::from_secs(10)).await {
+        received.push(alert["id"].clone());
+    }
+    assert_eq!(received, missed, "each missed alert once, in order");
+
+    let (status, after, _) = post_alert(&stack).await;
+    assert_eq!(status, 200, "{after}");
+    let live = socket.next_alert(Duration::from_secs(10)).await;
+    assert_eq!(live.expect("live alert")["id"], after["alert_id"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

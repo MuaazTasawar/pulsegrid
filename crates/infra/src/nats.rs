@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use async_nats::jetstream::consumer::{pull, AckPolicy, DeliverPolicy};
@@ -24,11 +26,14 @@ pub use async_nats::Client;
 /// (stopping the NATS container mid-request) rather than assumed.
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Upper bound on how many stored alerts one replay request reads.
-const MAX_REPLAY_FETCH: usize = 500;
+/// How many stored messages a replay asks the server for at a time.
+const REPLAY_BATCH: usize = 500;
 
-/// How long a replay waits for the stored messages it knows are there. They
-/// normally arrive within milliseconds.
+/// How often the stream keeper looks whether the connection was made anew.
+const STREAM_KEEPER_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How long a replay waits for one batch of the stored messages it knows are
+/// there. They normally arrive within milliseconds.
 const REPLAY_FETCH_WAIT: Duration = Duration::from_secs(2);
 
 /// A replay reads the stream this far before the cursor. The cursor is an
@@ -78,6 +83,12 @@ pub fn is_connected(client: &Client) -> bool {
         client.connection_state(),
         async_nats::connection::State::Connected
     )
+}
+
+/// How many times the client connected so far: once at the start, and again
+/// each time it had lost the connection.
+pub fn connection_count(client: &Client) -> u64 {
+    client.statistics().connects.load(Ordering::Relaxed)
 }
 
 /// Publishes raw bytes to a subject, bounded by PUBLISH_TIMEOUT. If the
@@ -160,6 +171,33 @@ pub async fn ensure_alert_stream(
     Ok(())
 }
 
+/// Makes sure the alert stream exists again each time the connection to NATS
+/// was lost and is back. A server that lost its disk comes back without the
+/// stream, and every durable publish would fail until a service restarted.
+pub fn spawn_stream_keeper(
+    client: Client,
+    max_age: Duration,
+    replicas: usize,
+) -> tokio::task::JoinHandle<()> {
+    let mut checked = connection_count(&client);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(STREAM_KEEPER_INTERVAL).await;
+            let now = connection_count(&client);
+            if now == checked || !is_connected(&client) {
+                continue;
+            }
+            match ensure_alert_stream(&client, max_age, replicas).await {
+                Ok(()) => {
+                    checked = now;
+                    tracing::info!("nats connected again, alert stream ready");
+                }
+                Err(e) => tracing::warn!(error = %e, "the alert stream is not ready; retrying"),
+            }
+        }
+    })
+}
+
 /// Publishes an alert payload to JetStream and waits for the server's
 /// acknowledgement that it was persisted, bounded by the same timeout as
 /// plain publishes. Returns the stream sequence number.
@@ -188,7 +226,8 @@ pub async fn publish_durable(
 }
 
 /// Returns what was stored for one shard strictly after `since` (oldest
-/// first, at most `max`): alerts, updates of alerts, and cancellations.
+/// first; of more than `max`, the newest `max`): alerts, updates of alerts,
+/// and cancellations.
 /// `since` is compared with each event's own time (an alert's `created_at`
 /// or `updated_at`), so it is exact even when the publisher and the NATS server
 /// disagree about the time by up to a minute (see
@@ -206,7 +245,7 @@ pub async fn replay_alerts(
     since: DateTime<Utc>,
     max: usize,
 ) -> Result<Vec<AlertEvent>, AppError> {
-    let max = max.clamp(1, MAX_REPLAY_FETCH);
+    let max = max.max(1);
     let js = jetstream::new(client.clone());
     let stream = js.get_stream(ALERT_STREAM_NAME).await.map_err(msg_err)?;
 
@@ -227,16 +266,17 @@ pub async fn replay_alerts(
         .await
         .map_err(msg_err)?;
     let consumer_name = consumer.cached_info().name.clone();
-    let expected = usize::try_from(consumer.cached_info().num_pending)
-        .unwrap_or(usize::MAX)
-        .min(MAX_REPLAY_FETCH);
+    let expected = usize::try_from(consumer.cached_info().num_pending).unwrap_or(usize::MAX);
 
-    let mut events = Vec::new();
+    // Everything is read, however much it is: the minute before the cursor
+    // comes first, and what was missed is at the end.
+    let mut events = VecDeque::new();
     let mut received = 0usize;
-    if expected > 0 {
+    while received < expected {
+        let before = received;
         let mut batch = consumer
             .fetch()
-            .max_messages(expected)
+            .max_messages(REPLAY_BATCH.min(expected - received))
             .expires(REPLAY_FETCH_WAIT)
             .messages()
             .await
@@ -246,11 +286,17 @@ pub async fn replay_alerts(
             received += 1;
             match AlertEvent::parse(&message.payload) {
                 Ok(event) if event.at().trunc_subsecs(6) > since.trunc_subsecs(6) => {
-                    events.push(event)
+                    if events.len() == max {
+                        events.pop_front();
+                    }
+                    events.push_back(event)
                 }
                 Ok(_) => {} // from before the cursor: already seen
                 Err(e) => tracing::warn!(error = %e, "skipping unparseable stored alert"),
             }
+        }
+        if received == before {
+            break;
         }
     }
 
@@ -264,8 +310,7 @@ pub async fn replay_alerts(
             "only {received} of {expected} stored alerts of shard {shard_prefix} could be read"
         )));
     }
-    events.truncate(max);
-    Ok(events)
+    Ok(events.into())
 }
 
 // ---------------------------------------------------------------------

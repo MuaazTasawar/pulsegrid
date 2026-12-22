@@ -6,6 +6,10 @@
 //! 2. [`Prepared::fire`]: send the warm-up and measured alerts, keep
 //!    listening for `drain_secs`, delete the devices and report.
 //!
+//! With `--reconnect` the devices reconnect when their connection is lost,
+//! for runs in which something fails on purpose: the report then also says
+//! how long that took and which alerts were refused (see `device.rs`).
+//!
 //! A single-machine run does both at once. Several machines prepare first,
 //! and the conductor tells them all to fire together.
 //!
@@ -29,10 +33,11 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 use tokio_tungstenite::tungstenite::error::ProtocolError;
-use tokio_tungstenite::tungstenite::{Error as WsError, Message};
+use tokio_tungstenite::tungstenite::Error as WsError;
 use uuid::Uuid;
 
-use crate::report::{new_hist, Hist, MachineReport};
+use crate::device::{Arrival, Device, Listener, Recovery};
+use crate::report::{new_hist, Hist, MachineReport, RecoveryReport};
 
 /// What to do in a run. The same for every machine of a multi-machine run.
 #[derive(clap::Args, Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -73,6 +78,18 @@ pub struct Spec {
     /// Do not delete the devices afterwards.
     #[arg(long)]
     pub keep_devices: bool,
+    /// Reconnect a device that loses its connection, as a real one would,
+    /// and report how long it took. For runs in which a service or a
+    /// dependency fails on purpose.
+    #[arg(long)]
+    #[serde(default)]
+    pub reconnect: bool,
+    /// Connections dropped on purpose each second (per machine) while the
+    /// alerts are sent, so that some device is always reconnecting. Needs
+    /// --reconnect.
+    #[arg(long, default_value_t = 0.0)]
+    #[serde(default)]
+    pub drop_per_sec: f64,
 }
 
 impl Spec {
@@ -96,6 +113,12 @@ impl Spec {
                 self.radius_meters
             );
         }
+        if !(0.0..=1000.0).contains(&self.drop_per_sec) {
+            bail!("--drop-per-sec must be between 0 and 1000");
+        }
+        if self.drop_per_sec > 0.0 && !self.reconnect {
+            bail!("--drop-per-sec needs --reconnect: the dropped devices would never come back");
+        }
         Ok(())
     }
 }
@@ -110,17 +133,11 @@ pub struct Target {
     pub enrolment_key: Option<String>,
 }
 
-/// One alert frame arriving on one device's socket.
-struct Arrival {
-    alert_id: Uuid,
-    device: usize,
-    at: Instant,
-}
-
 struct Connected {
     token: String,
     ws_url: String,
     task: JoinHandle<()>,
+    drops: mpsc::Sender<()>,
 }
 
 /// Devices connected and done with their replay, ready to fire.
@@ -131,6 +148,7 @@ pub struct Prepared {
     name: String,
     connected: Vec<Connected>,
     arrivals: mpsc::UnboundedReceiver<Arrival>,
+    recovery: Option<Arc<Recovery>>,
     report: MachineReport,
 }
 
@@ -157,22 +175,6 @@ fn scatter(rng: &mut impl Rng, lat: f64, lon: f64, spread_m: f64) -> (f64, f64) 
     (lat + dlat, lon + dlon)
 }
 
-fn alert_id_of(payload: &[u8]) -> Option<Uuid> {
-    serde_json::from_slice::<Value>(payload)
-        .ok()?
-        .get("id")?
-        .as_str()?
-        .parse()
-        .ok()
-}
-
-fn is_replay_complete(text: &str) -> bool {
-    serde_json::from_str::<Value>(text)
-        .ok()
-        .and_then(|v| v.get("type").and_then(Value::as_str).map(str::to_owned))
-        .is_some_and(|t| t == "replay_complete")
-}
-
 pub fn http_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
@@ -188,7 +190,7 @@ const SETUP_RETRY_PAUSE: Duration = Duration::from_millis(250);
 /// A refusal the API documents as temporary, such as no worker holding the
 /// device's shard yet.
 #[derive(Debug)]
-struct TryAgain(&'static str);
+pub(crate) struct TryAgain(pub(crate) &'static str);
 
 impl std::fmt::Display for TryAgain {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -260,16 +262,23 @@ struct Api {
     enrolment_key: Option<Arc<str>>,
 }
 
+/// Where a device reports what happens on its connection.
+#[derive(Clone)]
+struct Signals {
+    arrivals: mpsc::UnboundedSender<Arrival>,
+    ready: mpsc::UnboundedSender<()>,
+    recovery: Option<Arc<Recovery>>,
+}
+
 /// Registers one device, gets a ticket, connects to the worker the
 /// coordinator names, and starts a task that reads frames until the socket
-/// ends. Registration, and the ticket with the connection (a ticket works
+/// ends (and, with `--reconnect`, from the next one). Registration, and the ticket with the connection (a ticket works
 /// once), are each retried like a real device would.
 async fn connect_device(
     api: Api,
     idx: usize,
     point: (f64, f64),
-    arrivals: mpsc::UnboundedSender<Arrival>,
-    ready: mpsc::UnboundedSender<()>,
+    signals: Signals,
     retries: Arc<AtomicUsize>,
 ) -> Result<Connected> {
     let Api {
@@ -305,63 +314,28 @@ async fn connect_device(
         .context("register response has no token")?
         .to_owned();
 
-    let (ws_url, socket) = with_retries(&retries, || async {
-        let ticket: Value = http
-            .post(format!("{base}/devices/ws-ticket"))
-            .bearer_auth(&token)
-            .send()
-            .await
-            .context("POST /devices/ws-ticket")?
-            .error_for_status()
-            .context("ws-ticket was refused")?
-            .json()
-            .await
-            .context("ws-ticket response")?;
-        let ws_url = ticket["ws_url"]
-            .as_str()
-            .ok_or(TryAgain("no worker owns this device's shard"))?
-            .trim_end_matches('/')
-            .to_owned();
-        let ticket_value = ticket["ticket"]
-            .as_str()
-            .context("ws-ticket response has no ticket")?;
-        let url = format!("{ws_url}/connect/{device_id}?ticket={ticket_value}");
-        let (socket, _) = tokio_tungstenite::connect_async(url.as_str())
-            .await
-            .context("websocket connect")?;
-        Ok((ws_url, socket))
-    })
-    .await?;
+    let device = Device {
+        http,
+        base,
+        idx,
+        id: device_id,
+        token: token.clone(),
+    };
+    let (ws_url, socket) = with_retries(&retries, || device.connect()).await?;
 
-    let task = tokio::spawn(async move {
-        let mut socket = socket;
-        while let Some(frame) = socket.next().await {
-            match frame {
-                Ok(Message::Binary(bytes)) => {
-                    let at = Instant::now();
-                    if let Some(alert_id) = alert_id_of(&bytes) {
-                        let _ = arrivals.send(Arrival {
-                            alert_id,
-                            device: idx,
-                            at,
-                        });
-                    }
-                }
-                Ok(Message::Text(text)) => {
-                    if is_replay_complete(text.as_str()) {
-                        let _ = ready.send(());
-                    }
-                }
-                Ok(Message::Close(_)) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    });
-
+    let (drops, drop_rx) = mpsc::channel(1);
+    let listener = Listener {
+        device,
+        arrivals: signals.arrivals,
+        ready: Some(signals.ready),
+        drops: drop_rx,
+        recovery: signals.recovery,
+    };
     Ok(Connected {
         token,
         ws_url,
-        task,
+        task: tokio::spawn(listener.run(socket)),
+        drops,
     })
 }
 
@@ -385,6 +359,12 @@ pub async fn prepare(spec: Spec, target: Target, name: String) -> Result<Prepare
     };
     let (arrival_tx, arrival_rx) = mpsc::unbounded_channel::<Arrival>();
     let (ready_tx, mut ready_rx) = mpsc::unbounded_channel::<()>();
+    let recovery = spec.reconnect.then(Recovery::new);
+    let signals = Signals {
+        arrivals: arrival_tx,
+        ready: ready_tx,
+        recovery: recovery.clone(),
+    };
     let retries = Arc::new(AtomicUsize::new(0));
     let api = Api {
         http: http.clone(),
@@ -398,20 +378,12 @@ pub async fn prepare(spec: Spec, target: Target, name: String) -> Result<Prepare
     );
     let results: Vec<Result<Connected>> = stream::iter(points.into_iter().enumerate())
         .map(|(idx, point)| {
-            connect_device(
-                api.clone(),
-                idx,
-                point,
-                arrival_tx.clone(),
-                ready_tx.clone(),
-                retries.clone(),
-            )
+            connect_device(api.clone(), idx, point, signals.clone(), retries.clone())
         })
         .buffer_unordered(spec.setup_concurrency.max(1))
         .collect()
         .await;
-    drop(arrival_tx);
-    drop(ready_tx);
+    drop(signals);
 
     let mut report = MachineReport {
         name: name.clone(),
@@ -483,6 +455,7 @@ pub async fn prepare(spec: Spec, target: Target, name: String) -> Result<Prepare
         name,
         connected,
         arrivals: arrival_rx,
+        recovery,
         report,
     })
 }
@@ -491,6 +464,36 @@ struct Posted {
     alert_id: Uuid,
     t0: Instant,
     took: Duration,
+}
+
+/// For how long alerts could not be sent: from the request that was refused
+/// first to the next one that was accepted.
+#[derive(Default)]
+struct SendOutage {
+    since: Option<Instant>,
+    longest: Duration,
+}
+
+impl SendOutage {
+    fn refused(&mut self, at: Instant) {
+        self.since.get_or_insert(at);
+    }
+
+    fn accepted(&mut self, at: Instant) {
+        if let Some(since) = self.since.take() {
+            self.longest = self.longest.max(at.saturating_duration_since(since));
+        }
+    }
+
+    fn is_down(&self) -> bool {
+        self.since.is_some()
+    }
+
+    /// The longest one; one that has not ended counts up to `now`.
+    fn longest(&self, now: Instant) -> Duration {
+        let open = self.since.map(|s| now.saturating_duration_since(s));
+        self.longest.max(open.unwrap_or_default())
+    }
 }
 
 async fn post_alert(http: &reqwest::Client, base: &str, key: &str, body: &Value) -> Result<Posted> {
@@ -509,6 +512,14 @@ async fn post_alert(http: &reqwest::Client, base: &str, key: &str, body: &Value)
         bail!("POST /alerts returned {status}: {text}");
     }
     let value: Value = response.json().await.context("alert response")?;
+    // 207: it was saved, but not every shard got it. An operator would send
+    // it again, so it is not one of the alerts every device must receive.
+    if status.as_u16() == 207 {
+        bail!(
+            "POST /alerts returned 207: not published to shards {}",
+            value["failed_shards"]
+        );
+    }
     let alert_id = value["alert_id"]
         .as_str()
         .context("alert response has no alert_id")?
@@ -534,6 +545,8 @@ impl Prepared {
         let mut post_hist = new_hist();
         let mut ticker = tokio::time::interval(Duration::from_millis(spec.interval_ms.max(1)));
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let dropper = self.start_dropping();
+        let mut sending = SendOutage::default();
         for n in 0..total {
             ticker.tick().await;
             let measured = n >= spec.warmup_alerts;
@@ -545,8 +558,10 @@ impl Prepared {
                 "title": format!("loadgen {} {}", self.name, n + 1),
                 "message": "load generator",
             });
+            let asked = Instant::now();
             match post_alert(&self.http, &base, &self.target.operator_key, &body).await {
                 Ok(posted) => {
+                    sending.accepted(posted.t0 + posted.took);
                     if measured {
                         post_hist.saturating_record(posted.took.as_micros() as u64);
                         report.measured_alerts.push(posted.alert_id);
@@ -554,6 +569,7 @@ impl Prepared {
                     sent.insert(posted.alert_id, (posted.t0, measured));
                 }
                 Err(e) => {
+                    sending.refused(asked);
                     report.alerts_failed += 1;
                     keep_example(&mut report.errors, format!("{e:#}"));
                 }
@@ -563,9 +579,20 @@ impl Prepared {
             }
         }
 
+        if let Some(dropper) = dropper {
+            dropper.abort();
+        }
+        let sending_ended = Instant::now();
+
         eprintln!("-> listening for {} more seconds", spec.drain_secs);
         tokio::time::sleep(Duration::from_secs(spec.drain_secs)).await;
 
+        // Read before the tasks stop: a device still down now did not recover.
+        report.recovery = self.recovery.as_ref().map(|recovery| RecoveryReport {
+            send_outage_secs: sending.longest(sending_ended).as_secs_f64(),
+            sending_down_at_end: sending.is_down(),
+            ..recovery.report()
+        });
         for c in &self.connected {
             c.task.abort();
         }
@@ -605,6 +632,24 @@ impl Prepared {
         report.delivery_latency = Hist(latency);
         report.post_latency = Hist(post_hist);
         Ok(report)
+    }
+
+    /// Drops `drop_per_sec` connections a second, picked at random.
+    fn start_dropping(&self) -> Option<JoinHandle<()>> {
+        if self.spec.drop_per_sec <= 0.0 {
+            return None;
+        }
+        let drops: Vec<mpsc::Sender<()>> = self.connected.iter().map(|c| c.drops.clone()).collect();
+        let every = Duration::from_secs_f64(1.0 / self.spec.drop_per_sec);
+        Some(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(every);
+            loop {
+                ticker.tick().await;
+                let picked = rand::thread_rng().gen_range(0..drops.len());
+                // Full when the device is reconnecting and has one waiting.
+                let _ = drops[picked].try_send(());
+            }
+        }))
     }
 
     /// Deletes this run's devices.
@@ -662,7 +707,49 @@ mod tests {
             drain_secs: 1,
             replay_wait_secs: 5,
             keep_devices: false,
+            reconnect: false,
+            drop_per_sec: 0.0,
         }
+    }
+
+    #[test]
+    fn dropping_connections_needs_reconnecting_devices() {
+        let dropping = Spec {
+            drop_per_sec: 2.0,
+            ..spec()
+        };
+        assert!(dropping.check().is_err());
+        let reconnecting = Spec {
+            reconnect: true,
+            ..dropping
+        };
+        reconnecting.check().expect("valid");
+        for drop_per_sec in [-1.0, f64::NAN, f64::INFINITY] {
+            let bad = Spec {
+                drop_per_sec,
+                ..reconnecting.clone()
+            };
+            assert!(bad.check().is_err(), "{drop_per_sec}");
+        }
+    }
+
+    #[test]
+    fn a_send_outage_lasts_until_the_next_accepted_alert() {
+        let t = Instant::now();
+        let at = |s: u64| t + Duration::from_secs(s);
+        let mut outage = SendOutage::default();
+        outage.accepted(at(1));
+        assert_eq!(outage.longest(at(9)), Duration::ZERO);
+        for s in [2, 5, 8] {
+            outage.refused(at(s));
+        }
+        assert!(outage.is_down());
+        assert_eq!(outage.longest(at(9)), Duration::from_secs(7));
+        outage.accepted(at(10));
+        outage.refused(at(20));
+        outage.accepted(at(21));
+        assert!(!outage.is_down());
+        assert_eq!(outage.longest(at(99)), Duration::from_secs(8));
     }
 
     fn ws_http(status: u16) -> anyhow::Error {

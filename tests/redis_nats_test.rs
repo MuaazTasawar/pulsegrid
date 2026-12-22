@@ -434,6 +434,43 @@ async fn replay_respects_the_limit_and_isolates_shards() {
     assert_eq!(only_b[0].title, "b0");
 }
 
+/// The stream is read from a minute before the cursor. In a busy shard that
+/// minute holds more messages than one fetch, and the missed alerts come
+/// after all of them.
+#[tokio::test]
+async fn missed_alerts_are_found_behind_a_busy_minute() {
+    let n = test_nats().await;
+    let shard = uniq();
+    let publish = |title: String| {
+        let alert = alert_at(24.86, 67.00, &title);
+        let (client, subject) = (n.client.clone(), alert_subject(&shard));
+        async move {
+            let payload = serde_json::to_vec(&alert).unwrap();
+            infra::nats::publish_durable(&client, &subject, payload)
+                .await
+                .unwrap();
+            alert.created_at
+        }
+    };
+    let mut cursor = Utc::now();
+    for i in 0..600 {
+        cursor = publish(format!("seen {i}")).await;
+    }
+    for i in 0..5 {
+        publish(format!("missed {i}")).await;
+    }
+
+    let titles =
+        |alerts: Vec<Alert>| -> Vec<String> { alerts.into_iter().map(|a| a.title).collect() };
+    let missed = titles(stored_alerts(&n.client, &shard, cursor, 50).await);
+    let expected: Vec<String> = (0..5).map(|i| format!("missed {i}")).collect();
+    assert_eq!(missed, expected);
+
+    // Over the limit, the newest are kept.
+    let newest = titles(stored_alerts(&n.client, &shard, cursor, 2).await);
+    assert_eq!(newest, expected[3..]);
+}
+
 #[tokio::test]
 async fn durable_alerts_still_reach_plain_subscribers() {
     // The live fanout path keeps using ordinary subscriptions; this proves

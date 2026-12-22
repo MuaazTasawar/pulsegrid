@@ -8,8 +8,14 @@
 #      they start together, and the conductor merges their results,
 #   3. writes the merged result (JSON) to the file given as $1.
 #
+# With FAILURE set (worker, redis, nats or nats-data), deploy/loadtest/fail.sh
+# makes that part fail FAIL_AFTER_SECS after the agents started, the devices
+# reconnect like real ones, and the result says how the system recovered.
+#
 # Settings (environment): AGENTS, DEVICES_PER_AGENT, ALERTS, WARMUP_ALERTS,
-# INTERVAL_MS, SETUP_CONCURRENCY, LAT, LON, RELEASE. Exits non-zero if the run did not produce a result.
+# INTERVAL_MS, SETUP_CONCURRENCY, LAT, LON, RELEASE, FAILURE, FAIL_AFTER_SECS,
+# DROP_PER_SEC, DRAIN_SECS. Exits non-zero if the run did not produce a result
+# or the failure could not be made.
 set -euo pipefail
 
 out=${1:?usage: nightly.sh <result.json>}
@@ -24,6 +30,16 @@ interval=${INTERVAL_MS:-500}
 # connection storm: on one shared runner a burst of hundreds of setups at once
 # makes the services answer 503 (retryable) to some of them.
 setup=${SETUP_CONCURRENCY:-16}
+failure=${FAILURE:-}
+extra=""
+if [ -n "$failure" ]; then
+  # A few connections are also dropped on purpose, so that there is always a
+  # device that needs a ticket: without Redis, only those notice. A killed
+  # worker drops enough by itself, and the times then are only about that.
+  drops=2
+  if [ "$failure" = worker ]; then drops=0; fi
+  extra="--reconnect --drop-per-sec ${DROP_PER_SEC:-$drops} --drain-secs ${DRAIN_SECS:-30}"
+fi
 
 # Restart counts of the release's pods, one "pod=count" per line.
 restarts() {
@@ -63,6 +79,9 @@ before=$(restarts)
 # workers in load-values.yaml gets about half of the devices.
 lat=${LAT:-24.7852}
 lon=${LON:-67.0011}
+
+# Agents left from an earlier run would still have that run's token.
+kubectl delete statefulset loadgen-agent --ignore-not-found --cascade=foreground --wait --timeout 2m
 
 # The agents' token only has to be unguessable for the length of the run.
 token=$(head -c 24 /dev/urandom | base64 | tr -d '/+=')
@@ -105,7 +124,7 @@ spec:
             - |
               loadgen conduct ${agent_args[*]} \
                 --devices $devices --alerts $alerts --warmup-alerts $warmup \
-                --interval-ms $interval --setup-concurrency $setup --lat=$lat --lon=$lon --prepare-timeout-secs 900 --json > /tmp/result.json
+                --interval-ms $interval --setup-concurrency $setup --lat=$lat --lon=$lon --prepare-timeout-secs 900 $extra --json > /tmp/result.json
               code=\$?
               if [ -s /tmp/result.json ]; then echo "LOADGEN-RESULT \$(cat /tmp/result.json)"; fi
               exit \$code
@@ -114,6 +133,26 @@ spec:
               valueFrom:
                 secretKeyRef: { name: loadgen, key: token }
 YAML
+
+failure_made=yes
+if [ -n "$failure" ]; then
+  failure_made=no
+  waited=$SECONDS
+  until kubectl logs job/loadgen-conduct 2>/dev/null | grep 'starting every agent' > /dev/null; do
+    if [ $((SECONDS - waited)) -ge 1200 ] ||
+      [ "$(kubectl get job loadgen-conduct -o jsonpath='{.status.failed}')" = 1 ]; then
+      echo "the agents did not start" >&2
+      break
+    fi
+    sleep 1
+  done
+  sleep "${FAIL_AFTER_SECS:-20}"
+  # Without the job still running, the failure would prove nothing.
+  if [ -z "$(kubectl get job loadgen-conduct -o jsonpath='{.status.succeeded}{.status.failed}')" ] &&
+    RELEASE=$release bash "$here/fail.sh" "$failure" | tee "$out.failure"; then
+    failure_made=yes
+  fi
+fi
 
 # Wait for the Job to succeed or fail (kubectl wait follows one condition).
 deadline=$((SECONDS + 2400))
@@ -145,3 +184,7 @@ if [ ! -s "$out" ]; then
   exit 1
 fi
 echo "result written to $out"
+if [ "$failure_made" = no ]; then
+  echo "the failure ($failure) was not made, or its replacement did not come up" >&2
+  exit 1
+fi

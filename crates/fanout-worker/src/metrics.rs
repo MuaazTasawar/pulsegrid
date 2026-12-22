@@ -16,6 +16,7 @@ pub struct WorkerMetrics {
     pub alerts_delivered: Arc<CounterVec>,
     pub alerts_dropped: Arc<CounterVec>,
     pub alerts_filtered_out: Arc<CounterVec>,
+    pub alerts_caught_up: Arc<CounterVec>,
     pub alerts_invalid: Arc<Counter>,
     pub cancellations_delivered: Arc<Counter>,
     pub broadcast_duration: Arc<Histogram>,
@@ -73,6 +74,11 @@ impl WorkerMetrics {
             alerts_filtered_out: registry.counter_vec(
                 "pulsegrid_worker_alerts_filtered_out_total",
                 "Connected devices skipped because they were outside the alert circle, by shard.",
+                "shard",
+            ),
+            alerts_caught_up: registry.counter_vec(
+                "pulsegrid_worker_alerts_caught_up_total",
+                "Alerts, updates and cancellations published while this worker had no connection to NATS and fanned out afterwards, by shard.",
                 "shard",
             ),
             alerts_invalid: registry.counter(

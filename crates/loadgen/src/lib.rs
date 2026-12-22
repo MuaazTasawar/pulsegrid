@@ -4,6 +4,7 @@
 
 pub mod agent;
 pub mod conductor;
+mod device;
 pub mod keys;
 pub mod report;
 pub mod run;

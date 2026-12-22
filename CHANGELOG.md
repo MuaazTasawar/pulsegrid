@@ -4,6 +4,15 @@ What changed, grouped by milestone. There are no numbered releases: `main` is al
 
 ## Unreleased
 
+- **Phase 59, failures under load:**
+  - After the nightly load run, a worker, Redis and NATS are killed in turn while all devices are connected, and once NATS loses its stored alerts too. The night fails if an accepted alert is missing on any device, or if a device is not back and caught up within 60 seconds. The job summary shows how long each recovery took. See [Failures under load](docs/benchmarks.md#failures-under-load).
+  - loadgen has `--reconnect`: devices that lose their connection come back like real ones, acknowledge what they receive, and the report says how long they were without alerts. `--drop-per-sec` drops connections on purpose.
+  - loadgen counts an alert answered with `207` as failed to send. Before, it expected such an alert on every device.
+- **Three fixes found while preparing it:**
+  - **Alerts were lost when only a worker lost NATS.** The worker's devices stayed connected and never asked for what was sent in the meantime. The worker now reads it from the stream once it is back, and sends it. `pulsegrid_worker_alerts_caught_up_total` counts these.
+  - **Missed alerts were not replayed in a busy shard.** A replay read at most 500 stored messages, starting a minute before the device's last acknowledgement. With more than about eight alerts a second, the device was told the replay was complete without getting any. It now reads to the end and keeps the newest.
+  - **After NATS lost its data, every dispatch answered `207`** until a service was restarted. The services now make the alert stream again when they reconnect.
+- **Docker build:** fuzzing output (`fuzz/`) and local database dumps (`backups/`) are no longer sent to the image build. After fuzzing locally that was over 1 GB.
 - **Phase 58, controlled device registration:**
   - An admin makes enrolment keys with `POST /admin/enrolment-keys`, lists them with `GET /admin/enrolment-keys` and revokes them with `POST /admin/enrolment-keys/{id}/revoke`. A key can expire and be limited to a number of devices, and is shown only when it is made; only its hash is stored.
   - With `DEVICE_ENROLMENT=key` a device sends a key in `X-Enrolment-Key` to register. The limit holds exactly when many devices register at once. A refusal is `401` and does not say why, and `pulsegrid_device_registrations_refused_total` counts refusals.

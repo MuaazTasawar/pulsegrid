@@ -184,6 +184,60 @@ AGENTS=3 DEVICES_PER_AGENT=1000 ALERTS=40 bash deploy/loadtest/nightly.sh result
 pwsh scripts/nightly-report.ps1 -Result result.json -Out nightly/run.json -Agents 3 -DevicesPerAgent 1000 -Alerts 40
 ```
 
+## Failures under load
+
+After the load run, the nightly workflow makes four runs in which something fails while all devices are connected. Each run has its own result, and the job summary has one line per failure.
+
+| Failure | What happens |
+|---|---|
+| `worker` | One of the two workers is killed. About half of the devices lose their connection |
+| `redis` | Redis is killed and loses what it had not saved: tickets, leases, replay cursors |
+| `nats` | The NATS server is killed. Its stored alerts are still there afterwards |
+| `nats-data` | The NATS pod is deleted together with its stored alerts |
+
+**How it fails.** `deploy/loadtest/fail.sh` kills the process with `SIGKILL` through the node's container runtime, as a crash or the out-of-memory killer would, 20 seconds after the agents started (`FAIL_AFTER_SECS`). Nothing gets a chance to close connections or release leases. Kubernetes then restarts it.
+
+**What the devices do.** The agents run with `--reconnect`: a device that loses its connection asks for a new ticket and connects again, with pauses that double from 250 ms to 5 s and are shortened at random. It acknowledges what it receives, as a real device does. Except in the `worker` run, each agent also drops two connections a second on purpose (`--drop-per-sec`), so that some device always needs a ticket; with Redis down, only those notice.
+
+**What must hold.** `scripts/failure-report.ps1` fails the night if:
+
+- an alert that was accepted in full (`200`) is missing on any device, live or replayed;
+- a device is not back and caught up at the end;
+- a device needed more than 60 seconds for that, or no alert could be sent for more than 60 seconds.
+
+Alerts refused during the failure (`207` or an error) are counted and allowed: the caller was told, and would send them again.
+
+**What is measured.**
+
+- *Back after*: from losing the connection to having a new one.
+- *Caught up after*: from losing the connection to the end of the new connection's replay, so how long the device was without alerts.
+- *No sending for*: from the first refused alert to the next accepted one.
+
+In runs other than `worker` the times mostly describe the connections dropped on purpose. The agents send less here than in the load run, one alert every 2 seconds each, so that a device that is away for half a minute misses fewer alerts than one replay sends (`REPLAY_MAX_ALERTS`, 50).
+
+**A local rehearsal.** Before the first night, the four failures were run in a two-node k3d cluster on a developer machine, with 2 agents × 200 devices and 45 measured alerts each. All four passed: 36,000 of 36,000 deliveries arrived after each of the first three failures, and 33,600 of 33,600 after the fourth.
+
+| Failure | Connections lost | Caught up after, max | Alerts refused | No sending for |
+|---|---:|---:|---:|---:|
+| `worker` | 205 | 22.7 s | 0 | 0 s |
+| `redis` | 0 | 4.6 s | 0 | 0 s |
+| `nats` | 0 | 2.0 s | 0 | 0 s |
+| `nats-data` | 0 | 9.0 s | 6 | 9.3 s |
+
+The worker in that run had been killed once before, so Kubernetes waited about ten seconds before restarting it. When it was killed for the first time, every device was back and caught up within 6.1 seconds. Without its data, NATS refused alerts until the services had made the stream again. Killing Redis or NATS dropped no device connection. Other work shared the machine, so read the times as an example, not as measurements.
+
+The rehearsal also found a fault in the script itself: agents left over from the previous run kept that run's token and refused the next one. Each run now starts its own agents.
+
+**Run one locally**, against a kind or k3d cluster prepared as above:
+
+```bash
+FAILURE=worker ALERTS=45 INTERVAL_MS=2000 bash deploy/loadtest/nightly.sh failures/worker.json
+```
+
+```powershell
+.\scripts\failure-report.ps1 -Path failures -Failures worker
+```
+
 ## Methodology
 
 `loadgen` ([loadgen: the load generator](architecture.md#loadgen-the-load-generator)) registers N devices with real tokens, gets a ticket for each, connects them over WebSocket to the worker named in the ticket, waits until every device has finished its connect-time replay, sends 3 warm-up alerts (not counted) and then the measured alerts, one every 500 ms, each covering all devices. For every delivery it records the time from **just before the `POST /alerts` request is sent** to **the moment the frame is decoded on the device's socket**, on one monotonic clock in one process, so there is no clock skew. That includes the coordinator (HTTP, database, NATS publish) and the worker's fan-out. It does not include real networks.

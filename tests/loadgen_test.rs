@@ -9,7 +9,8 @@ use std::time::Duration;
 use common::{Stack, OPERATOR_KEY};
 use loadgen::agent::{Agent, TOKEN_HEADER};
 use loadgen::conductor::Conductor;
-use loadgen::run::{Spec, Target};
+use loadgen::report::Combined;
+use loadgen::run::{prepare, Spec, Target};
 use tokio::net::TcpListener;
 
 const TOKEN: &str = "loadgen-test-token-0123456789";
@@ -43,6 +44,8 @@ fn spec(devices: usize) -> Spec {
         drain_secs: 2,
         replay_wait_secs: 20,
         keep_devices: false,
+        reconnect: false,
+        drop_per_sec: 0.0,
     }
 }
 
@@ -164,4 +167,46 @@ async fn an_agent_refuses_a_wrong_token_and_runs_one_thing_at_a_time() {
         .await
         .expect("request");
     assert_eq!(reset.status(), 200);
+}
+
+/// A failure run in small: the worker goes away while alerts are being sent,
+/// another takes its place, and some devices lose their connection anyway.
+/// Every device comes back and no alert is missing on any of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn devices_reconnect_and_miss_nothing_when_the_worker_is_replaced() {
+    let mut stack = Stack::start().await;
+    let target = Target {
+        coordinator: stack.url(""),
+        operator_key: OPERATOR_KEY.to_owned(),
+        enrolment_key: None,
+    };
+    let spec = Spec {
+        alerts: 24,
+        interval_ms: 250,
+        drain_secs: 12,
+        reconnect: true,
+        drop_per_sec: 2.0,
+        ..spec(20)
+    };
+    let prepared = prepare(spec, target, "local".to_owned())
+        .await
+        .expect("prepare");
+    let run = tokio::spawn(prepared.fire());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    stack.stop_worker().await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    stack.start_worker().await;
+    let combined = Combined::merge(vec![run.await.expect("task").expect("the run")]);
+
+    assert_eq!(combined.alerts_failed, 0);
+    assert_eq!(combined.unique_deliveries, 24 * 20);
+    assert_eq!(combined.alerts_incomplete, 0);
+    let recovery = combined.recovery.expect("a recovery report");
+    assert!(recovery.connections_lost >= 15, "{recovery:?}");
+    assert!(recovery.dropped_on_purpose >= 3, "{recovery:?}");
+    assert!(recovery.caught_up_deliveries > 0, "{recovery:?}");
+    assert_eq!(recovery.devices_down_at_end, 0);
+    // The worker was away for a second, so nobody was back sooner.
+    let slowest = Duration::from_micros(recovery.recovery_time.0.max());
+    assert!(slowest >= Duration::from_secs(1), "{slowest:?}");
 }

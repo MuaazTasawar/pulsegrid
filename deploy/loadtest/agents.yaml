@@ -33,6 +33,8 @@ spec:
       labels:
         app: loadgen-agent
     spec:
+      # An agent has nothing to finish when it is stopped.
+      terminationGracePeriodSeconds: 1
       affinity:
         podAntiAffinity:
           preferredDuringSchedulingIgnoredDuringExecution:

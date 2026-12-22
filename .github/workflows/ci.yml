@@ -122,7 +122,7 @@ jobs:
         run: |
           shellcheck -s sh deploy/backup/backup.sh deploy/backup/restore.sh
           shellcheck -s bash deploy/deploy.sh deploy/tests/deploy_test.sh deploy/tests/backup_test.sh \
-            deploy/loadtest/nightly.sh
+            deploy/loadtest/nightly.sh deploy/loadtest/fail.sh
       - name: Deploy script tests (against a fake docker)
         run: bash deploy/tests/deploy_test.sh
       - name: Backup and restore script tests (against fake Postgres tools)

@@ -66,7 +66,7 @@ pub struct Stack {
     pub http: reqwest::Client,
     pub database_url: String,
     pub redis_url: String,
-    nats_url: String,
+    pub nats_url: String,
     /// Settings both services were given on top of the usual ones.
     shared_settings: Vec<(&'static str, String)>,
     // Each container is published on a fixed host port, so stopping and
@@ -278,6 +278,13 @@ impl Stack {
         assert!(self.worker.is_none(), "a worker is already running");
         self.worker =
             Some(spawn_worker(&self.redis_url, &self.nats_url, &self.shared_settings).await);
+    }
+
+    /// Replaces the worker by one that reaches NATS at `nats_url`, while the
+    /// coordinator keeps its own address for it.
+    pub async fn restart_worker_with_nats(&mut self, nats_url: &str) {
+        self.stop_worker().await;
+        self.worker = Some(spawn_worker(&self.redis_url, nats_url, &self.shared_settings).await);
     }
 
     /// Replaces both services by new ones that are started while Postgres,

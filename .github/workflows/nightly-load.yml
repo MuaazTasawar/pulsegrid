@@ -6,6 +6,10 @@ name: Nightly load run
 # merged result is checked against thresholds, compared with the previous
 # night and kept as an artifact (readable by scripts/bench-summary.ps1).
 #
+# After that, one more run per failure: a worker, Redis or NATS is killed
+# while the devices are connected, and every device must come back and every
+# accepted alert must reach every device (scripts/failure-report.ps1).
+#
 # The absolute numbers describe a shared GitHub-hosted runner, not
 # production hardware: the point is to catch a change that breaks delivery
 # under load or makes it markedly slower. See docs/benchmarks.md.
@@ -30,6 +34,9 @@ on:
       max_p99_ms:
         description: Highest acceptable p99 delivery latency (ms)
         default: "3000"
+      failures:
+        description: Failure runs after the load run (worker redis nats nats-data, or none)
+        default: "worker redis nats nats-data"
 
 permissions:
   contents: read
@@ -53,6 +60,7 @@ jobs:
       WARMUP_ALERTS: "2"
       INTERVAL_MS: ${{ inputs.interval_ms || '500' }}
       MAX_P99_MS: ${{ inputs.max_p99_ms || '3000' }}
+      FAILURES: ${{ inputs.failures || 'worker redis nats nats-data' }}
       # Pinned like the kind job in ci.yml; change them together.
       HELM_VERSION: "3.22.2"
       HELM_SHA256: "ceb5ab7ba9f8e973a79c23fe68b5932dbf4f943cb2de0679aaf54e68794a9ffd"
@@ -100,6 +108,7 @@ jobs:
           kind load docker-image pulsegrid:ci pulsegrid-loadgen:ci --name load
           kubectl get nodes -o wide
       - name: Install the chart
+        id: install
         run: |
           helm install "$RELEASE" "$CHART" -f "$CHART/ci/load-values.yaml" --wait --timeout 8m
           kubectl get pods -o wide
@@ -136,6 +145,34 @@ jobs:
           }
           if ($previous) { $report.Previous = $previous.FullName }
           ./scripts/nightly-report.ps1 @report
+      # Each failure has its own run, so one that goes wrong does not hide the
+      # others; the report decides. One alert per agent every 2 seconds keeps
+      # what a device misses in half a minute well below the replay limit of 50.
+      - name: Run the failures
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && env.FAILURES != 'none' }}
+        env:
+          ALERTS: "45"
+          INTERVAL_MS: "2000"
+        run: |
+          mkdir -p failures
+          for failure in $FAILURES; do
+            echo "::group::$failure"
+            FAILURE=$failure bash deploy/loadtest/nightly.sh "failures/$failure.json" ||
+              echo "::error::the $failure run did not finish"
+            echo "::endgroup::"
+          done
+      - name: Check and report the failures
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && env.FAILURES != 'none' }}
+        shell: pwsh
+        run: ./scripts/failure-report.ps1 -Path failures -Failures ($env:FAILURES -split '\s+') -Summary $env:GITHUB_STEP_SUMMARY
+      - name: Keep the failure results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-failure-results
+          path: failures/
+          if-no-files-found: ignore
+          retention-days: 90
       - name: Keep the result
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
