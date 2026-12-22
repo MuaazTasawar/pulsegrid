@@ -4,6 +4,8 @@ What changed, grouped by milestone. There are no numbered releases: `main` is al
 
 ## Unreleased
 
+- **Phase 61, dashboard fixes:** each polygon corner is marked with a dot, so the first one or two clicks show on the map before there is a shape. The delivery tooltip says "outside the area" instead of "outside the circle", and the README and architecture docs describe drawing a polygon and the **Show devices in area** button.
+
 - **Phase 60, polygon alert areas:**
   - `POST /alerts` takes `polygon`, a list of 3 to 100 `[lat, lon]` corners, instead of `lat`, `lon` and `radius_meters`. The alert goes to the shards the polygon reaches, and the workers and replays deliver to the devices inside it. Edges are straight lines on the map, so what is drawn on the dashboard is what gets the alert.
   - The dashboard can draw a polygon: choose **polygon** as the area and click its corners. Showing devices works for both shapes; `GET /dashboard/devices` takes `polygon=lat,lon;lat,lon;...`.

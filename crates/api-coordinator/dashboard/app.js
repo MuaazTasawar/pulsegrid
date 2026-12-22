@@ -86,12 +86,26 @@ const outline = L.polygon([], {
   fillOpacity: 0.08,
   interactive: false,
 }).addTo(map);
+// A dot on every corner, so the first one or two clicks show up before there
+// is a shape to draw.
+const cornerDots = L.layerGroup();
 const MAX_CORNERS = 100;
 
 function isPolygon() { return els.shape.value === 'polygon'; }
 
 function redrawOutline() {
   outline.setLatLngs(corners);
+  cornerDots.clearLayers();
+  for (const corner of corners) {
+    L.circleMarker(corner, {
+      radius: 4,
+      color: '#c33',
+      weight: 2,
+      fillColor: '#fff',
+      fillOpacity: 1,
+      interactive: false,
+    }).addTo(cornerDots);
+  }
   els.corners.textContent = corners.length === 0
     ? 'No corners yet.'
     : corners.length + (corners.length === 1 ? ' corner.' : ' corners.');
@@ -103,6 +117,7 @@ function redrawShape() {
   els.polygonControls.hidden = !polygon;
   selection.setStyle({ opacity: polygon ? 0 : 1, fillOpacity: polygon ? 0 : 0.08 });
   outline.setStyle({ opacity: polygon ? 1 : 0, fillOpacity: polygon ? 0.08 : 0 });
+  if (polygon) cornerDots.addTo(map); else cornerDots.remove();
 }
 
 map.on('click', (event) => {
@@ -177,7 +192,7 @@ function flashShard(t) {
   const tip = document.createElement('div');
   tip.textContent =
     t.shard_prefix + ': delivered ' + t.delivered + ', dropped ' + t.dropped +
-    ', outside the circle ' + t.filtered_out + ' (' + t.broadcast_duration_us +
+    ', outside the area ' + t.filtered_out + ' (' + t.broadcast_duration_us +
     ' \u00b5s, worker ' + String(t.worker_id).slice(0, 8) + ')';
   if (rect.getTooltip()) rect.setTooltipContent(tip);
   else rect.bindTooltip(tip, { sticky: true });

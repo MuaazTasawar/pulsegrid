@@ -490,7 +490,7 @@ For runs larger than one machine, `loadgen agent` runs on each load machine and 
 
 ### The dashboard
 
-`/dashboard` is a page embedded in the coordinator binary (`crates/api-coordinator/dashboard/`). It draws a Leaflet map. You click to place a circle, choose a radius and send an alert. Every delivery report from the workers arrives over Server-Sent Events and lights up the shard's cell: green when it delivered to live sockets, grey when it reached none, with a hover tooltip showing delivered, dropped, outside-the-circle counts and the fan-out time. A red ripple expands from the circle when an alert you sent is delivered. "Show devices in circle" draws the registered devices in the circle (at most 500 per request).
+`/dashboard` is a page embedded in the coordinator binary (`crates/api-coordinator/dashboard/`). It draws a Leaflet map. You click to place a circle and choose a radius, or click the corners of a polygon, and send an alert. Every delivery report from the workers arrives over Server-Sent Events and lights up the shard's cell: green when it delivered to live sockets, grey when it reached none, with a hover tooltip showing delivered, dropped, outside-the-area counts and the fan-out time. A red ripple expands from the area when an alert you sent is delivered. "Show devices in area" draws the registered devices in the circle or polygon (at most 500 per request).
 
 Design notes:
 
