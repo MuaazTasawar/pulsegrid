@@ -38,7 +38,7 @@ All JSON errors from the coordinator have the shape `{"error": "<message>"}`. "O
 | `POST /admin/enrolment-keys/{id}/revoke` | operator (admin) | Stop a key, and optionally the devices that used it |
 | `GET /dashboard`, `/dashboard/app.js`, `/dashboard/app.css` | none | The dashboard page and its assets |
 | `GET /dashboard/stream` | operator (viewer) | Server-Sent Events of delivery reports |
-| `GET /dashboard/devices` | operator (viewer) | Registered devices inside a circle |
+| `GET /dashboard/devices` | operator (viewer) | Registered devices inside a circle or polygon |
 | `GET /dashboard/sso` | none | `{"sso":true}` when sign-in is on; the page then shows a Sign in button |
 | `GET /dashboard/login` | none | `303` to the identity provider, with a fresh state, nonce and PKCE challenge. `404` when sign-in is off |
 | `GET /dashboard/auth/callback` | none | Where the provider sends the browser back. On success: the session cookie and `303` to `/dashboard`. A plain-text page otherwise: `400` (expired, reused or incomplete link), `401` (token not valid), `403` (no group with a role), `503` (provider unreachable) |
@@ -121,7 +121,7 @@ Deregisters the authenticated device. `204` on success; `401` without a valid to
 
 ## `POST /alerts`
 
-Dispatches an alert to every shard overlapping the circle. **Requires** the operator key. **Rate limit:** default 2 req/s, burst 5, per client IP.
+Dispatches an alert to every shard its area reaches: a circle, or a polygon. **Requires** the operator key. **Rate limit:** default 2 req/s, burst 5, per client IP.
 
 ```jsonc
 // Request
@@ -132,6 +132,12 @@ Dispatches an alert to every shard overlapping the circle. **Requires** the oper
   "title": "Earthquake Warning",         // 1..200 chars
   "message": "Magnitude 5.2 detected nearby",  // 1..2000 chars
   "expires_in_seconds": 3600             // optional, 1 .. 2592000 (30 days)
+}
+
+// Or, for a polygon, instead of lat, lon and radius_meters:
+{
+  "polygon": [[24.80, 66.85], [24.80, 67.10], [24.95, 66.85]],  // [lat, lon] corners
+  "severity": "warning", "title": "Flooding", "message": "Move to higher ground"
 }
 
 // Response 200 (all shards published) or 207 (some failed), abridged
@@ -158,6 +164,8 @@ Dispatches an alert to every shard overlapping the circle. **Requires** the oper
 > **Reading `total_devices_notified`:** it is the sum of **registered devices** (Postgres rows) in the successfully published shards. It is a database count, **not** a count of live sockets that received the message. For live delivery use `GET /alerts/{id}` or the worker's telemetry (`delivered`, `dropped`, `filtered_out`).
 
 An alert without `expires_in_seconds` applies until it is cancelled.
+
+**Polygons.** Give either `polygon` or all of `lat`, `lon` and `radius_meters`; both, or neither, is `400`. A polygon has 3 to 100 corners as `[lat, lon]` pairs (repeating the first at the end is allowed), between latitudes -85 and 85. Its edges may not cross, it may not cross the antimeridian, and it must fit within 500 km of its centre. Edges are straight lines on a Web Mercator map, like the dashboard's, so the devices that get the alert are exactly those inside the shape drawn there. The stored and delivered alert keeps `center` and `radius_meters`, which then describe a circle around the polygon, and adds `polygon`. `devices_in_radius` counts the devices inside the polygon. See [routing](routing.md#polygons).
 
 ## `PATCH /alerts/{id}`
 
@@ -249,7 +257,7 @@ A key is `pgek_` and 43 random characters. Only its SHA-256 hash is stored, so t
 |---|---|---|
 | `GET /dashboard`, `/dashboard/app.js`, `/dashboard/app.css` | none | Static, embedded in the binary; the page carries a strict Content-Security-Policy |
 | `GET /dashboard/stream` | operator (viewer) | Server-Sent Events. One `delivery` event per shard per alert; a client that falls behind gets a `lagged` event with the number of events it missed |
-| `GET /dashboard/devices?lat=&lon=&radius_meters=` | operator (viewer) | Registered devices inside the circle, **at most 500** (the `limit` parameter can only lower that) |
+| `GET /dashboard/devices?lat=&lon=&radius_meters=` or `?polygon=lat,lon;lat,lon;...` | operator (viewer) | Registered devices inside the circle or polygon, **at most 500** (the `limit` parameter can only lower that) |
 | `GET /dashboard/whoami` | operator (viewer) | `{"operator":"dan","role":"dispatcher","expires_at":"2027-04-01T00:00:00Z"}` (`expires_at` is `null` for a key that never expires). The page shows it and turns off sending for a viewer. |
 
 ```jsonc
@@ -284,7 +292,7 @@ After the upgrade the worker first sends any replayed alerts as binary frames, t
 
 | Direction | Frame | Content |
 |---|---|---|
-| server → device | binary | One alert as UTF-8 JSON (`id`, `center`, `radius_meters`, `severity`, `title`, `message`, `created_at`, and, if they apply, `expires_at`, `revision`, `updated_at`) |
+| server → device | binary | One alert as UTF-8 JSON (`id`, `center`, `radius_meters`, `severity`, `title`, `message`, `created_at`, and, if they apply, `polygon`, `expires_at`, `revision`, `updated_at`) |
 | server → device | text | `{"type":"replay_complete","replayed":N}`, `{"type":"shard_changed","shard_prefix":"…","ws_url":"…"}`, `{"type":"shard_moved","shard_prefix":"…"}`, `{"type":"revoked"}`, `{"type":"alert_cancelled","alert_id":"…","cancelled_at":"…","reason":"…"}` (`reason` may be left out) |
 | device → server | text | `{"type":"ack","alert_id":"…","created_at":"…"}`: echo the alert's `id` and the time of what you received: `updated_at` if the alert has one, otherwise `created_at`, or a cancellation's `cancelled_at`. The worker stores it as the replay cursor |
 | both | ping / pong / close | The worker pings every 25 s, closes a connection silent for 90 s, and answers a client's close handshake |

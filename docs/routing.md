@@ -74,6 +74,20 @@ A 5 km alert is far smaller than one 39 km × 19.5 km cell, so `rings = 1` and t
 
 The unit tests in `geo.rs` check both directions over a grid of centers and radii: every point inside a circle lands in a targeted shard, and every targeted shard really touches the circle.
 
+## Polygons
+
+An alert can cover a polygon instead of a circle (see [`POST /alerts`](api.md#post-alerts)). It reuses the circle routing rather than adding a second algorithm:
+
+1. **A circle around the polygon.** Its centre is the middle of the polygon's bounds on the map. Its radius is the farthest of 16 points along each edge, plus 1% and 10 m. This circle is stored as the alert's `center` and `radius_meters`.
+2. **The circle's cells, filtered.** Routing takes the cells that circle reaches, as above, and keeps those the polygon reaches: a corner of the polygon lies in the cell, a corner of the cell lies in the polygon, or an edge crosses a side of the cell. A cell is widened by 10⁻⁹ degrees for the test, so floating point error cannot drop one the polygon only touches.
+3. **Delivery to the polygon itself.** The worker tests each socket's position with ray casting, and so does the replay. Postgres runs the same test, on the same numbers, to count and list the devices inside.
+
+**Edges are straight on a Web Mercator map**, not in latitude and longitude. All of the geometry works on longitude and Mercator y, where such edges are straight. That is what the dashboard's map, and most web maps, draw, so the shape an operator draws is the area that gets the alert. With edges straight in latitude, a 500 km diagonal edge would sit several kilometres away from the drawn line.
+
+**Limits:** 3 to 100 corners, no crossing edges, no holes, latitudes within ±85° (Web Mercator ends at about 85.05°), and no crossing of the antimeridian. A shape that needs more can be sent as several alerts.
+
+**Older workers.** A worker from before polygons ignores the `polygon` field and delivers to the whole circle. During a rolling upgrade, a polygon alert can therefore reach a few devices outside its polygon until every worker is upgraded. It never misses one inside.
+
 ## Complexity
 
 Routing cost depends on **rings**, which depends on **radius / cell size**, not on the number of devices. Rings are bounded at 100, so at most `(2·100+1)² = 40,401` candidate cells in the worst case near the poles. In practice it is a handful.

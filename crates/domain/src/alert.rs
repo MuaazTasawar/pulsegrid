@@ -5,6 +5,7 @@ use uuid::Uuid;
 use crate::device::Location;
 use crate::errors::AppError;
 use crate::geo;
+use crate::polygon::Polygon;
 use crate::protocol;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -62,8 +63,9 @@ fn is_first_revision(revision: &u32) -> bool {
     *revision == 1
 }
 
-/// A dispatchable alert: a center point, a radius, and a payload. This is
-/// the domain-level shape -- api-coordinator turns this into one NATS
+/// A dispatchable alert: an area and a payload. The area is a circle, or a
+/// polygon together with a circle that contains it. This is the
+/// domain-level shape -- api-coordinator turns this into one NATS
 /// publish per shard prefix returned by `target_shard_prefixes`.
 ///
 /// An update is the same alert (same `id`) published again with a higher
@@ -74,6 +76,11 @@ pub struct Alert {
     pub id: AlertId,
     pub center: Location,
     pub radius_meters: f64,
+    /// When set, the alert covers this polygon, and `center` and
+    /// `radius_meters` give a circle around it. A worker of a version
+    /// before polygons delivers to that whole circle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub polygon: Option<Polygon>,
     pub severity: AlertSeverity,
     pub title: String,
     pub message: String,
@@ -109,6 +116,35 @@ impl Alert {
         message: String,
     ) -> Result<Self, AppError> {
         crate::geo::check_radius(radius_meters)?;
+        Self::build(center, radius_meters, None, severity, title, message)
+    }
+
+    /// An alert covering a polygon.
+    pub fn with_polygon(
+        polygon: Polygon,
+        severity: AlertSeverity,
+        title: String,
+        message: String,
+    ) -> Result<Self, AppError> {
+        let (center, radius_meters) = polygon.enclosing_circle();
+        Self::build(
+            center,
+            radius_meters,
+            Some(polygon),
+            severity,
+            title,
+            message,
+        )
+    }
+
+    fn build(
+        center: Location,
+        radius_meters: f64,
+        polygon: Option<Polygon>,
+        severity: AlertSeverity,
+        title: String,
+        message: String,
+    ) -> Result<Self, AppError> {
         if title.trim().is_empty() {
             return Err(AppError::Validation("alert title cannot be empty".into()));
         }
@@ -116,6 +152,7 @@ impl Alert {
             id: AlertId::new(),
             center,
             radius_meters,
+            polygon,
             severity,
             title,
             message,
@@ -149,16 +186,23 @@ impl Alert {
     }
 
     /// Resolves this alert to the concrete set of shard prefixes it needs
-    /// to be published to.
+    /// to be published to: the cells its circle reaches, or for a polygon,
+    /// the cells the polygon reaches.
     pub fn target_shard_prefixes(&self) -> Result<Vec<String>, AppError> {
-        geo::shard_prefixes_for_radius(&self.center, self.radius_meters)
+        match &self.polygon {
+            Some(polygon) => polygon.shard_prefixes(),
+            None => geo::shard_prefixes_for_radius(&self.center, self.radius_meters),
+        }
     }
 
-    /// Whether a point lies inside the alert circle (great-circle distance
-    /// <= radius). The fanout worker uses this to deliver to the circle
-    /// itself instead of the whole shard cell.
+    /// Whether a point lies inside the alert's area: its polygon, or else
+    /// its circle (great-circle distance <= radius). The fanout worker uses
+    /// this to deliver to the area itself instead of the whole shard cell.
     pub fn contains(&self, point: &Location) -> bool {
-        geo::distance_meters(&self.center, point) <= self.radius_meters
+        match &self.polygon {
+            Some(polygon) => polygon.contains(point),
+            None => geo::distance_meters(&self.center, point) <= self.radius_meters,
+        }
     }
 
     /// The NATS subject an alert is published to for a given shard prefix.
@@ -240,7 +284,7 @@ mod tests {
         assert_eq!(v["radius_meters"], 5000.0);
         assert_eq!(Alert::nats_subject_for_prefix("tkrt"), "alerts.geo.tkrt");
         // Nothing new in the JSON of an alert that uses nothing new.
-        for field in ["expires_at", "revision", "updated_at"] {
+        for field in ["expires_at", "revision", "updated_at", "polygon"] {
             assert!(v.get(field).is_none(), "{field}");
         }
         assert_eq!(serde_json::from_value::<Alert>(v).unwrap(), alert);
@@ -288,5 +332,61 @@ mod tests {
         let v = serde_json::to_value(&alert).unwrap();
         assert_eq!(v["revision"], 2);
         assert_eq!(serde_json::from_value::<Alert>(v).unwrap(), alert);
+    }
+
+    /// A thin L-shaped polygon around Karachi: its circle covers far more.
+    fn l_shape() -> Polygon {
+        let loc = |lat, lon| Location::new(lat, lon).unwrap();
+        Polygon::new(vec![
+            loc(24.70, 66.90),
+            loc(24.70, 67.30),
+            loc(24.75, 67.30),
+            loc(24.75, 66.95),
+            loc(25.10, 66.95),
+            loc(25.10, 66.90),
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn a_polygon_alert_covers_its_polygon_only() {
+        let alert =
+            Alert::with_polygon(l_shape(), AlertSeverity::Warning, "t".into(), "m".into()).unwrap();
+        let loc = |lat, lon| Location::new(lat, lon).unwrap();
+        assert!(alert.contains(&loc(24.72, 67.2)));
+        assert!(alert.contains(&loc(25.0, 66.92)));
+        // Inside the circle around it, outside the L.
+        assert!(geo::distance_meters(&alert.center, &loc(25.0, 67.2)) < alert.radius_meters);
+        assert!(!alert.contains(&loc(25.0, 67.2)));
+    }
+
+    #[test]
+    fn a_polygon_alert_goes_to_the_cells_its_polygon_reaches() {
+        let alert =
+            Alert::with_polygon(l_shape(), AlertSeverity::Warning, "t".into(), "m".into()).unwrap();
+        let prefixes = alert.target_shard_prefixes().unwrap();
+        let circle = geo::shard_prefixes_for_radius(&alert.center, alert.radius_meters).unwrap();
+        assert!(prefixes.len() < circle.len(), "{prefixes:?} vs {circle:?}");
+        assert!(prefixes.iter().all(|p| circle.contains(p)));
+        // Every corner's cell is among them.
+        for v in l_shape().vertices() {
+            let cell = geo::shard_prefix_of(&geo::encode_location(v).unwrap());
+            assert!(prefixes.contains(&cell), "{cell}");
+        }
+    }
+
+    #[test]
+    fn a_polygon_alert_round_trips_through_json() {
+        let alert =
+            Alert::with_polygon(l_shape(), AlertSeverity::Info, "t".into(), "m".into()).unwrap();
+        let v = serde_json::to_value(&alert).unwrap();
+        assert_eq!(v["polygon"].as_array().unwrap().len(), 6);
+        assert!(v["radius_meters"].as_f64().unwrap() > 0.0);
+        assert_eq!(serde_json::from_value::<Alert>(v.clone()).unwrap(), alert);
+        // A worker without polygons reads it as its circle.
+        let mut old = v;
+        old.as_object_mut().unwrap().remove("polygon");
+        let circle: Alert = serde_json::from_value(old).unwrap();
+        assert!(circle.contains(&Location::new(25.0, 67.2).unwrap()));
     }
 }

@@ -38,7 +38,8 @@ erDiagram
         uuid id PK
         double center_lat
         double center_lon
-        double radius_meters
+        double radius_meters "for a polygon, a circle around it"
+        jsonb polygon "[lat, lon] corners; empty for a circle"
         varchar severity "info / warning / critical"
         text title
         text message

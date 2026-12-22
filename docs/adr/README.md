@@ -21,6 +21,7 @@ Each record explains one decision that shapes the system: the problem, what was 
 | [0013](0013-highly-available-dependencies.md) | Highly available NATS, Redis and Postgres, configured through the URLs the services already have | Accepted |
 | [0014](0014-alert-lifecycle-in-the-alert-stream.md) | Updates and cancellations of an alert travel the same way as alerts | Accepted |
 | [0015](0015-enrolment-keys-for-device-registration.md) | Devices register with an enrolment key that an admin made | Accepted |
+| [0016](0016-polygon-alert-areas.md) | Polygon alert areas, straight on the map, routed through a circle around them | Accepted |
 
 To add one, copy the shape of an existing record (Context, Decision, Consequences, Alternatives), give it the next number, and add it to this table.
 

@@ -4,6 +4,11 @@ What changed, grouped by milestone. There are no numbered releases: `main` is al
 
 ## Unreleased
 
+- **Phase 60, polygon alert areas:**
+  - `POST /alerts` takes `polygon`, a list of 3 to 100 `[lat, lon]` corners, instead of `lat`, `lon` and `radius_meters`. The alert goes to the shards the polygon reaches, and the workers and replays deliver to the devices inside it. Edges are straight lines on the map, so what is drawn on the dashboard is what gets the alert.
+  - The dashboard can draw a polygon: choose **polygon** as the area and click its corners. Showing devices works for both shapes; `GET /dashboard/devices` takes `polygon=lat,lon;lat,lon;...`.
+  - A polygon alert also carries a circle around it in `center` and `radius_meters`, so clients and workers of an earlier version still work: they treat it as that circle. Migration 0008 adds one column. See [ADR 0016](docs/adr/0016-polygon-alert-areas.md) and [routing](docs/routing.md#polygons).
+
 - **Phase 59, failures under load:**
   - After the nightly load run, a worker, Redis and NATS are killed in turn while all devices are connected, and once NATS loses its stored alerts too. The night fails if an accepted alert is missing on any device, or if a device is not back and caught up within 60 seconds. The job summary shows how long each recovery took. See [Failures under load](docs/benchmarks.md#failures-under-load).
   - loadgen has `--reconnect`: devices that lose their connection come back like real ones, acknowledge what they receive, and the report says how long they were without alerts. `--drop-per-sec` drops connections on purpose.

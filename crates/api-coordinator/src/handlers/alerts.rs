@@ -4,7 +4,7 @@ use axum::response::IntoResponse;
 use axum::Json;
 use chrono::Utc;
 use domain::alert::expiry_after;
-use domain::{Alert, AlertId, AlertSeverity, Location};
+use domain::{Alert, AlertId, AlertSeverity, Location, Polygon};
 use infra::db::{AlertChanges, AlertRecord};
 use serde::Deserialize;
 use uuid::Uuid;
@@ -17,14 +17,18 @@ use crate::services::audit_service::AuditAction;
 use crate::AppState;
 use domain::AppError;
 
+/// The area is either a circle (`lat`, `lon`, `radius_meters`) or a
+/// `polygon`, a list of `[lat, lon]` corners; never both.
 #[derive(Debug, Deserialize, Validate)]
 pub struct DispatchAlertRequest {
     #[validate(range(min = -90.0, max = 90.0))]
-    pub lat: f64,
+    pub lat: Option<f64>,
     #[validate(range(min = -180.0, max = 180.0))]
-    pub lon: f64,
+    pub lon: Option<f64>,
     #[validate(range(min = 1.0, max = 500000.0))]
-    pub radius_meters: f64,
+    pub radius_meters: Option<f64>,
+    /// Checked while the request is read: see `domain::polygon`.
+    pub polygon: Option<Polygon>,
     /// `"info"`, `"warning"` or `"critical"`.
     pub severity: AlertSeverity,
     #[validate(length(min = 1, max = 200))]
@@ -33,6 +37,29 @@ pub struct DispatchAlertRequest {
     pub message: String,
     /// How long the alert applies. Left out: until it is cancelled.
     pub expires_in_seconds: Option<i64>,
+}
+
+impl DispatchAlertRequest {
+    fn into_alert(self) -> Result<Alert, AppError> {
+        match (self.polygon, self.lat, self.lon, self.radius_meters) {
+            (Some(polygon), None, None, None) => {
+                Alert::with_polygon(polygon, self.severity, self.title, self.message)
+            }
+            (None, Some(lat), Some(lon), Some(radius)) => Alert::new(
+                Location::new(lat, lon)?,
+                radius,
+                self.severity,
+                self.title,
+                self.message,
+            ),
+            (Some(_), ..) => Err(AppError::Validation(
+                "give either polygon or lat, lon and radius_meters, not both".into(),
+            )),
+            _ => Err(AppError::Validation(
+                "give the area: lat, lon and radius_meters, or polygon".into(),
+            )),
+        }
+    }
 }
 
 fn status_and_outcome(partial: bool) -> (StatusCode, &'static str) {
@@ -54,14 +81,9 @@ pub async fn dispatch_alert(
         .validate()
         .map_err(|e| AppError::Validation(e.to_string()))?;
 
-    let mut alert = Alert::new(
-        Location::new(payload.lat, payload.lon)?,
-        payload.radius_meters,
-        payload.severity,
-        payload.title,
-        payload.message,
-    )?;
-    if let Some(seconds) = payload.expires_in_seconds {
+    let expires_in_seconds = payload.expires_in_seconds;
+    let mut alert = payload.into_alert()?;
+    if let Some(seconds) = expires_in_seconds {
         alert = alert.expiring_in(seconds)?;
     }
     let result = state.alert_dispatch_service.dispatch(alert).await?;
@@ -239,6 +261,34 @@ mod tests {
             r#"{"lat":1,"lon":2,"radius_meters":100,"severity":"Critical","title":"t","message":"m"}"#,
         );
         assert!(upper.is_err());
+    }
+
+    fn area(json: &str) -> Result<Alert, String> {
+        let body = format!(r#"{{{json},"severity":"info","title":"t","message":"m"}}"#);
+        serde_json::from_str::<DispatchAlertRequest>(&body)
+            .map_err(|e| e.to_string())?
+            .into_alert()
+            .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn the_area_is_a_circle_or_a_polygon() {
+        let circle = area(r#""lat":24.86,"lon":67.0,"radius_meters":1000"#).unwrap();
+        assert!(circle.polygon.is_none());
+        let square = r#""polygon":[[24.81,66.95],[24.81,67.05],[24.91,67.05],[24.91,66.95]]"#;
+        let polygon = area(square).unwrap();
+        assert_eq!(polygon.polygon.unwrap().vertices().len(), 4);
+        for bad in [
+            r#""lat":24.86,"lon":67.0"#.to_string(),
+            r#""radius_meters":1000"#.to_string(),
+            format!(r#"{square},"lat":24.86,"lon":67.0,"radius_meters":1000"#),
+            format!(r#"{square},"radius_meters":1000"#),
+            r#""polygon":[[0,0],[1,1],[1,0],[0,1]]"#.to_string(),
+            r#""polygon":[[0,0],[1,1]]"#.to_string(),
+            r#""severity":"info""#.replace("severity", "x"),
+        ] {
+            assert!(area(&bad).is_err(), "{bad}");
+        }
     }
 
     fn changes(json: &str) -> Result<AlertChanges, String> {

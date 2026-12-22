@@ -100,6 +100,7 @@ proptest! {
                 id: AlertId(uuid::Uuid::from_u128(i as u128 + 1)),
                 center: if *near { device } else { far },
                 radius_meters: 5_000.0,
+                polygon: None,
                 severity: AlertSeverity::Info,
                 title: format!("alert {i}"),
                 message: "m".into(),

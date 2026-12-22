@@ -9,7 +9,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
 use axum::Json;
 use domain::device::Location;
-use domain::{geo, AppError};
+use domain::{geo, AppError, Polygon};
 use futures_util::{Stream, StreamExt};
 use infra::db::DeviceSummary;
 use serde::{Deserialize, Serialize};
@@ -108,14 +108,18 @@ pub fn clamp_device_limit(limit: Option<i64>) -> i64 {
         .clamp(1, MAX_DASHBOARD_DEVICES)
 }
 
+/// A circle (`lat`, `lon`, `radius_meters`) or a `polygon` written as
+/// `lat,lon;lat,lon;...`.
 #[derive(Debug, Deserialize, Validate)]
 pub struct DevicesQuery {
     #[validate(range(min = -90.0, max = 90.0))]
-    pub lat: f64,
+    pub lat: Option<f64>,
     #[validate(range(min = -180.0, max = 180.0))]
-    pub lon: f64,
+    pub lon: Option<f64>,
     #[validate(range(min = 1.0, max = 500000.0))]
-    pub radius_meters: f64,
+    pub radius_meters: Option<f64>,
+    #[validate(length(max = 6000))]
+    pub polygon: Option<String>,
     pub limit: Option<i64>,
 }
 
@@ -127,8 +131,9 @@ pub struct DevicesResponse {
     pub limit: i64,
 }
 
-/// `GET /dashboard/devices?lat=&lon=&radius_meters=` (operators): registered
-/// devices inside the circle, at most `MAX_DASHBOARD_DEVICES`.
+/// `GET /dashboard/devices?lat=&lon=&radius_meters=` or `?polygon=`
+/// (operators): registered devices inside the area, at most
+/// `MAX_DASHBOARD_DEVICES`.
 pub async fn devices(
     State(state): State<AppState>,
     Query(query): Query<DevicesQuery>,
@@ -137,15 +142,32 @@ pub async fn devices(
         .validate()
         .map_err(|e| AppError::Validation(e.to_string()))?;
 
-    let center = Location::new(query.lat, query.lon)?;
-    let shard_prefixes = geo::shard_prefixes_for_radius(&center, query.radius_meters)?;
     let limit = clamp_device_limit(query.limit);
-
     // Ask for one more than the limit to learn whether the list was cut.
-    let mut found = state
-        .device_repo
-        .list_in_circle(&shard_prefixes, &center, query.radius_meters, limit + 1)
-        .await?;
+    let mut found = match (&query.polygon, query.lat, query.lon, query.radius_meters) {
+        (Some(text), None, None, None) => {
+            let polygon = Polygon::parse(text)?;
+            let shard_prefixes = polygon.shard_prefixes()?;
+            state
+                .device_repo
+                .list_in_polygon(&shard_prefixes, &polygon, limit + 1)
+                .await?
+        }
+        (None, Some(lat), Some(lon), Some(radius)) => {
+            let center = Location::new(lat, lon)?;
+            let shard_prefixes = geo::shard_prefixes_for_radius(&center, radius)?;
+            state
+                .device_repo
+                .list_in_circle(&shard_prefixes, &center, radius, limit + 1)
+                .await?
+        }
+        _ => {
+            return Err(AppError::Validation(
+                "give either lat, lon and radius_meters, or polygon".into(),
+            )
+            .into())
+        }
+    };
     let truncated = found.len() as i64 > limit;
     found.truncate(limit as usize);
 
@@ -209,9 +231,10 @@ mod tests {
     #[test]
     fn the_devices_query_is_validated() {
         let ok = DevicesQuery {
-            lat: 24.86,
-            lon: 67.0,
-            radius_meters: 5000.0,
+            lat: Some(24.86),
+            lon: Some(67.0),
+            radius_meters: Some(5000.0),
+            polygon: None,
             limit: None,
         };
         assert!(ok.validate().is_ok());
@@ -223,9 +246,10 @@ mod tests {
             (0.0, 0.0, 600_000.0),
         ] {
             let bad = DevicesQuery {
-                lat,
-                lon,
-                radius_meters: radius,
+                lat: Some(lat),
+                lon: Some(lon),
+                radius_meters: Some(radius),
+                polygon: None,
                 limit: None,
             };
             assert!(bad.validate().is_err(), "{lat} {lon} {radius}");

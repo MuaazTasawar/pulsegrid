@@ -29,10 +29,23 @@
     <section>
       <h2>Send an alert</h2>
       <p id="send-note" class="muted" hidden>Your key has the viewer role, which may watch but not send. Sending needs a dispatcher or admin key.</p>
-      <p class="muted">Click the map to place the centre: <span id="center">24.86070, 67.00110</span></p>
+      <label for="shape">Area</label>
+      <select id="shape">
+        <option value="circle" selected>circle</option>
+        <option value="polygon">polygon</option>
+      </select>
 
-      <label for="radius">Radius: <span id="radius-label">5.0 km</span></label>
-      <input id="radius" type="range" min="500" max="50000" step="500" value="5000">
+      <div id="circle-controls">
+        <p class="muted">Click the map to place the centre: <span id="center">24.86070, 67.00110</span></p>
+        <label for="radius">Radius: <span id="radius-label">5.0 km</span></label>
+        <input id="radius" type="range" min="500" max="50000" step="500" value="5000">
+      </div>
+
+      <div id="polygon-controls" hidden>
+        <p class="muted">Click the map to add corners, at least 3. <span id="corners">No corners yet.</span></p>
+        <button id="undo-corner" type="button">Undo corner</button>
+        <button id="clear-corners" type="button">Clear corners</button>
+      </div>
 
       <label for="severity">Severity</label>
       <select id="severity">
@@ -62,8 +75,8 @@
 
     <section>
       <h2>Registered devices</h2>
-      <p class="muted">Shows where registered devices are inside the circle above. These are real positions, so it needs the operator key and is capped at 500 devices.</p>
-      <button id="show-devices" type="button">Show devices in circle</button>
+      <p class="muted">Shows where registered devices are inside the area above. These are real positions, so it needs the operator key and is capped at 500 devices.</p>
+      <button id="show-devices" type="button">Show devices in area</button>
       <button id="clear-devices" type="button">Clear</button>
       <p id="devices-note" class="muted"></p>
     </section>

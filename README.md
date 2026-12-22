@@ -59,7 +59,7 @@ and one **test crate**:
 
 | Crate | Role |
 |---|---|
-| `integration-tests` (`tests/`) | 77 integration and end-to-end tests that start real Postgres, Redis and NATS with `testcontainers`, and, for the end-to-end ones, run the real coordinator and worker in-process. |
+| `integration-tests` (`tests/`) | 80 integration and end-to-end tests that start real Postgres, Redis and NATS with `testcontainers`, and, for the end-to-end ones, run the real coordinator and worker in-process. |
 
 ---
 
@@ -369,9 +369,9 @@ These are listed so no one mistakes the system for something it isn't.
 - [x] Alert lifecycle: cancel, update and expire an alert, with the devices told live or on reconnect
 - [x] Controlled device registration with enrolment keys that expire, run out and can be revoked with their devices
 - [x] Failures under load: a worker, Redis and NATS killed every night with thousands of devices connected, and the recovery measured
+- [x] Polygon alert areas, drawn on the dashboard and delivered to exactly the shape drawn
 
 **Next**
-- [ ] Polygon alert areas
 - [ ] Published benchmark results at 10,000+ devices on separate hosts
 
 ---

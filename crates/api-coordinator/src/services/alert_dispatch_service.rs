@@ -272,7 +272,7 @@ impl AlertDispatchService {
         Ok(result)
     }
 
-    /// Saves a new alert and publishes it to every shard its circle touches.
+    /// Saves a new alert and publishes it to every shard its area touches.
     pub async fn dispatch(&self, alert: Alert) -> Result<DispatchResult, AppError> {
         let started = Instant::now();
 
@@ -288,11 +288,15 @@ impl AlertDispatchService {
         let alert_ref = &alert;
         let published: Vec<ShardDispatch> = stream::iter(ok_prefixes)
             .map(|prefix| async move {
-                let counts = match self
-                    .devices
-                    .count_in_shard_and_radius(&prefix, &alert_ref.center, alert_ref.radius_meters)
-                    .await
-                {
+                let counted = match &alert_ref.polygon {
+                    Some(polygon) => self.devices.count_in_shard_and_polygon(&prefix, polygon).await,
+                    None => {
+                        self.devices
+                            .count_in_shard_and_radius(&prefix, &alert_ref.center, alert_ref.radius_meters)
+                            .await
+                    }
+                };
+                let counts = match counted {
                     Ok(counts) => counts,
                     Err(e) => {
                         tracing::warn!(shard = %prefix, error = ?e, "published, but the device count failed; recording 0");

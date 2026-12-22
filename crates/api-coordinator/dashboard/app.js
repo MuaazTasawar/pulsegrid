@@ -26,6 +26,12 @@ const els = {
   status: $('status'),
   identity: $('identity'),
   sendNote: $('send-note'),
+  shape: $('shape'),
+  circleControls: $('circle-controls'),
+  polygonControls: $('polygon-controls'),
+  corners: $('corners'),
+  undoCorner: $('undo-corner'),
+  clearCorners: $('clear-corners'),
   center: $('center'),
   radius: $('radius'),
   radiusLabel: $('radius-label'),
@@ -71,12 +77,70 @@ function redrawSelection() {
   els.radiusLabel.textContent = formatRadius(radius);
 }
 
+// A polygon's edges are straight on this map, and the server delivers to
+// exactly what is drawn here (see docs/routing.md).
+let corners = [];
+const outline = L.polygon([], {
+  color: '#c33',
+  weight: 2,
+  fillOpacity: 0.08,
+  interactive: false,
+}).addTo(map);
+const MAX_CORNERS = 100;
+
+function isPolygon() { return els.shape.value === 'polygon'; }
+
+function redrawOutline() {
+  outline.setLatLngs(corners);
+  els.corners.textContent = corners.length === 0
+    ? 'No corners yet.'
+    : corners.length + (corners.length === 1 ? ' corner.' : ' corners.');
+}
+
+function redrawShape() {
+  const polygon = isPolygon();
+  els.circleControls.hidden = polygon;
+  els.polygonControls.hidden = !polygon;
+  selection.setStyle({ opacity: polygon ? 0 : 1, fillOpacity: polygon ? 0 : 0.08 });
+  outline.setStyle({ opacity: polygon ? 1 : 0, fillOpacity: polygon ? 0.08 : 0 });
+}
+
 map.on('click', (event) => {
+  if (isPolygon()) {
+    if (corners.length < MAX_CORNERS) corners.push(event.latlng.wrap());
+    redrawOutline();
+    return;
+  }
   center = event.latlng.wrap();
   redrawSelection();
 });
 els.radius.addEventListener('input', redrawSelection);
+els.shape.addEventListener('change', redrawShape);
+els.undoCorner.addEventListener('click', () => { corners.pop(); redrawOutline(); });
+els.clearCorners.addEventListener('click', () => { corners = []; redrawOutline(); });
 redrawSelection();
+redrawOutline();
+redrawShape();
+
+// The area as the API takes it: a circle's centre and radius, or a polygon.
+// Also a centre and radius to draw the ripple from.
+function selectedArea() {
+  if (!isPolygon()) {
+    const wrapped = center.wrap();
+    return {
+      fields: { lat: wrapped.lat, lon: wrapped.lng, radius_meters: Number(els.radius.value) },
+      center: wrapped,
+      radius: Number(els.radius.value),
+    };
+  }
+  if (corners.length < 3) return null;
+  const middle = L.latLngBounds(corners).getCenter();
+  return {
+    fields: { polygon: corners.map((c) => [c.lat, c.lng]) },
+    center: middle,
+    radius: Math.max(...corners.map((c) => map.distance(middle, c))),
+  };
+}
 
 // ------------------------------------------------------------ shard cells
 
@@ -282,11 +346,10 @@ function renderLog() {
 async function sendAlert() {
   if (!haveCredentials()) { els.result.textContent = 'Sign in or enter the operator key first.'; return; }
 
-  const wrapped = center.wrap();
+  const area = selectedArea();
+  if (!area) { els.result.textContent = 'Click at least 3 corners on the map first.'; return; }
   const body = {
-    lat: wrapped.lat,
-    lon: wrapped.lng,
-    radius_meters: Number(els.radius.value),
+    ...area.fields,
     severity: els.severity.value,
     title: els.title.value.trim() || 'Dashboard test',
     message: els.message.value.trim() || 'Sent from the dashboard',
@@ -308,8 +371,8 @@ async function sendAlert() {
     }
     const record = alertRecord(data.alert_id);
     record.title = body.title;
-    record.center = L.latLng(body.lat, body.lon);
-    record.radius = body.radius_meters;
+    record.center = area.center;
+    record.radius = area.radius;
     if (body.expires_in_seconds) record.expiresAt = Date.now() + body.expires_in_seconds * 1000;
     maybeRipple(record);
     renderLog();
@@ -331,12 +394,15 @@ const deviceLayer = L.layerGroup().addTo(map);
 async function showDevices() {
   if (!haveCredentials()) { els.devicesNote.textContent = 'Sign in or enter the operator key first.'; return; }
 
-  const wrapped = center.wrap();
-  const query = new URLSearchParams({
-    lat: String(wrapped.lat),
-    lon: String(wrapped.lng),
-    radius_meters: els.radius.value,
-  });
+  const area = selectedArea();
+  if (!area) { els.devicesNote.textContent = 'Click at least 3 corners on the map first.'; return; }
+  const query = new URLSearchParams(area.fields.polygon
+    ? { polygon: area.fields.polygon.map((c) => c[0] + ',' + c[1]).join(';') }
+    : {
+      lat: String(area.fields.lat),
+      lon: String(area.fields.lon),
+      radius_meters: String(area.fields.radius_meters),
+    });
 
   els.showDevices.disabled = true;
   els.devicesNote.textContent = 'Loading\u2026';
@@ -355,7 +421,7 @@ async function showDevices() {
       }).addTo(deviceLayer);
     }
     els.devicesNote.textContent = data.devices.length + ' devices shown' +
-      (data.truncated ? ' (capped at ' + data.limit + '; more exist in this circle)' : '') + '.';
+      (data.truncated ? ' (capped at ' + data.limit + '; more exist in this area)' : '') + '.';
   } catch (error) {
     els.devicesNote.textContent = 'Could not load devices: ' + error.message;
   } finally {
