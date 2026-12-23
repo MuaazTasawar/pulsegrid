@@ -7,9 +7,15 @@
 //! such edges are straight.
 //!
 //! A polygon is kept simple on purpose: 3 to [`MAX_VERTICES`] corners, no
-//! crossing edges, no holes, latitudes within [`MAX_LATITUDE`], and it must
-//! not cross the antimeridian. It must also fit inside a circle the circle
-//! routing accepts, which is what routing starts from.
+//! crossing edges, no holes, latitudes within [`MAX_LATITUDE`]. An area may
+//! have several of them ([`Polygons`]); a point is in the area when it is in
+//! any. The whole area must fit inside a circle the circle routing accepts,
+//! which is what routing starts from.
+//!
+//! An edge takes the shorter way round, so one from longitude 179 to -179
+//! crosses the antimeridian (longitude 180). The shape is then worked on
+//! twice, 360 degrees apart: one copy holds the points west of the line, the
+//! other those east of it, and no test has to think about the line.
 
 use std::f64::consts::FRAC_PI_4;
 
@@ -24,6 +30,10 @@ pub const MAX_VERTICES: usize = 100;
 /// The highest latitude, north or south, a corner may have. Web Mercator
 /// ends at about 85.05 degrees.
 pub const MAX_LATITUDE: f64 = 85.0;
+/// The most polygons one area may have.
+pub const MAX_PARTS: usize = 20;
+/// The most corners all polygons of an area may have together.
+pub const MAX_TOTAL_VERTICES: usize = 500;
 /// Points taken along each edge when working out the enclosing circle.
 const SAMPLES_PER_EDGE: usize = 16;
 /// Slack added to a cell before testing it against a polygon, in degrees,
@@ -60,6 +70,14 @@ fn point_of(location: &Location) -> Point {
 #[serde(try_from = "Vec<[f64; 2]>", into = "Vec<[f64; 2]>")]
 pub struct Polygon {
     vertices: Vec<Location>,
+    /// The shape on the map. For one across the antimeridian its longitudes
+    /// run past 180, and a second copy lies 360 degrees further west.
+    rings: Vec<Ring>,
+}
+
+/// One closed line on the map.
+#[derive(Debug, Clone)]
+struct Ring {
     points: Vec<Point>,
     bounds: BoundingBox,
 }
@@ -118,29 +136,20 @@ impl Polygon {
             )));
         }
 
-        let points: Vec<Point> = vertices.iter().map(point_of).collect();
+        let points = unwrapped(&vertices)?;
         let n = points.len();
         if (0..n).any(|i| points[i] == points[(i + 1) % n]) {
             return Err(invalid("two corners in a row are the same"));
         }
 
+        let lats = vertices.iter().map(|v| v.lat);
+        let lons = points.iter().map(|p| p.x);
         let bounds = BoundingBox {
-            min_lat: vertices.iter().map(|v| v.lat).fold(f64::INFINITY, f64::min),
-            max_lat: vertices
-                .iter()
-                .map(|v| v.lat)
-                .fold(f64::NEG_INFINITY, f64::max),
-            min_lon: vertices.iter().map(|v| v.lon).fold(f64::INFINITY, f64::min),
-            max_lon: vertices
-                .iter()
-                .map(|v| v.lon)
-                .fold(f64::NEG_INFINITY, f64::max),
+            min_lat: lats.clone().fold(f64::INFINITY, f64::min),
+            max_lat: lats.fold(f64::NEG_INFINITY, f64::max),
+            min_lon: lons.clone().fold(f64::INFINITY, f64::min),
+            max_lon: lons.fold(f64::NEG_INFINITY, f64::max),
         };
-        if bounds.max_lon - bounds.min_lon > 180.0 {
-            return Err(invalid(
-                "it may not cross the antimeridian (longitude 180); split it in two alerts",
-            ));
-        }
 
         let twice_area: f64 = (0..n)
             .map(|i| {
@@ -155,18 +164,12 @@ impl Polygon {
             return Err(invalid("its edges cross or overlap"));
         }
 
-        let polygon = Self {
-            vertices,
-            points,
-            bounds,
-        };
-        let (_, radius) = polygon.enclosing_circle();
-        if radius > MAX_RADIUS_METERS {
-            return Err(invalid(&format!(
-                "it is too large: it must fit within {} km of its centre",
-                MAX_RADIUS_METERS / 1000.0
-            )));
+        let mut rings = vec![Ring { points, bounds }];
+        if bounds.max_lon > 180.0 {
+            rings.push(rings[0].shifted(-360.0));
         }
+        let polygon = Self { vertices, rings };
+        check_size(std::slice::from_ref(&polygon))?;
         Ok(polygon)
     }
 
@@ -175,42 +178,62 @@ impl Polygon {
         &self.vertices
     }
 
-    /// The smallest latitude/longitude rectangle around the polygon.
-    pub fn bounds(&self) -> BoundingBox {
-        self.bounds
-    }
-
-    /// A circle that contains the whole polygon: the centre of its bounds
-    /// on the map, and a little more than the farthest point of its edges.
-    /// Routing and database queries start from it, then keep only what is
-    /// inside the polygon.
-    pub fn enclosing_circle(&self) -> (Location, f64) {
-        let b = self.bounds;
-        let y = (mercator_y(b.min_lat) + mercator_y(b.max_lat)) / 2.0;
-        let center = Location {
-            lat: latitude_of(y),
-            lon: (b.min_lon + b.max_lon) / 2.0,
-        };
-        let n = self.points.len();
-        let mut farthest: f64 = 0.0;
-        for i in 0..n {
-            let (a, c) = (self.points[i], self.points[(i + 1) % n]);
-            for s in 0..SAMPLES_PER_EDGE {
-                let t = s as f64 / SAMPLES_PER_EDGE as f64;
-                let lat = latitude_of(a.y + (c.y - a.y) * t);
-                let lon = a.x + (c.x - a.x) * t;
-                farthest = farthest.max(geo::haversine_distance_meters(
-                    center.lat, center.lon, lat, lon,
-                ));
-            }
-        }
-        (center, farthest * 1.01 + 10.0)
+    /// Whether a version that knew one polygon per alert, and none across
+    /// the antimeridian, accepts this one.
+    pub fn is_plain(&self) -> bool {
+        let lons = self.vertices.iter().map(|v| v.lon);
+        let west = lons.clone().fold(f64::INFINITY, f64::min);
+        lons.fold(f64::NEG_INFINITY, f64::max) - west <= 180.0
     }
 
     /// Whether a point lies inside the polygon (ray casting). A point
     /// exactly on an edge may count either way. The database runs the same
-    /// test with the numbers from [`Polygon::edges`].
+    /// test with the numbers from [`edges`].
     pub fn contains(&self, location: &Location) -> bool {
+        self.rings.iter().any(|ring| ring.contains(location))
+    }
+
+    /// Whether the polygon reaches into a latitude/longitude rectangle,
+    /// such as a shard's cell. Touching its border counts.
+    pub fn intersects(&self, cell: &BoundingBox) -> bool {
+        self.rings.iter().any(|ring| ring.intersects(cell))
+    }
+
+    /// Reads `lat,lon;lat,lon;...`, the form used in query strings.
+    pub fn parse(text: &str) -> Result<Self, AppError> {
+        let corners = text
+            .split(';')
+            .filter(|c| !c.trim().is_empty())
+            .take(MAX_VERTICES + 2)
+            .map(|corner| {
+                let (lat, lon) = corner.split_once(',').ok_or_else(|| {
+                    invalid("write each corner as lat,lon and separate them with ;")
+                })?;
+                let number = |s: &str| {
+                    s.trim()
+                        .parse::<f64>()
+                        .map_err(|_| invalid(&format!("'{}' is not a number", s.trim())))
+                };
+                Ok([number(lat)?, number(lon)?])
+            })
+            .collect::<Result<Vec<_>, AppError>>()?;
+        Polygon::try_from(corners)
+    }
+}
+
+impl Ring {
+    /// The same line, `degrees` further east.
+    fn shifted(&self, degrees: f64) -> Self {
+        let mut ring = self.clone();
+        for p in &mut ring.points {
+            p.x += degrees;
+        }
+        ring.bounds.min_lon += degrees;
+        ring.bounds.max_lon += degrees;
+        ring
+    }
+
+    fn contains(&self, location: &Location) -> bool {
         if !self.bounds.contains(location.lat, location.lon) {
             return false;
         }
@@ -226,24 +249,7 @@ impl Polygon {
         inside
     }
 
-    /// The edges as four columns: Mercator y and longitude of each edge's
-    /// start, then of its end. What the database's polygon test is given.
-    pub fn edges(&self) -> [Vec<f64>; 4] {
-        let n = self.points.len();
-        let mut out: [Vec<f64>; 4] = Default::default();
-        for i in 0..n {
-            let (a, b) = (self.points[i], self.points[(i + 1) % n]);
-            out[0].push(a.y);
-            out[1].push(a.x);
-            out[2].push(b.y);
-            out[3].push(b.x);
-        }
-        out
-    }
-
-    /// Whether the polygon reaches into a latitude/longitude rectangle,
-    /// such as a shard's cell. Touching its border counts.
-    pub fn intersects(&self, cell: &BoundingBox) -> bool {
+    fn intersects(&self, cell: &BoundingBox) -> bool {
         let b = self.bounds;
         if cell.max_lat + CELL_SLACK_DEG < b.min_lat
             || cell.min_lat - CELL_SLACK_DEG > b.max_lat
@@ -289,40 +295,228 @@ impl Polygon {
             (0..4).any(|k| segments_meet(a, b, corners[k], corners[(k + 1) % 4]))
         })
     }
+}
 
-    /// Every shard prefix whose cell the polygon reaches: the cells of its
-    /// enclosing circle, kept when the polygon reaches them. Sorted.
-    pub fn shard_prefixes(&self) -> Result<Vec<String>, AppError> {
-        let (center, radius) = self.enclosing_circle();
-        let mut kept = Vec::new();
-        for prefix in geo::shard_prefixes_for_radius(&center, radius)? {
-            if self.intersects(&geo::cell_bounds(&prefix)?) {
-                kept.push(prefix);
+/// The corners on the map, following each edge the shorter way round: where
+/// one crosses the antimeridian, the longitudes carry on past 180 (or -180).
+/// The whole is then placed so that its west end is within -180 and 180.
+fn unwrapped(vertices: &[Location]) -> Result<Vec<Point>, AppError> {
+    let mut turns = 0.0;
+    let mut turn_at = |from: &Location, to: &Location| {
+        if to.lon - from.lon > 180.0 {
+            turns -= 1.0;
+        } else if to.lon - from.lon < -180.0 {
+            turns += 1.0;
+        }
+        turns
+    };
+    let mut points = vec![point_of(&vertices[0])];
+    for pair in vertices.windows(2) {
+        let mut p = point_of(&pair[1]);
+        p.x += 360.0 * turn_at(&pair[0], &pair[1]);
+        points.push(p);
+    }
+    if turn_at(&vertices[vertices.len() - 1], &vertices[0]) != 0.0 {
+        return Err(invalid("it may not go around a pole"));
+    }
+    let west = points.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+    let shift = -360.0 * ((west + 180.0) / 360.0).floor();
+    for p in &mut points {
+        p.x += shift;
+    }
+    Ok(points)
+}
+
+/// One or more polygons that together are an alert's area. They may touch or
+/// overlap. Serialized as a list of polygons.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<Vec<[f64; 2]>>", into = "Vec<Vec<[f64; 2]>>")]
+pub struct Polygons(Vec<Polygon>);
+
+impl Polygons {
+    pub fn new(parts: Vec<Polygon>) -> Result<Self, AppError> {
+        if parts.is_empty() {
+            return Err(invalid("there must be at least one"));
+        }
+        if parts.len() > MAX_PARTS {
+            return Err(too_many_parts());
+        }
+        if parts.iter().map(|p| p.vertices.len()).sum::<usize>() > MAX_TOTAL_VERTICES {
+            return Err(invalid(&format!(
+                "all parts together may have at most {MAX_TOTAL_VERTICES} corners"
+            )));
+        }
+        check_size(&parts)?;
+        Ok(Self(parts))
+    }
+
+    /// Reads polygons as [`Polygon::parse`] does, with `|` between them.
+    pub fn parse(text: &str) -> Result<Self, AppError> {
+        let parts = text
+            .split('|')
+            .take(MAX_PARTS + 1)
+            .map(Polygon::parse)
+            .collect::<Result<Vec<_>, _>>()?;
+        Self::new(parts)
+    }
+
+    pub fn into_parts(self) -> Vec<Polygon> {
+        self.0
+    }
+}
+
+fn too_many_parts() -> AppError {
+    invalid(&format!("an area may have at most {MAX_PARTS} parts"))
+}
+
+impl std::ops::Deref for Polygons {
+    type Target = [Polygon];
+
+    fn deref(&self) -> &[Polygon] {
+        &self.0
+    }
+}
+
+impl From<Polygon> for Polygons {
+    fn from(polygon: Polygon) -> Self {
+        Self(vec![polygon])
+    }
+}
+
+impl TryFrom<Vec<Vec<[f64; 2]>>> for Polygons {
+    type Error = AppError;
+
+    fn try_from(parts: Vec<Vec<[f64; 2]>>) -> Result<Self, AppError> {
+        if parts.len() > MAX_PARTS {
+            return Err(too_many_parts());
+        }
+        Self::new(
+            parts
+                .into_iter()
+                .map(Polygon::try_from)
+                .collect::<Result<_, _>>()?,
+        )
+    }
+}
+
+impl From<Polygons> for Vec<Vec<[f64; 2]>> {
+    fn from(polygons: Polygons) -> Self {
+        polygons.0.into_iter().map(Into::into).collect()
+    }
+}
+
+/// Whether a point lies in any of the polygons.
+pub fn contains(parts: &[Polygon], location: &Location) -> bool {
+    parts.iter().any(|p| p.contains(location))
+}
+
+/// The smallest latitude/longitude rectangle around the polygons. It spans
+/// all longitudes if one of them crosses the antimeridian.
+pub fn bounds(parts: &[Polygon]) -> BoundingBox {
+    around(parts.iter().flat_map(|p| &p.rings).map(|r| r.bounds))
+}
+
+fn around(boxes: impl Iterator<Item = BoundingBox>) -> BoundingBox {
+    let none = BoundingBox {
+        min_lat: f64::INFINITY,
+        max_lat: f64::NEG_INFINITY,
+        min_lon: f64::INFINITY,
+        max_lon: f64::NEG_INFINITY,
+    };
+    boxes.fold(none, |a, b| BoundingBox {
+        min_lat: a.min_lat.min(b.min_lat),
+        max_lat: a.max_lat.max(b.max_lat),
+        min_lon: a.min_lon.min(b.min_lon),
+        max_lon: a.max_lon.max(b.max_lon),
+    })
+}
+
+/// The edges as columns: Mercator y and longitude of each edge's start, then
+/// of its end; and for each edge the number of the ring it belongs to. A
+/// point is inside when it is inside any ring. What the database's polygon
+/// test is given.
+pub fn edges(parts: &[Polygon]) -> ([Vec<f64>; 4], Vec<i32>) {
+    let mut out: [Vec<f64>; 4] = Default::default();
+    let mut rings = Vec::new();
+    for (number, ring) in parts.iter().flat_map(|p| &p.rings).enumerate() {
+        let n = ring.points.len();
+        for i in 0..n {
+            let (a, b) = (ring.points[i], ring.points[(i + 1) % n]);
+            out[0].push(a.y);
+            out[1].push(a.x);
+            out[2].push(b.y);
+            out[3].push(b.x);
+            rings.push(number as i32);
+        }
+    }
+    (out, rings)
+}
+
+/// A circle that contains all the polygons: the centre of their bounds on
+/// the map, and a little more than the farthest point of their edges.
+/// Routing and database queries start from it, then keep only what is inside
+/// a polygon.
+pub fn enclosing_circle(parts: &[Polygon]) -> (Location, f64) {
+    // Each part where it is nearest to the first, which matters when they
+    // lie on both sides of the antimeridian.
+    let middle = |r: &Ring| (r.bounds.min_lon + r.bounds.max_lon) / 2.0;
+    let first = middle(&parts[0].rings[0]);
+    let rings: Vec<Ring> = parts
+        .iter()
+        .map(|p| &p.rings[0])
+        .map(|r| r.shifted(360.0 * ((first - middle(r)) / 360.0).round()))
+        .collect();
+    let b = around(rings.iter().map(|r| r.bounds));
+    let y = (mercator_y(b.min_lat) + mercator_y(b.max_lat)) / 2.0;
+    let mut lon = (b.min_lon + b.max_lon) / 2.0;
+    if lon > 180.0 {
+        lon -= 360.0;
+    } else if lon < -180.0 {
+        lon += 360.0;
+    }
+    let center = Location {
+        lat: latitude_of(y),
+        lon,
+    };
+    let mut farthest: f64 = 0.0;
+    for points in rings.iter().map(|r| &r.points) {
+        for (i, a) in points.iter().enumerate() {
+            let c = points[(i + 1) % points.len()];
+            for s in 0..SAMPLES_PER_EDGE {
+                let t = s as f64 / SAMPLES_PER_EDGE as f64;
+                let lat = latitude_of(a.y + (c.y - a.y) * t);
+                let lon = a.x + (c.x - a.x) * t;
+                farthest = farthest.max(geo::haversine_distance_meters(
+                    center.lat, center.lon, lat, lon,
+                ));
             }
         }
-        Ok(kept)
     }
+    (center, farthest * 1.01 + 10.0)
+}
 
-    /// Reads `lat,lon;lat,lon;...`, the form used in query strings.
-    pub fn parse(text: &str) -> Result<Self, AppError> {
-        let corners = text
-            .split(';')
-            .filter(|c| !c.trim().is_empty())
-            .take(MAX_VERTICES + 2)
-            .map(|corner| {
-                let (lat, lon) = corner.split_once(',').ok_or_else(|| {
-                    invalid("write each corner as lat,lon and separate them with ;")
-                })?;
-                let number = |s: &str| {
-                    s.trim()
-                        .parse::<f64>()
-                        .map_err(|_| invalid(&format!("'{}' is not a number", s.trim())))
-                };
-                Ok([number(lat)?, number(lon)?])
-            })
-            .collect::<Result<Vec<_>, AppError>>()?;
-        Polygon::try_from(corners)
+fn check_size(parts: &[Polygon]) -> Result<(), AppError> {
+    if enclosing_circle(parts).1 > MAX_RADIUS_METERS {
+        return Err(invalid(&format!(
+            "it is too large: the whole area must fit within {} km of its centre",
+            MAX_RADIUS_METERS / 1000.0
+        )));
     }
+    Ok(())
+}
+
+/// Every shard prefix whose cell one of the polygons reaches: the cells of
+/// their enclosing circle, kept when a polygon reaches them. Sorted.
+pub fn shard_prefixes(parts: &[Polygon]) -> Result<Vec<String>, AppError> {
+    let (center, radius) = enclosing_circle(parts);
+    let mut kept = Vec::new();
+    for prefix in geo::shard_prefixes_for_radius(&center, radius)? {
+        let cell = geo::cell_bounds(&prefix)?;
+        if parts.iter().any(|p| p.intersects(&cell)) {
+            kept.push(prefix);
+        }
+    }
+    Ok(kept)
 }
 
 /// Whether the edge a-b crosses the ray going east from p. The half-open
@@ -463,8 +657,8 @@ mod tests {
                 "cross",
             ),
             (
-                vec![loc(10.0, 179.0), loc(10.0, -179.0), loc(11.0, -179.0)],
-                "antimeridian",
+                vec![loc(80.0, 0.0), loc(80.0, 120.0), loc(80.0, -120.0)],
+                "pole",
             ),
             (
                 vec![loc(86.0, 0.0), loc(86.0, 1.0), loc(85.0, 1.0)],
@@ -499,10 +693,11 @@ mod tests {
     #[test]
     fn the_enclosing_circle_contains_every_edge() {
         let p = Polygon::new(vec![loc(50.0, 0.0), loc(50.0, 4.0), loc(52.0, 2.0)]).unwrap();
-        let (center, radius) = p.enclosing_circle();
-        let n = p.points.len();
+        let (center, radius) = enclosing_circle(std::slice::from_ref(&p));
+        let points = &p.rings[0].points;
+        let n = points.len();
         for i in 0..n {
-            let (a, b) = (p.points[i], p.points[(i + 1) % n]);
+            let (a, b) = (points[i], points[(i + 1) % n]);
             for s in 0..=1000 {
                 let t = s as f64 / 1000.0;
                 let q = loc(latitude_of(a.y + (b.y - a.y) * t), a.x + (b.x - a.x) * t);
@@ -557,5 +752,93 @@ mod tests {
         let t = Polygon::new(vec![loc(0.0, 0.0), loc(0.0, 1.0), loc(1.0, 0.0)]).unwrap();
         assert!(!t.intersects(&cell(0.8, 0.9, 0.8, 0.9)));
         assert!(t.intersects(&cell(0.4, 0.45, 0.4, 0.45)));
+    }
+
+    /// Around Taveuni, Fiji, which longitude 180 runs through: 179.8 to -179.7.
+    fn across_180() -> Polygon {
+        Polygon::parse("-17.1,179.8;-17.1,-179.7;-16.6,-179.7;-16.6,179.8").unwrap()
+    }
+
+    #[test]
+    fn a_polygon_may_cross_the_antimeridian() {
+        let p = across_180();
+        assert!(!p.is_plain());
+        for lon in [179.81, 179.99, 180.0, -180.0, -179.99, -179.71] {
+            assert!(p.contains(&loc(-16.8, lon)), "{lon}");
+        }
+        for lon in [179.79, -179.69, 0.0, 90.0] {
+            assert!(!p.contains(&loc(-16.8, lon)), "{lon}");
+        }
+        let (center, radius) = enclosing_circle(std::slice::from_ref(&p));
+        assert!((center.lon - -179.95).abs() < 1e-9, "{center:?}");
+        assert!(radius < 50_000.0, "{radius}");
+        // The cells of both sides, each corner's among them.
+        let prefixes = shard_prefixes(std::slice::from_ref(&p)).unwrap();
+        for v in p.vertices() {
+            let cell = geo::shard_prefix_of(&geo::encode_location(v).unwrap());
+            assert!(prefixes.contains(&cell), "{cell}: {prefixes:?}");
+        }
+        assert!(prefixes.len() < 12, "{prefixes:?}");
+
+        // Drawn starting on the other side, it is the same area.
+        let q = Polygon::parse("-16.6,-179.7;-16.6,179.8;-17.1,179.8;-17.1,-179.7").unwrap();
+        assert_eq!(shard_prefixes(&[q]).unwrap(), prefixes);
+        // One that only touches the line does not cross it.
+        let east = Polygon::parse("0,180;0,-179;1,-179").unwrap();
+        assert_eq!(east.rings.len(), 1);
+        assert!(east.contains(&loc(0.2, -179.5)));
+    }
+
+    #[test]
+    fn several_polygons_are_one_area() {
+        // Two islands with sea between them, the second across 180.
+        let west = "-17.9,178.2;-17.9,178.6;-17.6,178.6;-17.6,178.2";
+        let area = Polygons::parse(&format!(
+            "{west}|-17.1,179.8;-17.1,-179.7;-16.6,-179.7;-16.6,179.8"
+        ))
+        .unwrap();
+        assert!(contains(&area, &loc(-17.7, 178.4)));
+        assert!(contains(&area, &loc(-16.8, -179.9)));
+        assert!(!contains(&area, &loc(-17.3, 179.3)));
+        let (center, radius) = enclosing_circle(&area);
+        assert!(
+            radius < 150_000.0 && center.lon > 179.0,
+            "{center:?} {radius}"
+        );
+        for part in area.iter() {
+            let own = shard_prefixes(std::slice::from_ref(part)).unwrap();
+            let all = shard_prefixes(&area).unwrap();
+            assert!(own.iter().all(|cell| all.contains(cell)));
+        }
+
+        // Where two overlap counts as inside, not as a hole.
+        let overlap = Polygons::parse("0,0;0,2;2,2;2,0|1,1;1,3;3,3;3,1").unwrap();
+        assert!(contains(&overlap, &loc(1.5, 1.5)));
+
+        let json = serde_json::to_value(&area).unwrap();
+        assert_eq!(json[0][0], serde_json::json!([-17.9, 178.2]));
+        assert_eq!(serde_json::from_value::<Polygons>(json).unwrap(), area);
+    }
+
+    #[test]
+    fn bad_areas_are_refused() {
+        let small = "0,0;0,0.1;0.1,0.1";
+        let refused = |text: &str| Polygons::parse(text).unwrap_err().to_string();
+        assert!(refused("").contains("at least 3"));
+        assert!(refused(&format!("{small}|")).contains("at least 3"));
+        assert!(refused(&vec![small; MAX_PARTS + 1].join("|")).contains("parts"));
+        assert!(refused(&format!("{small}|0,20;0,20.1;0.1,20.1")).contains("too large"));
+        assert!(refused(&format!("{small}|0,180;0,179.9;0.1,179.9")).contains("too large"));
+        assert!(serde_json::from_str::<Polygons>("[]").is_err());
+        // Six rings of 90 corners are too many together.
+        let ring: Vec<String> = (0..90)
+            .map(|i| {
+                let a = i as f64 / 90.0 * std::f64::consts::TAU;
+                format!("{},{}", a.sin() * 0.1, a.cos() * 0.1)
+            })
+            .collect();
+        let ring = ring.join(";");
+        assert!(Polygons::parse(&[&ring[..]; 5].join("|")).is_ok());
+        assert!(refused(&[&ring[..]; 6].join("|")).contains("together"));
     }
 }

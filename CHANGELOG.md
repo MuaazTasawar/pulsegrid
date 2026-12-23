@@ -4,6 +4,12 @@ What changed, grouped by milestone. There are no numbered releases: `main` is al
 
 ## Unreleased
 
+- **Phase 64, areas of several shapes and across longitude 180:**
+  - `POST /alerts` takes `polygons`, up to 20 polygons with 500 corners together, for one alert that covers, say, several islands. Devices inside any of them get it. The whole area must fit within 500 km of its centre.
+  - A polygon may cross longitude 180: an edge takes the shorter way round. It was refused before.
+  - Such alerts are delivered and stored with `polygons` instead of `polygon`, which workers and coordinators of the version before treat as the circle around the area. Migration 0011 adds one column. See [ADR 0019](docs/adr/0019-areas-of-several-shapes-and-longitude-180.md).
+  - The dashboard has **Add another shape**, and draws shapes, shards and devices across longitude 180 in one piece. `GET /dashboard/devices?polygon=` takes several polygons with `|` between them.
+
 - **Phase 63, alerts in several languages:**
   - `POST /alerts` takes `translations`, a title and message by language tag, and `language` for the main text. A device that connects with `&lang=ur` gets only the text that suits it, live and by replay: its language, a variant of it, or the main text. A device that does not say gets all of them. See [ADR 0018](docs/adr/0018-alerts-in-several-languages.md).
   - `PATCH` replaces the translations or removes them with `{}`. A new title or message for an alert with translations is refused unless new translations come with it, so no device keeps the old wording.

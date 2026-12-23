@@ -84,9 +84,13 @@ An alert can cover a polygon instead of a circle (see [`POST /alerts`](api.md#po
 
 **Edges are straight on a Web Mercator map**, not in latitude and longitude. All of the geometry works on longitude and Mercator y, where such edges are straight. That is what the dashboard's map, and most web maps, draw, so the shape an operator draws is the area that gets the alert. With edges straight in latitude, a 500 km diagonal edge would sit several kilometres away from the drawn line.
 
-**Limits:** 3 to 100 corners, no crossing edges, no holes, latitudes within ±85° (Web Mercator ends at about 85.05°), and no crossing of the antimeridian. A shape that needs more can be sent as several alerts.
+**Several polygons** make one area: a device or a cell is in it when it is in any of them. The circle of step 1 is then drawn around all of them.
 
-**Older workers.** A worker from before polygons ignores the `polygon` field and delivers to the whole circle. During a rolling upgrade, a polygon alert can therefore reach a few devices outside its polygon until every worker is upgraded. It never misses one inside.
+**Across longitude 180**, an edge takes the shorter way round. Such a polygon is kept as two copies, 360° apart, one for the points on each side of the line, and every test runs on both. A property test checks that an area on the line holds exactly the points it would hold at longitude 0.
+
+**Limits:** 3 to 100 corners per polygon, 20 polygons and 500 corners per area, no crossing edges, no holes, latitudes within ±85° (Web Mercator ends at about 85.05°), not around a pole, and the whole area within 500 km of its centre. Anything beyond that can be sent as several alerts.
+
+**Older workers.** A worker from before polygons ignores the `polygon` field, and one from before several polygons ignores `polygons`; it delivers to the whole circle. During a rolling upgrade, a polygon alert can therefore reach a few devices outside its polygon until every worker is upgraded. It never misses one inside.
 
 ## Complexity
 

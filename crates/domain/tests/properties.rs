@@ -14,8 +14,9 @@ use domain::geo::{
     bounding_boxes, cell_bounds, distance_meters, encode_location, haversine_distance_meters,
     shard_prefix_of, shard_prefixes_for_radius, SHARD_PREFIX_LENGTH,
 };
+use domain::polygon;
 use domain::protocol::{control_subject, device_id_from_control_subject};
-use domain::{Alert, AlertSeverity, AppError, ClientMessage, Location, ServerMessage};
+use domain::{Alert, AlertSeverity, AppError, ClientMessage, Location, Polygon, ServerMessage};
 use proptest::prelude::*;
 use uuid::Uuid;
 
@@ -54,6 +55,26 @@ fn radius() -> impl Strategy<Value = f64> {
         1_000.0f64..20_000.0,
         20_000.0f64..200_000.0
     ]
+}
+
+/// Corner directions and distances of a star-shaped polygon: 3 to 12 corners
+/// in order around its middle, so its edges never cross.
+fn star() -> impl Strategy<Value = Vec<f64>> {
+    prop::collection::vec(0.05f64..1.5, 3..12)
+}
+
+/// That star around a point, in degrees; longitudes wrap at 180.
+fn star_at(lat: f64, lon: f64, reaches: &[f64]) -> Polygon {
+    let corners = reaches.iter().enumerate().map(|(i, reach)| {
+        let turn = i as f64 / reaches.len() as f64 * std::f64::consts::TAU;
+        moved(lat + reach * turn.sin(), lon + reach * turn.cos(), 0.0)
+    });
+    Polygon::new(corners.collect()).expect("a star is a valid polygon")
+}
+
+/// A point moved east, its longitude wrapped into [-180, 180).
+fn moved(lat: f64, lon: f64, east: f64) -> Location {
+    Location::new(lat, (lon + east + 180.0).rem_euclid(360.0) - 180.0).unwrap()
 }
 
 fn prefix_of(point: &Location) -> String {
@@ -403,6 +424,46 @@ proptest! {
             if before != gone {
                 prop_assert_eq!(before, after, "{} moved without need", shard);
             }
+        }
+    }
+}
+
+proptest! {
+    /// Longitude 180 is not special: an area across it holds the same
+    /// points as the same area moved to longitude 0.
+    #[test]
+    fn a_polygon_across_the_antimeridian_is_like_any_other(
+        lat in -70.0f64..70.0,
+        lon in -2.0f64..2.0,
+        reaches in star(),
+        (up, right) in (-2.0f64..2.0, -2.0f64..2.0),
+    ) {
+        let there = star_at(lat, lon + 180.0, &reaches);
+        let here = star_at(lat, lon, &reaches);
+        let point = moved(lat + up, lon + right, 0.0);
+        prop_assert_eq!(
+            there.contains(&moved(lat + up, lon + right, 180.0)),
+            here.contains(&point)
+        );
+    }
+
+    /// Whichever part of an area a device is in, and on whichever side of
+    /// the antimeridian, its shard gets the alert and the circle around the
+    /// area holds it, which is what workers of earlier versions go by.
+    #[test]
+    fn a_device_in_any_part_of_an_area_is_reached(
+        lat in -60.0f64..60.0,
+        lon in 178.0f64..182.0,
+        (first, second) in (star(), star()),
+        (up, right) in (-1.5f64..1.5, -1.5f64..1.5),
+        (dy, dx) in (-1.0f64..1.0, -1.0f64..1.0),
+    ) {
+        let parts = [star_at(lat, lon, &first), star_at(lat + dy, lon + dx, &second)];
+        let device = moved(lat + up, lon + right, 0.0);
+        if polygon::contains(&parts, &device) {
+            let (center, radius) = polygon::enclosing_circle(&parts);
+            prop_assert!(distance_meters(&center, &device) <= radius);
+            prop_assert!(polygon::shard_prefixes(&parts).unwrap().contains(&prefix_of(&device)));
         }
     }
 }

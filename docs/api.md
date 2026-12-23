@@ -121,7 +121,7 @@ Deregisters the authenticated device. `204` on success; `401` without a valid to
 
 ## `POST /alerts`
 
-Dispatches an alert to every shard its area reaches: a circle, or a polygon. **Requires** the operator key. **Rate limit:** default 2 req/s, burst 5, per client IP.
+Dispatches an alert to every shard its area reaches: a circle, or one or more polygons. **Requires** the operator key. **Rate limit:** default 2 req/s, burst 5, per client IP.
 
 ```jsonc
 // Request
@@ -143,6 +143,15 @@ Dispatches an alert to every shard its area reaches: a circle, or a polygon. **R
 {
   "polygon": [[24.80, 66.85], [24.80, 67.10], [24.95, 66.85]],  // [lat, lon] corners
   "severity": "warning", "title": "Flooding", "message": "Move to higher ground"
+}
+
+// Or several shapes in one alert; the first one crosses longitude 180:
+{
+  "polygons": [
+    [[-17.1, 179.8], [-17.1, -179.7], [-16.6, -179.7], [-16.6, 179.8]],
+    [[-17.0, 178.8], [-17.0, 179.2], [-16.6, 179.2]]
+  ],
+  "severity": "critical", "title": "Tsunami", "message": "Go to high ground"
 }
 
 // Response 200 (all shards published) or 207 (some failed), abridged
@@ -179,7 +188,9 @@ An alert without `expires_in_seconds` applies until it is cancelled.
 
 Every coordinator looks for due alerts once a second, so the alert goes out within about a second of its time, and only one coordinator sends it. It then carries `send_at` as its `created_at`, which is what devices see, and an expiry counts from that time. If some shards cannot be reached (NATS is down, say), the coordinator tries those again every 5 seconds until they are reached, or the alert is cancelled or expires. Until it is due, the alert can be changed (`PATCH`, which can also move `send_at`) or cancelled; neither reaches any device, since none has it. Its status is `scheduled` until a coordinator takes it to send it, and `active` from then on. `GET /alerts/{id}` lists its shards once it has been published to them. See [ADR 0017](adr/0017-scheduled-alerts.md).
 
-**Polygons.** Give either `polygon` or all of `lat`, `lon` and `radius_meters`; both, or neither, is `400`. A polygon has 3 to 100 corners as `[lat, lon]` pairs (repeating the first at the end is allowed), between latitudes -85 and 85. Its edges may not cross, it may not cross the antimeridian, and it must fit within 500 km of its centre. Edges are straight lines on a Web Mercator map, like the dashboard's, so the devices that get the alert are exactly those inside the shape drawn there. The stored and delivered alert keeps `center` and `radius_meters`, which then describe a circle around the polygon, and adds `polygon`. `devices_in_radius` counts the devices inside the polygon. See [routing](routing.md#polygons).
+**Polygons.** Give one of `polygon`, `polygons`, or all of `lat`, `lon` and `radius_meters`; more than one, or none, is `400`. A polygon has 3 to 100 corners as `[lat, lon]` pairs (repeating the first at the end is allowed), between latitudes -85 and 85. Its edges may not cross, and it must fit within 500 km of its centre. An edge takes the shorter way round, so one from longitude 179 to -179 crosses longitude 180; a polygon may not go around a pole. Edges are straight lines on a Web Mercator map, like the dashboard's, so the devices that get the alert are exactly those inside the shape drawn there. The stored and delivered alert keeps `center` and `radius_meters`, which then describe a circle around the polygon, and adds `polygon`. `devices_in_radius` counts the devices inside the polygon. See [routing](routing.md#polygons).
+
+**Several shapes.** `polygons` is a list of 1 to 20 such polygons, with at most 500 corners together. The alert reaches the devices inside any of them; they may touch or overlap. The whole area must fit within 500 km of its centre. The stored and delivered alert has `polygons` instead of `polygon` when there are several shapes or one that crosses longitude 180, and `polygon` otherwise, whichever of the two it was sent with. See [ADR 0019](adr/0019-areas-of-several-shapes-and-longitude-180.md).
 
 **Languages.** `translations` gives the title and message in other languages, by language tag (BCP 47: `ur`, `pt-BR`), with the same limits on length. Tags are stored in lower case. A tag that is not valid, the same one twice, or one equal to `language` is `400`. A device that names its language when it [connects](#get-connectdevice_idticketticket-websocket-worker) gets only the text that suits it: the tag it asked for, then shorter forms of it (`ur-pk`, then `ur`), then another variant of the same language, and otherwise the main `title` and `message`. PulseGrid does not translate anything itself. See [ADR 0018](adr/0018-alerts-in-several-languages.md).
 
@@ -276,7 +287,7 @@ A key is `pgek_` and 43 random characters. Only its SHA-256 hash is stored, so t
 |---|---|---|
 | `GET /dashboard`, `/dashboard/app.js`, `/dashboard/app.css` | none | Static, embedded in the binary; the page carries a strict Content-Security-Policy |
 | `GET /dashboard/stream` | operator (viewer) | Server-Sent Events. One `delivery` event per shard per alert; a client that falls behind gets a `lagged` event with the number of events it missed |
-| `GET /dashboard/devices?lat=&lon=&radius_meters=` or `?polygon=lat,lon;lat,lon;...` | operator (viewer) | Registered devices inside the circle or polygon, **at most 500** (the `limit` parameter can only lower that) |
+| `GET /dashboard/devices?lat=&lon=&radius_meters=` or `?polygon=lat,lon;lat,lon;...` | operator (viewer) | Registered devices inside the circle or polygon (put <code>&#124;</code> between several polygons), **at most 500** (the `limit` parameter can only lower that) |
 | `GET /dashboard/whoami` | operator (viewer) | `{"operator":"dan","role":"dispatcher","expires_at":"2027-04-01T00:00:00Z"}` (`expires_at` is `null` for a key that never expires). The page shows it and turns off sending for a viewer. |
 
 ```jsonc
@@ -311,7 +322,7 @@ After the upgrade the worker first sends any replayed alerts as binary frames, t
 
 | Direction | Frame | Content |
 |---|---|---|
-| server → device | binary | One alert as UTF-8 JSON (`id`, `center`, `radius_meters`, `severity`, `title`, `message`, `created_at`, and, if they apply, `language`, `translations`, `polygon`, `expires_at`, `revision`, `updated_at`) |
+| server → device | binary | One alert as UTF-8 JSON (`id`, `center`, `radius_meters`, `severity`, `title`, `message`, `created_at`, and, if they apply, `language`, `translations`, `polygon` or `polygons`, `expires_at`, `revision`, `updated_at`) |
 | server → device | text | `{"type":"replay_complete","replayed":N}`, `{"type":"shard_changed","shard_prefix":"…","ws_url":"…"}`, `{"type":"shard_moved","shard_prefix":"…"}`, `{"type":"revoked"}`, `{"type":"alert_cancelled","alert_id":"…","cancelled_at":"…","reason":"…"}` (`reason` may be left out) |
 | device → server | text | `{"type":"ack","alert_id":"…","created_at":"…"}`: echo the alert's `id` and the time of what you received: `updated_at` if the alert has one, otherwise `created_at`, or a cancellation's `cancelled_at`. The worker stores it as the replay cursor |
 | both | ping / pong / close | The worker pings every 25 s, closes a connection silent for 90 s, and answers a client's close handshake |

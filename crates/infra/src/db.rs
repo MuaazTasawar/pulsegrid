@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use domain::device::Location;
 use domain::{
-    geo, Alert, AlertId, AlertSeverity, AppError, Device, DeviceId, Polygon, Translations,
+    geo, polygon, Alert, AlertId, AlertSeverity, AppError, Device, DeviceId, Polygon, Polygons,
+    Translations,
 };
 use serde::Serialize;
 use sqlx::postgres::PgPoolOptions;
@@ -165,7 +166,7 @@ macro_rules! in_circle_sql {
     };
 }
 
-/// SQL predicate "device lies inside the polygon": the polygon's bounds
+/// SQL predicate "device lies inside one of the polygons": their bounds
 /// first, then the ray-casting test of `Polygon::contains`, on the same
 /// numbers. Edges are straight on a Web Mercator map, so the device's
 /// latitude is turned into Mercator y; clamping it changes nothing, as a
@@ -173,18 +174,21 @@ macro_rules! in_circle_sql {
 /// CASE keeps Postgres from dividing by an edge that does not cross.
 ///
 /// Placeholders: $2 min lat, $3 max lat, $4 min lon, $5 max lon, then the
-/// edges as arrays: $6 start y, $7 start lon, $8 end y, $9 end lon.
+/// edges as arrays: $6 start y, $7 start lon, $8 end y, $9 end lon, and $10
+/// the ring each belongs to. The device is inside a ring when a ray from it
+/// crosses the ring's edges an odd number of times.
 macro_rules! in_polygon_sql {
     () => {
         "(lat BETWEEN $2 AND $3 AND lon BETWEEN $4 AND $5 \
-          AND (SELECT count(*) \
-               FROM unnest($6::float8[], $7::float8[], $8::float8[], $9::float8[]) \
-                    AS e(y1, x1, y2, x2), \
+          AND EXISTS (SELECT 1 \
+               FROM unnest($6::float8[], $7::float8[], $8::float8[], $9::float8[], $10::int4[]) \
+                    AS e(y1, x1, y2, x2, ring), \
                LATERAL (SELECT ln(tan(pi() / 4 \
                         + radians(LEAST(GREATEST(lat, -89.0), 89.0)) / 2)) AS py) m \
                WHERE CASE WHEN (e.y1 > m.py) <> (e.y2 > m.py) \
                      THEN lon < (e.x2 - e.x1) * (m.py - e.y1) / (e.y2 - e.y1) + e.x1 \
-                     ELSE false END) % 2 = 1)"
+                     ELSE false END \
+               GROUP BY e.ring HAVING count(*) % 2 = 1))"
     };
 }
 
@@ -392,15 +396,15 @@ impl DeviceRepository {
         })
     }
 
-    /// Counts the devices of one shard, and how many of them lie inside a
-    /// polygon. The polygon counterpart of `count_in_shard_and_radius`.
-    pub async fn count_in_shard_and_polygon(
+    /// Counts the devices of one shard, and how many of them lie inside
+    /// any of the polygons. The polygon counterpart of `count_in_shard_and_radius`.
+    pub async fn count_in_shard_and_polygons(
         &self,
         shard_prefix: &str,
-        polygon: &Polygon,
+        polygons: &[Polygon],
     ) -> Result<ShardCounts, AppError> {
-        let b = polygon.bounds();
-        let [y1, x1, y2, x2] = polygon.edges();
+        let b = polygon::bounds(polygons);
+        let ([y1, x1, y2, x2], rings) = polygon::edges(polygons);
         let (in_shard, in_radius): (i64, i64) = sqlx::query_as(concat!(
             "SELECT COUNT(*), COUNT(*) FILTER (WHERE ",
             in_polygon_sql!(),
@@ -415,6 +419,7 @@ impl DeviceRepository {
         .bind(x1)
         .bind(y2)
         .bind(x2)
+        .bind(rings)
         .fetch_one(&self.pool)
         .await
         .map_err(db_err)?;
@@ -424,21 +429,21 @@ impl DeviceRepository {
         })
     }
 
-    /// Devices inside a polygon, restricted to the given shard prefixes.
+    /// Devices inside any of the polygons, restricted to the given shard prefixes.
     /// The polygon counterpart of `list_in_circle`.
-    pub async fn list_in_polygon(
+    pub async fn list_in_polygons(
         &self,
         shard_prefixes: &[String],
-        polygon: &Polygon,
+        polygons: &[Polygon],
         limit: i64,
     ) -> Result<Vec<DeviceSummary>, AppError> {
-        let b = polygon.bounds();
-        let [y1, x1, y2, x2] = polygon.edges();
+        let b = polygon::bounds(polygons);
+        let ([y1, x1, y2, x2], rings) = polygon::edges(polygons);
         sqlx::query_as::<_, DeviceSummary>(concat!(
             "SELECT id, lat, lon, shard_prefix FROM devices \
              WHERE shard_prefix = ANY($1) AND ",
             in_polygon_sql!(),
-            " ORDER BY id LIMIT $10"
+            " ORDER BY id LIMIT $11"
         ))
         .bind(shard_prefixes)
         .bind(b.min_lat)
@@ -449,6 +454,7 @@ impl DeviceRepository {
         .bind(x1)
         .bind(y2)
         .bind(x2)
+        .bind(rings)
         .bind(limit)
         .fetch_all(&self.pool)
         .await
@@ -662,7 +668,7 @@ pub struct DueAlert {
 }
 
 const ALERT_COLUMNS: &str =
-    "id, center_lat, center_lon, radius_meters, polygon, severity, title, message, \
+    "id, center_lat, center_lon, radius_meters, polygon, polygons, severity, title, message, \
      created_at, expires_at, revision, updated_at, cancelled_at, cancel_reason, send_at, sent_at, \
      language, translations";
 
@@ -692,8 +698,8 @@ impl AlertRepository {
             r#"
             INSERT INTO alerts (id, center_lat, center_lon, radius_meters, severity, title, message,
                                 created_at, expires_at, polygon, send_at, retry_at, pending_shards,
-                                language, translations)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, $12, $13, $14)
+                                language, translations, polygons)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, $12, $13, $14, $15)
             "#,
         )
         .bind(alert.id.0)
@@ -710,6 +716,7 @@ impl AlertRepository {
         .bind(scheduled)
         .bind(&alert.language)
         .bind(translations_column(&alert.translations))
+        .bind(alert.polygons.as_ref().map(sqlx::types::Json))
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
@@ -1084,6 +1091,7 @@ struct AlertRow {
     center_lon: f64,
     radius_meters: f64,
     polygon: Option<sqlx::types::Json<Polygon>>,
+    polygons: Option<sqlx::types::Json<Polygons>>,
     severity: String,
     title: String,
     message: String,
@@ -1115,6 +1123,7 @@ impl AlertRow {
             center: Location::new(self.center_lat, self.center_lon)?,
             radius_meters: self.radius_meters,
             polygon: self.polygon.map(|p| p.0),
+            polygons: self.polygons.map(|p| p.0),
             severity,
             title: self.title,
             message: self.message,

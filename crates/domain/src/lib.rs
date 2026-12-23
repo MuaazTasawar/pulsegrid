@@ -16,5 +16,5 @@ pub use auth::{
 pub use device::{Device, DeviceId, Location};
 pub use errors::AppError;
 pub use language::{Translation, Translations};
-pub use polygon::Polygon;
+pub use polygon::{Polygon, Polygons};
 pub use protocol::{AlertEvent, ClientMessage, DeliveryKind, DeliveryTelemetry, ServerMessage};

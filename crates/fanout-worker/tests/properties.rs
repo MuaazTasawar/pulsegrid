@@ -101,6 +101,7 @@ proptest! {
                 center: if *near { device } else { far },
                 radius_meters: 5_000.0,
                 polygon: None,
+                polygons: None,
                 language: None,
                 translations: Default::default(),
                 severity: AlertSeverity::Info,

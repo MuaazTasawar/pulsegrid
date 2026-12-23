@@ -32,6 +32,7 @@ const els = {
   corners: $('corners'),
   undoCorner: $('undo-corner'),
   clearCorners: $('clear-corners'),
+  addShape: $('add-shape'),
   center: $('center'),
   radius: $('radius'),
   radiusLabel: $('radius-label'),
@@ -79,13 +80,16 @@ function redrawSelection() {
   const radius = Number(els.radius.value);
   selection.setLatLng(center);
   selection.setRadius(radius);
-  els.center.textContent = center.lat.toFixed(5) + ', ' + center.lng.toFixed(5);
+  const at = center.wrap();
+  els.center.textContent = at.lat.toFixed(5) + ', ' + at.lng.toFixed(5);
   els.radiusLabel.textContent = formatRadius(radius);
 }
 
 // A polygon's edges are straight on this map, and the server delivers to
-// exactly what is drawn here (see docs/routing.md).
-let corners = [];
+// exactly what is drawn here (see docs/routing.md). An area may have several
+// shapes; clicks add corners to the last. Longitudes are kept as clicked, past
+// 180 when the map was moved there, so a shape across that line is drawn whole.
+let shapes = [[]];
 const outline = L.polygon([], {
   color: '#c33',
   weight: 2,
@@ -96,13 +100,15 @@ const outline = L.polygon([], {
 // is a shape to draw.
 const cornerDots = L.layerGroup();
 const MAX_CORNERS = 100;
+const MAX_ALL_CORNERS = 500;
+const MAX_SHAPES = 20;
 
 function isPolygon() { return els.shape.value === 'polygon'; }
 
 function redrawOutline() {
-  outline.setLatLngs(corners);
+  outline.setLatLngs(shapes.map((corners) => [corners]));
   cornerDots.clearLayers();
-  for (const corner of corners) {
+  for (const corner of shapes.flat()) {
     L.circleMarker(corner, {
       radius: 4,
       color: '#c33',
@@ -112,9 +118,10 @@ function redrawOutline() {
       interactive: false,
     }).addTo(cornerDots);
   }
-  els.corners.textContent = corners.length === 0
-    ? 'No corners yet.'
-    : corners.length + (corners.length === 1 ? ' corner.' : ' corners.');
+  const count = shapes.at(-1).length;
+  els.corners.textContent = (shapes.length > 1 ? 'Shape ' + shapes.length + ': ' : '') +
+    (count === 0 ? 'no corners yet.' : count + (count === 1 ? ' corner.' : ' corners.'));
+  els.addShape.disabled = count < 3 || shapes.length >= MAX_SHAPES;
 }
 
 function redrawShape() {
@@ -128,39 +135,59 @@ function redrawShape() {
 
 map.on('click', (event) => {
   if (isPolygon()) {
-    if (corners.length < MAX_CORNERS) corners.push(event.latlng.wrap());
+    const corners = shapes.at(-1);
+    if (corners.length < MAX_CORNERS && shapes.flat().length < MAX_ALL_CORNERS) {
+      corners.push(event.latlng);
+    }
     redrawOutline();
     return;
   }
-  center = event.latlng.wrap();
+  center = event.latlng;
   redrawSelection();
 });
 els.radius.addEventListener('input', redrawSelection);
 els.shape.addEventListener('change', redrawShape);
-els.undoCorner.addEventListener('click', () => { corners.pop(); redrawOutline(); });
-els.clearCorners.addEventListener('click', () => { corners = []; redrawOutline(); });
+els.undoCorner.addEventListener('click', () => {
+  // With no corner left in the last shape, go back to the one before.
+  if (shapes.at(-1).length === 0 && shapes.length > 1) shapes.pop();
+  else shapes.at(-1).pop();
+  redrawOutline();
+});
+els.addShape.addEventListener('click', () => { shapes.push([]); redrawOutline(); });
+els.clearCorners.addEventListener('click', () => { shapes = [[]]; redrawOutline(); });
 redrawSelection();
 redrawOutline();
 redrawShape();
 
-// The area as the API takes it: a circle's centre and radius, or a polygon.
+const NO_AREA = 'Click at least 3 corners for each shape on the map first.';
+
+// The area as the API takes it: a circle's centre and radius, or polygons.
 // Also a centre and radius to draw the ripple from.
 function selectedArea() {
   if (!isPolygon()) {
     const wrapped = center.wrap();
     return {
       fields: { lat: wrapped.lat, lon: wrapped.lng, radius_meters: Number(els.radius.value) },
-      center: wrapped,
+      center,
       radius: Number(els.radius.value),
     };
   }
-  if (corners.length < 3) return null;
-  const middle = L.latLngBounds(corners).getCenter();
+  // A shape started but still without corners does not count.
+  const drawn = shapes.filter((corners) => corners.length > 0);
+  if (drawn.length === 0 || drawn.some((corners) => corners.length < 3)) return null;
+  const middle = L.latLngBounds(drawn.flat()).getCenter();
   return {
-    fields: { polygon: corners.map((c) => [c.lat, c.lng]) },
+    fields: {
+      polygons: drawn.map((corners) => corners.map((c) => [c.lat, c.wrap().lng])),
+    },
     center: middle,
-    radius: Math.max(...corners.map((c) => map.distance(middle, c))),
+    radius: Math.max(...drawn.flat().map((c) => map.distance(middle, c))),
   };
+}
+
+// The longitude, moved by whole turns to the copy of the world on screen.
+function nearView(lon) {
+  return lon + 360 * Math.round((map.getCenter().lng - lon) / 360);
 }
 
 // ------------------------------------------------------------ shard cells
@@ -191,6 +218,8 @@ function flashShard(t) {
   if (!rect) {
     const bounds = geohashBounds(t.shard_prefix);
     if (!bounds) return;
+    const shift = nearView(bounds[0][1]) - bounds[0][1];
+    for (const corner of bounds) corner[1] += shift;
     rect = L.rectangle(bounds, { color: '#3a6ea5', weight: 1, fillOpacity: 0.04 }).addTo(map);
     shardRects.set(t.shard_prefix, rect);
   }
@@ -428,7 +457,7 @@ async function sendAlert() {
   if (!haveCredentials()) { els.result.textContent = 'Sign in or enter the operator key first.'; return; }
 
   const area = selectedArea();
-  if (!area) { els.result.textContent = 'Click at least 3 corners on the map first.'; return; }
+  if (!area) { els.result.textContent = NO_AREA; return; }
   const body = {
     ...area.fields,
     severity: els.severity.value,
@@ -516,9 +545,9 @@ async function showDevices() {
   if (!haveCredentials()) { els.devicesNote.textContent = 'Sign in or enter the operator key first.'; return; }
 
   const area = selectedArea();
-  if (!area) { els.devicesNote.textContent = 'Click at least 3 corners on the map first.'; return; }
-  const query = new URLSearchParams(area.fields.polygon
-    ? { polygon: area.fields.polygon.map((c) => c[0] + ',' + c[1]).join(';') }
+  if (!area) { els.devicesNote.textContent = NO_AREA; return; }
+  const query = new URLSearchParams(area.fields.polygons
+    ? { polygon: area.fields.polygons.map((p) => p.map((c) => c.join(',')).join(';')).join('|') }
     : {
       lat: String(area.fields.lat),
       lon: String(area.fields.lon),
@@ -537,7 +566,7 @@ async function showDevices() {
     const data = await response.json();
     deviceLayer.clearLayers();
     for (const device of data.devices) {
-      L.circleMarker([device.lat, device.lon], {
+      L.circleMarker([device.lat, nearView(device.lon)], {
         radius: 3, color: '#1f6feb', weight: 1, fillOpacity: 0.8, interactive: false,
       }).addTo(deviceLayer);
     }

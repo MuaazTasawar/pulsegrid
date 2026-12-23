@@ -5,7 +5,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::Stack;
+use common::{spawn_pool_worker, Stack};
 use reqwest::Method;
 use serde_json::{json, Value};
 
@@ -92,6 +92,102 @@ async fn a_polygon_alert_reaches_the_devices_inside_it_and_only_those() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_alert_covers_several_islands_across_longitude_180() {
+    let stack = Stack::start().await;
+    // Fiji: a box around Taveuni, which longitude 180 runs through, and one
+    // west of it, with open sea between them.
+    let area = json!([
+        [
+            [-17.1, 179.8],
+            [-17.1, -179.7],
+            [-16.6, -179.7],
+            [-16.6, 179.8]
+        ],
+        [
+            [-17.0, 178.8],
+            [-17.0, 179.2],
+            [-16.6, 179.2],
+            [-16.6, 178.8]
+        ],
+    ]);
+    let spots = [
+        ((-16.9, 179.9), true),
+        ((-16.9, -179.9), true),
+        ((-16.8, 179.0), true),
+        ((-16.8, 179.5), false),
+        ((-16.8, -179.6), false),
+    ];
+    let mut shards: Vec<String> = spots
+        .iter()
+        .map(|((lat, lon), _)| {
+            let location = domain::Location::new(*lat, *lon).unwrap();
+            domain::geo::shard_prefix_of(&domain::geo::encode_location(&location).unwrap())
+        })
+        .collect();
+    shards.sort();
+    shards.dedup();
+    let _worker = spawn_pool_worker(&stack, "fiji", &shards.join(",")).await;
+
+    let mut sockets = Vec::new();
+    for ((lat, lon), inside) in spots {
+        let device = stack.register(lat, lon).await;
+        let mut socket = stack.connect(&device).await;
+        socket.finish_replay().await;
+        sockets.push((socket, lon, inside));
+    }
+
+    let (status, sent) = stack
+        .operator_send(
+            Method::POST,
+            "/alerts",
+            Some(json!({
+                "polygons": area, "severity": "critical",
+                "title": "Tsunami", "message": "Go to high ground",
+            })),
+        )
+        .await;
+    assert_eq!(status, 200, "{sent}");
+    assert_eq!(sent["devices_in_radius"], 3, "{sent}");
+    let path = format!("/alerts/{}", sent["alert_id"].as_str().expect("alert_id"));
+
+    // An update is made from what Postgres holds, so it shows that the whole
+    // area was stored.
+    let change = json!({ "severity": "info" });
+    let (status, body) = stack
+        .operator_send(Method::PATCH, &path, Some(change))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    for (socket, lon, inside) in &mut sockets {
+        if *inside {
+            for severity in ["critical", "info"] {
+                let alert = socket.next_alert(Duration::from_secs(10)).await;
+                let alert = alert.unwrap_or_else(|| panic!("nothing at longitude {lon}"));
+                assert_eq!(alert["severity"], severity);
+                assert_eq!(alert["polygons"], area);
+                assert!(alert.get("polygon").is_none());
+            }
+        } else if let Some(other) = socket.next_frame(Duration::from_secs(1)).await {
+            panic!("the device at longitude {lon} received {other:?}");
+        }
+    }
+
+    let text = "-17.1,179.8;-17.1,-179.7;-16.6,-179.7;-16.6,179.8|-17,178.8;-17,179.2;-16.6,179.2;-16.6,178.8";
+    let listed: Value = stack
+        .operator_get(&format!("/dashboard/devices?polygon={text}"))
+        .send()
+        .await
+        .expect("devices request")
+        .json()
+        .await
+        .expect("devices json");
+    assert_eq!(
+        listed["devices"].as_array().map(Vec::len),
+        Some(3),
+        "{listed}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_dashboard_lists_the_devices_inside_a_polygon() {
     let stack = Stack::start().await;
     let inside = stack.register(INSIDE.0, INSIDE.1).await;
@@ -133,7 +229,7 @@ async fn bad_polygons_are_refused_and_nothing_is_stored() {
     for bad in [
         json!([[0, 0], [1, 1]]),
         json!([[0, 0], [2, 2], [2, 0], [0, 1]]),
-        json!([[10, 179], [10, -179], [11, -179]]),
+        json!([[80, 0], [80, 120], [80, -120]]),
         json!([[0, 0], [0, 10], [10, 10]]),
         json!("24.8,66.8;24.8,67;24.9,66.8"),
     ] {

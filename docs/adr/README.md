@@ -24,6 +24,7 @@ Each record explains one decision that shapes the system: the problem, what was 
 | [0016](0016-polygon-alert-areas.md) | Polygon alert areas, straight on the map, routed through a circle around them | Accepted |
 | [0017](0017-scheduled-alerts.md) | Scheduled alerts kept in Postgres and claimed by any coordinator with `SKIP LOCKED` | Accepted |
 | [0018](0018-alerts-in-several-languages.md) | Alerts carry their translations; the worker sends each device the text in its language | Accepted |
+| [0019](0019-areas-of-several-shapes-and-longitude-180.md) | An area can be several polygons and cross longitude 180 | Accepted; extends 0016 |
 
 To add one, copy the shape of an existing record (Context, Decision, Consequences, Alternatives), give it the next number, and add it to this table.
 

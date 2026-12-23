@@ -40,6 +40,7 @@ erDiagram
         double center_lon
         double radius_meters "for a polygon, a circle around it"
         jsonb polygon "[lat, lon] corners; empty for a circle"
+        jsonb polygons "several of them, or one across longitude 180"
         varchar severity "info / warning / critical"
         text title
         text message

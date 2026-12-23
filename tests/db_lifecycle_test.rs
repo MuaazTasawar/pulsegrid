@@ -13,7 +13,7 @@ use std::collections::HashSet;
 
 use chrono::{Duration, Utc};
 use domain::device::Location;
-use domain::{geo, Alert, AlertSeverity, AppError, Device, DeviceId};
+use domain::{geo, polygon, Alert, AlertSeverity, AppError, Device, DeviceId, Polygons};
 use infra::db::{AlertRepository, DeviceRepository, ShardCounts};
 use sqlx::PgPool;
 use testcontainers::runners::AsyncRunner;
@@ -196,6 +196,51 @@ async fn circle_queries_work_across_the_antimeridian() {
         .await
         .unwrap();
     assert_eq!(counts.in_radius, 1);
+}
+
+#[tokio::test]
+async fn polygon_queries_agree_with_the_workers_test() {
+    let db = test_db().await;
+    let repo = DeviceRepository::new(db.pool.clone());
+    // An L, a square across longitude 180 and one overlapping it.
+    let area = Polygons::parse(
+        "0,178.5;0,179.5;0.3,179.5;0.3,178.8;1,178.8;1,178.5\
+         |0.5,179.7;0.5,-179.7;1,-179.7;1,179.7\
+         |0.8,-179.9;0.8,-179.4;1.3,-179.4;1.3,-179.9",
+    )
+    .unwrap();
+
+    // A grid over the whole of it, off the edges.
+    let mut inside = HashSet::new();
+    let mut shards = HashSet::new();
+    for i in 0..18 {
+        for j in 0..18 {
+            let lon = 178.31 + f64::from(j) * 0.14;
+            let device = device_at(
+                -0.13 + f64::from(i) * 0.09,
+                if lon > 180.0 { lon - 360.0 } else { lon },
+            );
+            repo.insert(&device).await.unwrap();
+            shards.insert(device.shard_prefix.clone());
+            if polygon::contains(&area, &device.location) {
+                inside.insert(device.id.0);
+            }
+        }
+    }
+    assert!((50..200).contains(&inside.len()), "{}", inside.len());
+
+    let listed = repo
+        .list_in_polygons(&polygon::shard_prefixes(&area).unwrap(), &area, 1000)
+        .await
+        .unwrap();
+    assert_eq!(listed.iter().map(|d| d.id).collect::<HashSet<_>>(), inside);
+
+    let mut counted = 0;
+    for shard in &shards {
+        let counts = repo.count_in_shard_and_polygons(shard, &area).await;
+        counted += counts.unwrap().in_radius;
+    }
+    assert_eq!(counted, inside.len() as i64);
 }
 
 #[tokio::test]

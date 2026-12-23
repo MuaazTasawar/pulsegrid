@@ -336,13 +336,13 @@ impl AlertDispatchService {
     async fn count_and_record(&self, alert: &Alert, published: Vec<String>) -> Vec<ShardDispatch> {
         stream::iter(published)
             .map(|prefix| async move {
-                let counted = match &alert.polygon {
-                    Some(polygon) => self.devices.count_in_shard_and_polygon(&prefix, polygon).await,
-                    None => {
+                let counted = match alert.polygons() {
+                    [] => {
                         self.devices
                             .count_in_shard_and_radius(&prefix, &alert.center, alert.radius_meters)
                             .await
                     }
+                    parts => self.devices.count_in_shard_and_polygons(&prefix, parts).await,
                 };
                 let counts = match counted {
                     Ok(counts) => counts,

@@ -6,7 +6,7 @@ use crate::device::Location;
 use crate::errors::AppError;
 use crate::geo;
 use crate::language::{self, Translations};
-use crate::polygon::Polygon;
+use crate::polygon::{self, Polygon, Polygons};
 use crate::protocol;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -83,8 +83,8 @@ fn is_first_revision(revision: &u32) -> bool {
     *revision == 1
 }
 
-/// A dispatchable alert: an area and a payload. The area is a circle, or a
-/// polygon together with a circle that contains it. This is the
+/// A dispatchable alert: an area and a payload. The area is a circle, or
+/// polygons together with a circle that contains them. This is the
 /// domain-level shape -- api-coordinator turns this into one NATS
 /// publish per shard prefix returned by `target_shard_prefixes`.
 ///
@@ -101,6 +101,12 @@ pub struct Alert {
     /// before polygons delivers to that whole circle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub polygon: Option<Polygon>,
+    /// Instead of `polygon`: an area of several, or one that crosses the
+    /// antimeridian. A separate field, because a worker of the version before
+    /// could not read these in `polygon` and would lose the alert; this field
+    /// it ignores, and delivers to the circle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub polygons: Option<Polygons>,
     pub severity: AlertSeverity,
     pub title: String,
     pub message: String,
@@ -143,7 +149,7 @@ impl Alert {
         message: String,
     ) -> Result<Self, AppError> {
         crate::geo::check_radius(radius_meters)?;
-        Self::build(center, radius_meters, None, severity, title, message)
+        Self::build(center, radius_meters, severity, title, message)
     }
 
     /// An alert covering a polygon.
@@ -153,21 +159,29 @@ impl Alert {
         title: String,
         message: String,
     ) -> Result<Self, AppError> {
-        let (center, radius_meters) = polygon.enclosing_circle();
-        Self::build(
-            center,
-            radius_meters,
-            Some(polygon),
-            severity,
-            title,
-            message,
-        )
+        Self::with_polygons(polygon.into(), severity, title, message)
+    }
+
+    /// An alert covering one or more polygons.
+    pub fn with_polygons(
+        area: Polygons,
+        severity: AlertSeverity,
+        title: String,
+        message: String,
+    ) -> Result<Self, AppError> {
+        let (center, radius_meters) = polygon::enclosing_circle(&area);
+        let mut alert = Self::build(center, radius_meters, severity, title, message)?;
+        if area.len() == 1 && area[0].is_plain() {
+            alert.polygon = area.into_parts().pop();
+        } else {
+            alert.polygons = Some(area);
+        }
+        Ok(alert)
     }
 
     fn build(
         center: Location,
         radius_meters: f64,
-        polygon: Option<Polygon>,
         severity: AlertSeverity,
         title: String,
         message: String,
@@ -179,7 +193,8 @@ impl Alert {
             id: AlertId::new(),
             center,
             radius_meters,
-            polygon,
+            polygon: None,
+            polygons: None,
             severity,
             title,
             message,
@@ -259,22 +274,30 @@ impl Alert {
     }
 
     /// Resolves this alert to the concrete set of shard prefixes it needs
-    /// to be published to: the cells its circle reaches, or for a polygon,
-    /// the cells the polygon reaches.
+    /// to be published to: the cells its circle reaches, or for polygons,
+    /// the cells they reach.
     pub fn target_shard_prefixes(&self) -> Result<Vec<String>, AppError> {
-        match &self.polygon {
-            Some(polygon) => polygon.shard_prefixes(),
-            None => geo::shard_prefixes_for_radius(&self.center, self.radius_meters),
+        match self.polygons() {
+            [] => geo::shard_prefixes_for_radius(&self.center, self.radius_meters),
+            parts => polygon::shard_prefixes(parts),
         }
     }
 
-    /// Whether a point lies inside the alert's area: its polygon, or else
+    /// The polygons the alert covers; none if it covers its circle.
+    pub fn polygons(&self) -> &[Polygon] {
+        match &self.polygons {
+            Some(polygons) => polygons,
+            None => self.polygon.as_slice(),
+        }
+    }
+
+    /// Whether a point lies inside the alert's area: its polygons, or else
     /// its circle (great-circle distance <= radius). The fanout worker uses
     /// this to deliver to the area itself instead of the whole shard cell.
     pub fn contains(&self, point: &Location) -> bool {
-        match &self.polygon {
-            Some(polygon) => polygon.contains(point),
-            None => geo::distance_meters(&self.center, point) <= self.radius_meters,
+        match self.polygons() {
+            [] => geo::distance_meters(&self.center, point) <= self.radius_meters,
+            parts => polygon::contains(parts, point),
         }
     }
 
@@ -358,7 +381,13 @@ mod tests {
         assert_eq!(v["radius_meters"], 5000.0);
         assert_eq!(Alert::nats_subject_for_prefix("tkrt"), "alerts.geo.tkrt");
         // Nothing new in the JSON of an alert that uses nothing new.
-        for field in ["expires_at", "revision", "updated_at", "polygon"] {
+        for field in [
+            "expires_at",
+            "revision",
+            "updated_at",
+            "polygon",
+            "polygons",
+        ] {
             assert!(v.get(field).is_none(), "{field}");
         }
         assert_eq!(serde_json::from_value::<Alert>(v).unwrap(), alert);
@@ -516,6 +545,23 @@ mod tests {
             let cell = geo::shard_prefix_of(&geo::encode_location(v).unwrap());
             assert!(prefixes.contains(&cell), "{cell}");
         }
+    }
+
+    #[test]
+    fn what_earlier_workers_cannot_read_goes_in_a_field_of_its_own() {
+        let sent = |text: &str| {
+            let area = Polygons::parse(text).unwrap();
+            let alert =
+                Alert::with_polygons(area, AlertSeverity::Info, "t".into(), "m".into()).unwrap();
+            let v = serde_json::to_value(&alert).unwrap();
+            assert_eq!(serde_json::from_value::<Alert>(v.clone()).unwrap(), alert);
+            (v.get("polygon").is_some(), v.get("polygons").is_some())
+        };
+        assert_eq!(sent("0,0;0,1;1,1"), (true, false));
+        assert_eq!(sent("0,0;0,1;1,1|2,2;2,3;3,3"), (false, true));
+        assert_eq!(sent("0,179;0,-179;1,-179"), (false, true));
+        // Not across the line, but the version before took it to be.
+        assert_eq!(sent("0,180;0,-179;1,-179"), (false, true));
     }
 
     #[test]

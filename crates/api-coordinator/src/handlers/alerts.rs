@@ -5,7 +5,7 @@ use axum::Json;
 use chrono::{DateTime, SubsecRound, Utc};
 use domain::alert::{check_send_at, expiry_after};
 use domain::language::check_translations;
-use domain::{Alert, AlertId, AlertSeverity, Location, Polygon, Translations};
+use domain::{Alert, AlertId, AlertSeverity, Location, Polygon, Polygons, Translations};
 use infra::db::{AlertChanges, AlertRecord};
 use serde::Deserialize;
 use uuid::Uuid;
@@ -18,8 +18,8 @@ use crate::services::audit_service::AuditAction;
 use crate::AppState;
 use domain::AppError;
 
-/// The area is either a circle (`lat`, `lon`, `radius_meters`) or a
-/// `polygon`, a list of `[lat, lon]` corners; never both.
+/// The area is a circle (`lat`, `lon`, `radius_meters`), a `polygon`, which
+/// is a list of `[lat, lon]` corners, or `polygons`, a list of those.
 #[derive(Debug, Deserialize, Validate)]
 pub struct DispatchAlertRequest {
     #[validate(range(min = -90.0, max = 90.0))]
@@ -30,6 +30,7 @@ pub struct DispatchAlertRequest {
     pub radius_meters: Option<f64>,
     /// Checked while the request is read: see `domain::polygon`.
     pub polygon: Option<Polygon>,
+    pub polygons: Option<Polygons>,
     /// `"info"`, `"warning"` or `"critical"`.
     pub severity: AlertSeverity,
     #[validate(length(min = 1, max = 200))]
@@ -57,9 +58,17 @@ impl DispatchAlertRequest {
     }
 
     fn into_plain_alert(self) -> Result<Alert, AppError> {
-        match (self.polygon, self.lat, self.lon, self.radius_meters) {
-            (Some(polygon), None, None, None) => {
-                Alert::with_polygon(polygon, self.severity, self.title, self.message)
+        let polygons = match (self.polygon, self.polygons) {
+            (Some(_), Some(_)) => {
+                return Err(AppError::Validation(
+                    "give either polygon or polygons, not both".into(),
+                ))
+            }
+            (one, several) => one.map(Polygons::from).or(several),
+        };
+        match (polygons, self.lat, self.lon, self.radius_meters) {
+            (Some(polygons), None, None, None) => {
+                Alert::with_polygons(polygons, self.severity, self.title, self.message)
             }
             (None, Some(lat), Some(lon), Some(radius)) => Alert::new(
                 Location::new(lat, lon)?,
@@ -69,10 +78,10 @@ impl DispatchAlertRequest {
                 self.message,
             ),
             (Some(_), ..) => Err(AppError::Validation(
-                "give either polygon or lat, lon and radius_meters, not both".into(),
+                "give either a polygon or lat, lon and radius_meters, not both".into(),
             )),
             _ => Err(AppError::Validation(
-                "give the area: lat, lon and radius_meters, or polygon".into(),
+                "give the area: lat, lon and radius_meters, or polygon, or polygons".into(),
             )),
         }
     }
@@ -334,7 +343,12 @@ mod tests {
         let square = r#""polygon":[[24.81,66.95],[24.81,67.05],[24.91,67.05],[24.91,66.95]]"#;
         let polygon = area(square).unwrap();
         assert_eq!(polygon.polygon.unwrap().vertices().len(), 4);
+        let two = r#""polygons":[[[0,0],[0,1],[1,1]],[[2,2],[2,3],[3,3]]]"#;
+        assert_eq!(area(two).unwrap().polygons().len(), 2);
         for bad in [
+            format!("{square},{two}"),
+            format!(r#"{two},"lat":24.86,"lon":67.0,"radius_meters":1000"#),
+            r#""polygons":[]"#.to_string(),
             r#""lat":24.86,"lon":67.0"#.to_string(),
             r#""radius_meters":1000"#.to_string(),
             format!(r#"{square},"lat":24.86,"lon":67.0,"radius_meters":1000"#),

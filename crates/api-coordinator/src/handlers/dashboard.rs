@@ -9,7 +9,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
 use axum::Json;
 use domain::device::Location;
-use domain::{geo, AppError, Polygon};
+use domain::{geo, polygon, AppError, Polygons};
 use futures_util::{Stream, StreamExt};
 use infra::db::DeviceSummary;
 use serde::{Deserialize, Serialize};
@@ -109,7 +109,7 @@ pub fn clamp_device_limit(limit: Option<i64>) -> i64 {
 }
 
 /// A circle (`lat`, `lon`, `radius_meters`) or a `polygon` written as
-/// `lat,lon;lat,lon;...`.
+/// `lat,lon;lat,lon;...`, with `|` between several of them.
 #[derive(Debug, Deserialize, Validate)]
 pub struct DevicesQuery {
     #[validate(range(min = -90.0, max = 90.0))]
@@ -118,7 +118,7 @@ pub struct DevicesQuery {
     pub lon: Option<f64>,
     #[validate(range(min = 1.0, max = 500000.0))]
     pub radius_meters: Option<f64>,
-    #[validate(length(max = 6000))]
+    #[validate(length(max = 30000))]
     pub polygon: Option<String>,
     pub limit: Option<i64>,
 }
@@ -146,11 +146,11 @@ pub async fn devices(
     // Ask for one more than the limit to learn whether the list was cut.
     let mut found = match (&query.polygon, query.lat, query.lon, query.radius_meters) {
         (Some(text), None, None, None) => {
-            let polygon = Polygon::parse(text)?;
-            let shard_prefixes = polygon.shard_prefixes()?;
+            let polygons = Polygons::parse(text)?;
+            let shard_prefixes = polygon::shard_prefixes(&polygons)?;
             state
                 .device_repo
-                .list_in_polygon(&shard_prefixes, &polygon, limit + 1)
+                .list_in_polygons(&shard_prefixes, &polygons, limit + 1)
                 .await?
         }
         (None, Some(lat), Some(lon), Some(radius)) => {

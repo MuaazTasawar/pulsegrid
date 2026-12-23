@@ -2,7 +2,7 @@
 
 [← All decisions](README.md)
 
-**Status:** Accepted
+**Status:** Accepted; extended by [0019](0019-areas-of-several-shapes-and-longitude-180.md), which allows several polygons and crossing the antimeridian
 
 ## Context
 
