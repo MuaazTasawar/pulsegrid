@@ -132,7 +132,11 @@ Dispatches an alert to every shard its area reaches: a circle, or a polygon. **R
   "title": "Earthquake Warning",         // 1..200 chars
   "message": "Magnitude 5.2 detected nearby",  // 1..2000 chars
   "expires_in_seconds": 3600,            // optional, 1 .. 2592000 (30 days), counted from when it is sent
-  "send_at": "2026-12-24T09:00:00+05:00" // optional: send it then (RFC 3339), at most 30 days ahead
+  "send_at": "2026-12-24T09:00:00+05:00", // optional: send it then (RFC 3339), at most 30 days ahead
+  "language": "en",                      // optional: what title and message are in
+  "translations": {                      // optional, at most 20
+    "ur": { "title": "زلزلے کی وارننگ", "message": "قریب ہی 5.2 شدت کا زلزلہ" }
+  }
 }
 
 // Or, for a polygon, instead of lat, lon and radius_meters:
@@ -177,6 +181,8 @@ Every coordinator looks for due alerts once a second, so the alert goes out with
 
 **Polygons.** Give either `polygon` or all of `lat`, `lon` and `radius_meters`; both, or neither, is `400`. A polygon has 3 to 100 corners as `[lat, lon]` pairs (repeating the first at the end is allowed), between latitudes -85 and 85. Its edges may not cross, it may not cross the antimeridian, and it must fit within 500 km of its centre. Edges are straight lines on a Web Mercator map, like the dashboard's, so the devices that get the alert are exactly those inside the shape drawn there. The stored and delivered alert keeps `center` and `radius_meters`, which then describe a circle around the polygon, and adds `polygon`. `devices_in_radius` counts the devices inside the polygon. See [routing](routing.md#polygons).
 
+**Languages.** `translations` gives the title and message in other languages, by language tag (BCP 47: `ur`, `pt-BR`), with the same limits on length. Tags are stored in lower case. A tag that is not valid, the same one twice, or one equal to `language` is `400`. A device that names its language when it [connects](#get-connectdevice_idticketticket-websocket-worker) gets only the text that suits it: the tag it asked for, then shorter forms of it (`ur-pk`, then `ur`), then another variant of the same language, and otherwise the main `title` and `message`. PulseGrid does not translate anything itself. See [ADR 0018](adr/0018-alerts-in-several-languages.md).
+
 ## `PATCH /alerts/{id}`
 
 Changes an alert that still applies and sends the new revision to the devices inside its area. An alert that is still `scheduled` is changed in place instead: it stays at revision 1, nothing is published, and it is sent with the changes when it is due. **Requires** the operator key. **Rate limit:** as `POST /alerts`, but counted separately from it, together with cancelling.
@@ -186,19 +192,20 @@ Changes an alert that still applies and sends the new revision to the devices in
 { "severity": "warning", "title": "...", "message": "...", "expires_in_seconds": 600 }   // counted from now
 // For a scheduled alert, also "send_at"; its expires_in_seconds counts from the send time,
 // and moving send_at without one moves the expiry by as much.
+// "translations" replaces all translations; {} removes them.
 
 // Response 200 (all shards published) or 207 (some failed)
 { "alert_id": "29be0c7d-...", "status": "active", "revision": 2,
   "shards_targeted": 4, "shards_published": 4, "failed_shards": [] }
 ```
 
-The area cannot be changed, and an expiry cannot be removed, only moved. To warn another area, cancel the alert and send a new one.
+If the alert has translations, a new `title` or `message` needs `translations` too, or devices in other languages would keep the old wording. The area and `language` cannot be changed, and an expiry cannot be removed, only moved. To warn another area, cancel the alert and send a new one.
 
 | Status | When |
 |---|---|
 | `200` | Every shard was published |
 | `207` | The change is saved, but the shards in `failed_shards` were **not** told. Send the request again (it makes another revision) |
-| `400` | Nothing to change, or a value out of range |
+| `400` | Nothing to change, a value out of range, or new text without new translations for an alert that has some |
 | `404` | Unknown alert |
 | `409` | The alert was cancelled or has expired, or a `send_at` for an alert that was already sent |
 | `422` | An unknown field, such as `radius_meters` |
@@ -304,11 +311,13 @@ After the upgrade the worker first sends any replayed alerts as binary frames, t
 
 | Direction | Frame | Content |
 |---|---|---|
-| server → device | binary | One alert as UTF-8 JSON (`id`, `center`, `radius_meters`, `severity`, `title`, `message`, `created_at`, and, if they apply, `polygon`, `expires_at`, `revision`, `updated_at`) |
+| server → device | binary | One alert as UTF-8 JSON (`id`, `center`, `radius_meters`, `severity`, `title`, `message`, `created_at`, and, if they apply, `language`, `translations`, `polygon`, `expires_at`, `revision`, `updated_at`) |
 | server → device | text | `{"type":"replay_complete","replayed":N}`, `{"type":"shard_changed","shard_prefix":"…","ws_url":"…"}`, `{"type":"shard_moved","shard_prefix":"…"}`, `{"type":"revoked"}`, `{"type":"alert_cancelled","alert_id":"…","cancelled_at":"…","reason":"…"}` (`reason` may be left out) |
 | device → server | text | `{"type":"ack","alert_id":"…","created_at":"…"}`: echo the alert's `id` and the time of what you received: `updated_at` if the alert has one, otherwise `created_at`, or a cancellation's `cancelled_at`. The worker stores it as the replay cursor |
 | both | ping / pong / close | The worker pings every 25 s, closes a connection silent for 90 s, and answers a client's close handshake |
 | device → server | any | A message or frame over 16 KiB closes the connection; acknowledgements are about 100 bytes |
+
+**Language.** Add `&lang=<tag>` to the URL (`ur`, `pt-BR`; `pt_BR` works too) to get alerts in that language, live and replayed. The alert then has one title and message, and `language` says what they are in, if known. Without `lang`, or with one that is not a language tag, the alert comes with all its `translations`, and the device can choose. Give it on every connection: it is not remembered.
 
 **What a device must do with alerts:**
 

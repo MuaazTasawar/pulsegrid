@@ -4,6 +4,7 @@ pub mod auth;
 pub mod device;
 pub mod errors;
 pub mod geo;
+pub mod language;
 pub mod polygon;
 pub mod protocol;
 
@@ -14,5 +15,6 @@ pub use auth::{
 };
 pub use device::{Device, DeviceId, Location};
 pub use errors::AppError;
+pub use language::{Translation, Translations};
 pub use polygon::Polygon;
 pub use protocol::{AlertEvent, ClientMessage, DeliveryKind, DeliveryTelemetry, ServerMessage};

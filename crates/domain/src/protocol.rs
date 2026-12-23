@@ -79,6 +79,9 @@ pub enum ServerMessage {
 /// carry: an alert, or the news that one was cancelled. Cancellations go the
 /// same way as alerts so that they are stored, and a device that was away
 /// hears of them too.
+// Nearly every event is an alert, and they are handled one at a time: a box
+// would cost an allocation each and save nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum AlertEvent {
     /// A new alert, or a new revision of one.

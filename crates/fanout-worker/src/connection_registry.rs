@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -42,6 +43,8 @@ struct Connection {
     id: u64,
     shard: String,
     location: RwLock<Location>,
+    /// The language the device asked for when it connected (normalized).
+    language: Option<String>,
     sender: mpsc::Sender<Outbound>,
 }
 
@@ -83,11 +86,24 @@ impl ConnectionRegistry {
     /// Registers a connection. If the device already has one, the old one is
     /// told to close and replaced.
     pub fn register(&self, device_id: Uuid, shard_prefix: &str, location: Location) -> Registered {
+        self.register_with_language(device_id, shard_prefix, location, None)
+    }
+
+    /// `register`, for a device that wants alerts in `language` (a tag from
+    /// `domain::language::normalize_tag`).
+    pub fn register_with_language(
+        &self,
+        device_id: Uuid,
+        shard_prefix: &str,
+        location: Location,
+        language: Option<String>,
+    ) -> Registered {
         let (sender, receiver) = mpsc::channel(CONNECTION_CHANNEL_CAPACITY);
         let conn = Arc::new(Connection {
             id: self.inner.next_id.fetch_add(1, Ordering::Relaxed) + 1,
             shard: shard_prefix.to_string(),
             location: RwLock::new(location),
+            language,
             sender,
         });
         let conn_id = conn.id;
@@ -126,7 +142,9 @@ impl ConnectionRegistry {
     }
 
     /// Queues `payload` to every connection of `shard_prefix` whose device is
-    /// inside the alert circle. Uses `try_send` on purpose: this runs inside
+    /// inside the alert's area. If the alert has translations, a device that
+    /// asked for a language gets only the text that suits it; each text is
+    /// serialized once, however many devices get it. Uses `try_send` on purpose: this runs inside
     /// the shared NATS subscriber loop, so it must never wait for one slow
     /// connection -- a full queue means that one device misses this alert.
     pub fn broadcast_to_shard(
@@ -139,13 +157,29 @@ impl ConnectionRegistry {
         let Some(shard) = self.inner.by_shard.get(shard_prefix) else {
             return result;
         };
+        // By translation, never by what devices ask for: they could ask for
+        // any number of different languages.
+        let mut texts: HashMap<Option<&str>, Bytes> = HashMap::new();
         for entry in shard.iter() {
             let conn = entry.value();
             if !alert.contains(&conn.location()) {
                 result.filtered_out += 1;
                 continue;
             }
-            match conn.sender.try_send(Outbound::Alert(payload.clone())) {
+            let payload = match &conn.language {
+                Some(wanted) if !alert.translations.is_empty() => {
+                    let chosen = alert.translation_for(wanted);
+                    texts
+                        .entry(chosen)
+                        .or_insert_with(|| {
+                            serde_json::to_vec(&alert.in_translation(chosen))
+                                .map_or_else(|_| payload.clone(), Bytes::from)
+                        })
+                        .clone()
+                }
+                _ => payload.clone(),
+            };
+            match conn.sender.try_send(Outbound::Alert(payload)) {
                 Ok(()) => result.delivered += 1,
                 Err(TrySendError::Full(_)) | Err(TrySendError::Closed(_)) => result.dropped += 1,
             }
@@ -285,6 +319,47 @@ mod tests {
             out.push(m);
         }
         out
+    }
+
+    #[test]
+    fn each_device_gets_the_text_in_its_language() {
+        let reg = ConnectionRegistry::new();
+        let connect = |language: Option<&str>| {
+            reg.register_with_language(
+                Uuid::new_v4(),
+                "tkrt",
+                loc(KARACHI.0, KARACHI.1),
+                language.map(String::from),
+            )
+            .receiver
+        };
+        let (mut urdu, mut urdu_too) = (connect(Some("ur-pk")), connect(Some("ur")));
+        let (mut french, mut silent) = (connect(Some("fr")), connect(None));
+
+        let (plain, _) = alert(1_000.0);
+        let text = domain::Translation {
+            title: "سیلاب".into(),
+            message: "x".into(),
+        };
+        let alert = plain
+            .with_translations(Some("en"), [("ur".to_string(), text)].into())
+            .unwrap();
+        let payload = Bytes::from(serde_json::to_vec(&alert).unwrap());
+        assert_eq!(
+            reg.broadcast_to_shard("tkrt", &alert, &payload).delivered,
+            4
+        );
+
+        let received = |rx: &mut mpsc::Receiver<Outbound>| match rx.try_recv().unwrap() {
+            Outbound::Alert(bytes) => serde_json::from_slice::<Alert>(&bytes).unwrap(),
+            other => panic!("{other:?}"),
+        };
+        for rx in [&mut urdu, &mut urdu_too] {
+            assert_eq!(received(rx), alert.in_translation(Some("ur")));
+        }
+        assert_eq!(received(&mut french), alert.in_translation(None));
+        // A device that did not say gets them all, and can choose itself.
+        assert_eq!(received(&mut silent), alert);
     }
 
     #[test]

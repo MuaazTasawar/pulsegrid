@@ -5,6 +5,7 @@ use uuid::Uuid;
 use crate::device::Location;
 use crate::errors::AppError;
 use crate::geo;
+use crate::language::{self, Translations};
 use crate::polygon::Polygon;
 use crate::protocol;
 
@@ -103,6 +104,13 @@ pub struct Alert {
     pub severity: AlertSeverity,
     pub title: String,
     pub message: String,
+    /// What `title` and `message` are written in, if the operator said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// The same text in other languages. A device that named its language
+    /// is sent only the text that suits it (see `in_translation`).
+    #[serde(default, skip_serializing_if = "Translations::is_empty")]
+    pub translations: Translations,
     pub created_at: DateTime<Utc>,
     /// When the alert stops applying. None: it does not expire by itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -175,6 +183,8 @@ impl Alert {
             severity,
             title,
             message,
+            language: None,
+            translations: Translations::new(),
             // As precise as Postgres keeps it, so that an update, which is read
             // back from there, carries the same time as the alert did.
             created_at: Utc::now().trunc_subsecs(6),
@@ -182,6 +192,43 @@ impl Alert {
             revision: first_revision(),
             updated_at: None,
         })
+    }
+
+    /// The same alert with its text in more languages, all checked.
+    pub fn with_translations(
+        mut self,
+        language: Option<&str>,
+        translations: Translations,
+    ) -> Result<Self, AppError> {
+        self.language = language.map(language::check_tag).transpose()?;
+        self.translations = language::check_translations(translations)?;
+        if let Some(main) = &self.language {
+            if self.translations.contains_key(main) {
+                return Err(AppError::Validation(format!(
+                    "title and message are in '{main}' already; it cannot also be a translation"
+                )));
+            }
+        }
+        Ok(self)
+    }
+
+    /// The translation for a device that asked for `wanted` (a normalized
+    /// tag); None for the main text.
+    pub fn translation_for(&self, wanted: &str) -> Option<&str> {
+        language::choose(&self.translations, self.language.as_deref(), wanted)
+    }
+
+    /// This alert as one device gets it: only the text of `translation`
+    /// (from `translation_for`), with `language` saying what it is in.
+    pub fn in_translation(&self, translation: Option<&str>) -> Self {
+        let mut alert = self.clone();
+        let mut translations = std::mem::take(&mut alert.translations);
+        if let Some((tag, text)) = translation.and_then(|t| translations.remove_entry(t)) {
+            alert.title = text.title;
+            alert.message = text.message;
+            alert.language = Some(tag);
+        }
+        alert
     }
 
     /// The same alert, to be sent at `send_at`: that becomes its creation
@@ -240,6 +287,7 @@ impl Alert {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::language::Translation;
 
     fn karachi() -> Location {
         Location::new(24.8607, 67.0011).unwrap()
@@ -336,6 +384,45 @@ mod tests {
         assert!(!alert.is_expired(alert.created_at + Duration::seconds(59)));
         assert!(alert.is_expired(alert.created_at + Duration::seconds(60)));
         assert!(make().expiring_in(MAX_EXPIRY_SECS).is_ok());
+    }
+
+    #[test]
+    fn a_device_gets_one_text_and_an_untranslated_alert_looks_as_before() {
+        let plain = Alert::new(
+            karachi(),
+            100.0,
+            AlertSeverity::Info,
+            "t".into(),
+            "m".into(),
+        );
+        let plain = plain.unwrap();
+        let json = serde_json::to_value(&plain).unwrap();
+        assert!(json.get("language").is_none() && json.get("translations").is_none());
+
+        let urdu = Translation {
+            title: "سیلاب".into(),
+            message: "علاقہ خالی کریں".into(),
+        };
+        let given = Translations::from([("UR".to_string(), urdu.clone())]);
+        assert!(plain
+            .clone()
+            .with_translations(Some("ur"), given.clone())
+            .is_err());
+        let alert = plain.with_translations(Some("en-GB"), given).unwrap();
+        let back: Alert = serde_json::from_slice(&serde_json::to_vec(&alert).unwrap()).unwrap();
+        assert_eq!(back, alert);
+
+        let chosen = alert.translation_for("ur-pk");
+        let local = alert.in_translation(chosen);
+        assert_eq!((local.title, local.message), (urdu.title, urdu.message));
+        assert_eq!(local.language.as_deref(), Some("ur"));
+        assert!(local.translations.is_empty());
+
+        let main = alert.in_translation(alert.translation_for("fr"));
+        assert_eq!(main.title, "t");
+        assert_eq!(main.language.as_deref(), Some("en-gb"));
+        assert!(main.translations.is_empty());
+        assert_eq!(main.id, alert.id);
     }
 
     #[test]

@@ -187,10 +187,12 @@ impl AckBatcher {
 /// device, it was not cancelled or expired by `now`, and it was not created
 /// long after the connection was made (those arrive live). If more than
 /// `limit` remain, the newest `limit` are kept. Cancellations are always
-/// sent, and do not count towards the limit.
+/// sent, and do not count towards the limit. A device that asked for a
+/// `language` gets a translated alert in the text that suits it.
 pub fn plan_replay(
     events: Vec<AlertEvent>,
     location: &Location,
+    language: Option<&str>,
     connected_at: DateTime<Utc>,
     now: DateTime<Utc>,
     limit: usize,
@@ -225,6 +227,10 @@ pub fn plan_replay(
         match event {
             AlertEvent::Alert(alert) => {
                 if applies(&alert) {
+                    let alert = match language {
+                        Some(wanted) => alert.in_translation(alert.translation_for(wanted)),
+                        None => alert,
+                    };
                     if let Ok(json) = serde_json::to_vec(&alert) {
                         plan.push(Outbound::Alert(json.into()));
                         alerts += 1;
@@ -304,6 +310,7 @@ pub async fn run_replay(
     device_id: Uuid,
     shard_prefix: String,
     location: Location,
+    language: Option<String>,
     connected_at: DateTime<Utc>,
     sender: mpsc::Sender<Outbound>,
 ) {
@@ -326,6 +333,7 @@ pub async fn run_replay(
     let plan = plan_replay(
         stored,
         &location,
+        language.as_deref(),
         connected_at,
         Utc::now(),
         state.config.replay_max_alerts,
@@ -403,10 +411,34 @@ mod tests {
         plan_replay(
             alerts.into_iter().map(AlertEvent::Alert).collect(),
             &loc(24.8607, 67.0011),
+            None,
             connected_at,
             connected_at,
             limit,
         )
+    }
+
+    #[test]
+    fn a_replayed_alert_is_in_the_device_s_language() {
+        let now = Utc::now();
+        let text = domain::Translation {
+            title: "urdu".into(),
+            message: "m".into(),
+        };
+        let alert = alert_at(24.8607, 67.0011, now - ChronoDuration::seconds(9), "main")
+            .with_translations(Some("en"), [("ur".to_string(), text)].into())
+            .unwrap();
+        let replayed = |language: Option<&str>| {
+            let events = vec![AlertEvent::Alert(alert.clone())];
+            let plan = plan_replay(events, &loc(24.8607, 67.0011), language, now, now, 10);
+            match &plan[..] {
+                [Outbound::Alert(p)] => serde_json::from_slice::<Alert>(p).unwrap(),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(replayed(Some("ur-pk")), alert.in_translation(Some("ur")));
+        assert_eq!(replayed(Some("fr")), alert.in_translation(None));
+        assert_eq!(replayed(None), alert);
     }
 
     fn revise(alert: &Alert, revision: u32, title: &str) -> Alert {
@@ -467,7 +499,7 @@ mod tests {
             cancel(&seen_before),
             AlertEvent::Alert(b),
         ];
-        let plan = plan_replay(events, &loc(24.8607, 67.0011), now, now, 1);
+        let plan = plan_replay(events, &loc(24.8607, 67.0011), None, now, now, 1);
         // The limit is about alerts, not cancellations.
         assert_eq!(titles(&plan), ["cancelled", "cancelled", "b"]);
     }

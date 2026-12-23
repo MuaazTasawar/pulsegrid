@@ -60,6 +60,12 @@
       <label for="message">Message</label>
       <input id="message" type="text" maxlength="2000" placeholder="Sent from the dashboard">
 
+      <label for="language">Language of this text (optional)</label>
+      <input id="language" type="text" maxlength="35" placeholder="en" autocapitalize="off" spellcheck="false">
+
+      <div id="translations"></div>
+      <button id="add-translation" type="button" class="quiet">Add a translation</button>
+
       <label for="expires">Expires</label>
       <select id="expires">
         <option value="" selected>when it is cancelled</option>

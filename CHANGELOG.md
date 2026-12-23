@@ -4,6 +4,11 @@ What changed, grouped by milestone. There are no numbered releases: `main` is al
 
 ## Unreleased
 
+- **Phase 63, alerts in several languages:**
+  - `POST /alerts` takes `translations`, a title and message by language tag, and `language` for the main text. A device that connects with `&lang=ur` gets only the text that suits it, live and by replay: its language, a variant of it, or the main text. A device that does not say gets all of them. See [ADR 0018](docs/adr/0018-alerts-in-several-languages.md).
+  - `PATCH` replaces the translations or removes them with `{}`. A new title or message for an alert with translations is refused unless new translations come with it, so no device keeps the old wording.
+  - The dashboard has **Add a translation**. Migration 0010 adds two columns.
+
 - **Phase 62, scheduled alerts:**
   - `POST /alerts` takes `send_at`, at most 30 days ahead. The alert is stored and answered with `202` and `"status":"scheduled"`; every coordinator looks for due alerts once a second, and one of them sends it. Its send time becomes its `created_at`, and an expiry counts from it. Shards that cannot be reached are tried again every 5 seconds until the alert is sent, cancelled or expired.
   - Until it is due, `PATCH` changes it in place (still revision 1) and can move `send_at`; cancelling it means no device is ever told. Once sent, it changes like any other alert. `GET /alerts` shows `scheduled`, `send_at` and `sent_at`.

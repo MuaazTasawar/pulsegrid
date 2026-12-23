@@ -4,7 +4,9 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use domain::device::Location;
-use domain::{geo, Alert, AlertId, AlertSeverity, AppError, Device, DeviceId, Polygon};
+use domain::{
+    geo, Alert, AlertId, AlertSeverity, AppError, Device, DeviceId, Polygon, Translations,
+};
 use serde::Serialize;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
@@ -630,6 +632,25 @@ pub struct AlertChanges {
     pub expires_in_seconds: Option<i64>,
     /// A new send time; only for an alert that is still scheduled.
     pub send_at: Option<DateTime<Utc>>,
+    /// Replaces all translations; empty removes them. Checked by the caller.
+    pub translations: Option<Translations>,
+}
+
+impl AlertChanges {
+    /// New text without new translations: refused for an alert that has
+    /// some, or devices in other languages would keep the old wording.
+    fn outdates_translations(&self) -> bool {
+        (self.title.is_some() || self.message.is_some()) && self.translations.is_none()
+    }
+
+    fn translations_column(&self) -> Option<sqlx::types::Json<&Translations>> {
+        translations_column(self.translations.as_ref()?)
+    }
+}
+
+/// NULL rather than an empty object.
+fn translations_column(translations: &Translations) -> Option<sqlx::types::Json<&Translations>> {
+    (!translations.is_empty()).then_some(sqlx::types::Json(translations))
 }
 
 /// A scheduled alert a coordinator has taken to send, with the shards it
@@ -642,7 +663,8 @@ pub struct DueAlert {
 
 const ALERT_COLUMNS: &str =
     "id, center_lat, center_lon, radius_meters, polygon, severity, title, message, \
-     created_at, expires_at, revision, updated_at, cancelled_at, cancel_reason, send_at, sent_at";
+     created_at, expires_at, revision, updated_at, cancelled_at, cancel_reason, send_at, sent_at, \
+     language, translations";
 
 #[derive(Clone)]
 pub struct AlertRepository {
@@ -669,8 +691,9 @@ impl AlertRepository {
         sqlx::query(
             r#"
             INSERT INTO alerts (id, center_lat, center_lon, radius_meters, severity, title, message,
-                                created_at, expires_at, polygon, send_at, retry_at, pending_shards)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, $12)
+                                created_at, expires_at, polygon, send_at, retry_at, pending_shards,
+                                language, translations)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, $12, $13, $14)
             "#,
         )
         .bind(alert.id.0)
@@ -685,6 +708,8 @@ impl AlertRepository {
         .bind(alert.polygon.as_ref().map(sqlx::types::Json))
         .bind(send_at)
         .bind(scheduled)
+        .bind(&alert.language)
+        .bind(translations_column(&alert.translations))
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
@@ -706,6 +731,7 @@ impl AlertRepository {
         }
         if changes.send_at.is_some() {
             let record = self.get_alert(id).await?;
+            check_translations_kept_up(&record, changes)?;
             return Err(AppError::Conflict(format!(
                 "alert {} {} and its send time can no longer be changed",
                 id.0,
@@ -729,10 +755,12 @@ impl AlertRepository {
                 title = COALESCE($3, title),
                 message = COALESCE($4, message),
                 expires_at = COALESCE($5, expires_at),
+                translations = CASE WHEN $7 THEN $8 ELSE translations END,
                 revision = revision + 1,
                 updated_at = GREATEST($6, COALESCE(updated_at, created_at) + INTERVAL '1 microsecond')
             WHERE id = $1 AND cancelled_at IS NULL AND (expires_at IS NULL OR expires_at > $6)
               AND (send_at IS NULL OR sent_at IS NOT NULL)
+              AND NOT ($9 AND translations IS NOT NULL)
             RETURNING {ALERT_COLUMNS}
             "#
         )))
@@ -742,13 +770,18 @@ impl AlertRepository {
         .bind(&changes.message)
         .bind(expires_at)
         .bind(now)
+        .bind(changes.translations.is_some())
+        .bind(changes.translations_column())
+        .bind(changes.outdates_translations())
         .fetch_optional(&self.pool)
         .await
         .map_err(db_err)?;
         match updated {
             Some(row) => row.record(now),
             None => {
-                let why = match self.get_alert(id).await?.status {
+                let record = self.get_alert(id).await?;
+                check_translations_kept_up(&record, changes)?;
+                let why = match record.status {
                     AlertStatus::Cancelled => "was cancelled",
                     _ => "has expired",
                 };
@@ -784,8 +817,10 @@ impl AlertRepository {
                 END,
                 created_at = COALESCE($6, created_at),
                 send_at = COALESCE($6, send_at),
-                retry_at = COALESCE($6, retry_at)
+                retry_at = COALESCE($6, retry_at),
+                translations = CASE WHEN $7 THEN $8 ELSE translations END
             WHERE id = $1 AND send_at IS NOT NULL AND sent_at IS NULL AND cancelled_at IS NULL
+              AND NOT ($9 AND translations IS NOT NULL)
             RETURNING {ALERT_COLUMNS}
             "#
         )))
@@ -795,6 +830,9 @@ impl AlertRepository {
         .bind(&changes.message)
         .bind(changes.expires_in_seconds)
         .bind(changes.send_at)
+        .bind(changes.translations.is_some())
+        .bind(changes.translations_column())
+        .bind(changes.outdates_translations())
         .fetch_optional(&self.pool)
         .await
         .map_err(db_err)?;
@@ -1023,6 +1061,22 @@ impl AlertRepository {
     }
 }
 
+/// Explains a change that was refused because it left translations behind.
+/// Nothing to say about an alert that can no longer be changed at all.
+fn check_translations_kept_up(
+    record: &AlertRecord,
+    changes: &AlertChanges,
+) -> Result<(), AppError> {
+    let open = matches!(record.status, AlertStatus::Active | AlertStatus::Scheduled);
+    if open && changes.outdates_translations() && !record.alert.translations.is_empty() {
+        return Err(AppError::Validation(
+            "this alert has translations: give new ones with the new text, or {} to remove them"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(sqlx::FromRow)]
 struct AlertRow {
     id: Uuid,
@@ -1041,6 +1095,8 @@ struct AlertRow {
     cancel_reason: Option<String>,
     send_at: Option<DateTime<Utc>>,
     sent_at: Option<DateTime<Utc>>,
+    language: Option<String>,
+    translations: Option<sqlx::types::Json<Translations>>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -1062,6 +1118,8 @@ impl AlertRow {
             severity,
             title: self.title,
             message: self.message,
+            language: self.language,
+            translations: self.translations.map(|t| t.0).unwrap_or_default(),
             created_at: self.created_at,
             expires_at: self.expires_at,
             revision: self.revision.max(1) as u32,

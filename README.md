@@ -59,7 +59,7 @@ and one **test crate**:
 
 | Crate | Role |
 |---|---|
-| `integration-tests` (`tests/`) | 84 integration and end-to-end tests that start real Postgres, Redis and NATS with `testcontainers`, and, for the end-to-end ones, run the real coordinator and worker in-process. |
+| `integration-tests` (`tests/`) | 86 integration and end-to-end tests that start real Postgres, Redis and NATS with `testcontainers`, and, for the end-to-end ones, run the real coordinator and worker in-process. |
 
 ---
 
@@ -258,7 +258,7 @@ curl -i -H "X-API-Key: <operator key>" http://localhost:8081/admin/presence/<dev
 
 ### The live dashboard
 
-Open `http://localhost:8090/dashboard`, paste an operator key and press **Connect**, or, when [sign-in](docs/security.md) is set up, press **Sign in** and use your organisation's account. The status line should read "connected, waiting for deliveries". Click the map and set a radius, or choose **polygon** as the area and click its corners, then press **Send alert**: each shard cell reports back. To see green cells, keep some devices connected, for example with `cargo run --release -p loadgen -- --devices 50 --alerts 100 --interval-ms 1000` (start the coordinator with `RATE_LIMIT_DISABLED=true` first, or it throttles the load generator, which holds its devices only while it runs). To send it later, choose **at a set time** under **Send** and pick the time. Recent alerts are listed with their status, and an active or scheduled one can be cancelled there. "Show devices in area" draws the registered devices inside the circle or polygon.
+Open `http://localhost:8090/dashboard`, paste an operator key and press **Connect**, or, when [sign-in](docs/security.md) is set up, press **Sign in** and use your organisation's account. The status line should read "connected, waiting for deliveries". Click the map and set a radius, or choose **polygon** as the area and click its corners, then press **Send alert**: each shard cell reports back. To see green cells, keep some devices connected, for example with `cargo run --release -p loadgen -- --devices 50 --alerts 100 --interval-ms 1000` (start the coordinator with `RATE_LIMIT_DISABLED=true` first, or it throttles the load generator, which holds its devices only while it runs). To give the text in more languages, press **Add a translation**. To send it later, choose **at a set time** under **Send** and pick the time. Recent alerts are listed with their status, and an active or scheduled one can be cancelled there. "Show devices in area" draws the registered devices inside the circle or polygon.
 
 ### Run everything in Docker
 
@@ -370,6 +370,7 @@ These are listed so no one mistakes the system for something it isn't.
 - [x] Controlled device registration with enrolment keys that expire, run out and can be revoked with their devices
 - [x] Failures under load: a worker, Redis and NATS killed every night with thousands of devices connected, and the recovery measured
 - [x] Polygon alert areas, drawn on the dashboard and delivered to exactly the shape drawn
+- [x] Alerts in several languages, each device getting the text in its own
 - [x] Scheduled alerts, sent once at their time by whichever coordinator is up, and changed or called off until then
 
 **Next**

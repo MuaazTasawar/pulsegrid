@@ -4,7 +4,8 @@ use axum::response::IntoResponse;
 use axum::Json;
 use chrono::{DateTime, SubsecRound, Utc};
 use domain::alert::{check_send_at, expiry_after};
-use domain::{Alert, AlertId, AlertSeverity, Location, Polygon};
+use domain::language::check_translations;
+use domain::{Alert, AlertId, AlertSeverity, Location, Polygon, Translations};
 use infra::db::{AlertChanges, AlertRecord};
 use serde::Deserialize;
 use uuid::Uuid;
@@ -40,10 +41,22 @@ pub struct DispatchAlertRequest {
     pub expires_in_seconds: Option<i64>,
     /// When to send it (RFC 3339), at most 30 days ahead. Left out: now.
     pub send_at: Option<DateTime<Utc>>,
+    /// What `title` and `message` are written in, as a BCP 47 tag.
+    pub language: Option<String>,
+    /// The text in other languages, by tag.
+    #[serde(default)]
+    pub translations: Translations,
 }
 
 impl DispatchAlertRequest {
-    fn into_alert(self) -> Result<Alert, AppError> {
+    fn into_alert(mut self) -> Result<Alert, AppError> {
+        let language = self.language.take();
+        let translations = std::mem::take(&mut self.translations);
+        self.into_plain_alert()?
+            .with_translations(language.as_deref(), translations)
+    }
+
+    fn into_plain_alert(self) -> Result<Alert, AppError> {
         match (self.polygon, self.lat, self.lon, self.radius_meters) {
             (Some(polygon), None, None, None) => {
                 Alert::with_polygon(polygon, self.severity, self.title, self.message)
@@ -144,6 +157,9 @@ pub struct UpdateAlertRequest {
     pub expires_in_seconds: Option<i64>,
     /// A new send time, only while the alert is still scheduled.
     pub send_at: Option<DateTime<Utc>>,
+    /// Replaces all translations; `{}` removes them. Needed with a new title
+    /// or message if the alert has any.
+    pub translations: Option<Translations>,
 }
 
 impl UpdateAlertRequest {
@@ -166,15 +182,18 @@ impl UpdateAlertRequest {
             message: self.message,
             expires_in_seconds: self.expires_in_seconds,
             send_at: self.send_at.map(|at| at.trunc_subsecs(6)),
+            translations: self.translations.map(check_translations).transpose()?,
         };
         if changes.severity.is_none()
             && changes.title.is_none()
             && changes.message.is_none()
             && changes.expires_in_seconds.is_none()
             && changes.send_at.is_none()
+            && changes.translations.is_none()
         {
             return Err(AppError::Validation(
-                "nothing to change: give severity, title, message, expires_in_seconds or send_at"
+                "nothing to change: give severity, title, message, translations, \
+                 expires_in_seconds or send_at"
                     .into(),
             ));
         }
@@ -326,6 +345,27 @@ mod tests {
         ] {
             assert!(area(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn translations_are_read_and_checked() {
+        let circle = r#""lat":24.86,"lon":67.0,"radius_meters":1000"#;
+        let with = |more: &str| area(&format!("{circle},{more}"));
+        let alert = with(r#""language":"en","translations":{"ur-PK":{"title":"a","message":"b"}}"#)
+            .unwrap();
+        assert_eq!(alert.language.as_deref(), Some("en"));
+        assert_eq!(alert.translations["ur-pk"].title, "a");
+        for bad in [
+            r#""language":"English""#,
+            r#""translations":{"ur":{"title":"a"}}"#,
+            r#""translations":{"ur":{"title":"","message":"b"}}"#,
+            r#""language":"ur","translations":{"ur":{"title":"a","message":"b"}}"#,
+        ] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
+        let none = changes(r#"{"translations":{}}"#).unwrap();
+        assert!(none.translations.unwrap().is_empty(), "removes them");
+        assert!(changes(r#"{"translations":{"!":{"title":"a","message":"b"}}}"#).is_err());
     }
 
     fn changes(json: &str) -> Result<AlertChanges, String> {

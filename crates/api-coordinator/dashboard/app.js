@@ -38,6 +38,9 @@ const els = {
   severity: $('severity'),
   title: $('title'),
   message: $('message'),
+  language: $('language'),
+  translations: $('translations'),
+  addTranslation: $('add-translation'),
   expires: $('expires'),
   when: $('when'),
   sendAtControls: $('send-at-controls'),
@@ -371,6 +374,56 @@ function renderLog() {
   }
 }
 
+const MAX_TRANSLATIONS = 20;
+
+function addTranslation() {
+  const block = document.createElement('div');
+  block.className = 'translation';
+  // `dir` lets Urdu or Arabic run from right to left as it is typed.
+  for (const [name, text, max] of [
+    ['language', 'Language (such as ur)', 35], ['title', 'Title', 200], ['message', 'Message', 2000],
+  ]) {
+    const label = document.createElement('label');
+    label.textContent = text;
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.name = name;
+    input.maxLength = max;
+    input.dir = 'auto';
+    label.append(input);
+    block.append(label);
+  }
+  const remove = document.createElement('button');
+  remove.type = 'button';
+  remove.className = 'quiet';
+  remove.textContent = 'Remove translation';
+  remove.addEventListener('click', () => { block.remove(); limitTranslations(); });
+  block.append(remove);
+  els.translations.append(block);
+  limitTranslations();
+  block.querySelector('input').focus();
+}
+
+function limitTranslations() {
+  els.addTranslation.disabled = els.translations.children.length >= MAX_TRANSLATIONS;
+}
+els.addTranslation.addEventListener('click', addTranslation);
+
+// The translations as the API takes them, or a string saying what is wrong.
+function readTranslations() {
+  const translations = {};
+  for (const block of els.translations.children) {
+    const value = (name) => block.querySelector('[name=' + name + ']').value.trim();
+    const language = value('language').toLowerCase().replaceAll('_', '-');
+    if (!language || !value('title') || !value('message')) {
+      return 'Fill in the language, title and message of every translation, or remove it.';
+    }
+    if (Object.hasOwn(translations, language)) return 'There are two translations for ' + language + '.';
+    translations[language] = { title: value('title'), message: value('message') };
+  }
+  return translations;
+}
+
 async function sendAlert() {
   if (!haveCredentials()) { els.result.textContent = 'Sign in or enter the operator key first.'; return; }
 
@@ -382,6 +435,18 @@ async function sendAlert() {
     title: els.title.value.trim() || 'Dashboard test',
     message: els.message.value.trim() || 'Sent from the dashboard',
   };
+  if (els.language.value.trim()) body.language = els.language.value.trim();
+  const translations = readTranslations();
+  if (typeof translations === 'string') { els.result.textContent = translations; return; }
+  if (Object.keys(translations).length > 0) {
+    // Without its own title and message the main text would be the English
+    // placeholder, sent to everyone no translation suits.
+    if (!els.title.value.trim() || !els.message.value.trim()) {
+      els.result.textContent = 'Give the title and message that go with the translations.';
+      return;
+    }
+    body.translations = translations;
+  }
   if (els.expires.value) body.expires_in_seconds = Number(els.expires.value);
   let sendAt = null;
   if (els.when.value === 'later') {

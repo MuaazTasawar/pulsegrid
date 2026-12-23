@@ -43,6 +43,8 @@ erDiagram
         varchar severity "info / warning / critical"
         text title
         text message
+        text language "of title and message; empty: not said"
+        jsonb translations "language tag: title and message"
         timestamptz created_at "for a scheduled alert, its send time"
         timestamptz expires_at "empty: does not expire"
         int revision "1, then one more per update"

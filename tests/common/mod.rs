@@ -406,12 +406,20 @@ impl Stack {
 
     /// Asks for a ticket and opens the WebSocket on the worker it names.
     pub async fn connect(&self, device: &Device) -> Socket {
+        self.connect_in(device, None).await
+    }
+
+    /// `connect`, asking for alerts in `language`.
+    pub async fn connect_in(&self, device: &Device, language: Option<&str>) -> Socket {
         let ticket = self.ticket(device).await;
         let ws_url = ticket["ws_url"]
             .as_str()
             .expect("a worker owns this device's shard");
-        let value = ticket["ticket"].as_str().expect("ticket value");
-        match connect_with_ticket(ws_url, device.id, value).await {
+        let mut value = ticket["ticket"].as_str().expect("ticket value").to_owned();
+        if let Some(language) = language {
+            value = format!("{value}&lang={language}");
+        }
+        match connect_with_ticket(ws_url, device.id, &value).await {
             Ok(socket) => socket,
             Err(e) => panic!("websocket connect failed: {e}"),
         }

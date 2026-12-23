@@ -50,6 +50,9 @@ pub struct ConnectParams {
     /// Optional hint of the shard the client believes it belongs to. If it
     /// disagrees with where the device really is, the connection is refused.
     pub shard_prefix: Option<String>,
+    /// The language to send alerts in (a BCP 47 tag such as `ur`). One that
+    /// makes no sense is ignored: it must not cost a device its warnings.
+    pub lang: Option<String>,
 }
 
 /// Why a connection was refused. Turned into a JSON error response.
@@ -92,6 +95,7 @@ impl IntoResponse for Rejection {
 pub struct Authorized {
     pub shard_prefix: String,
     pub location: Location,
+    pub language: Option<String>,
 }
 
 /// Decides whether `device_id` may open a WebSocket here, before upgrading.
@@ -201,10 +205,14 @@ pub async fn authorize(
     Ok(Authorized {
         shard_prefix: record.shard_prefix,
         location,
+        language: params
+            .lang
+            .as_deref()
+            .and_then(domain::language::normalize_tag),
     })
 }
 
-/// `GET /connect/{device_id}?ticket=...`
+/// `GET /connect/{device_id}?ticket=...&lang=...`
 pub async fn ws_upgrade_handler(
     ws: WebSocketUpgrade,
     Path(device_id): Path<Uuid>,
@@ -288,9 +296,12 @@ async fn handle_socket(socket: WebSocket, state: WorkerState, device_id: Uuid, a
     let Registered {
         conn_id,
         mut receiver,
-    } = state
-        .registry
-        .register(device_id, &auth.shard_prefix, auth.location);
+    } = state.registry.register_with_language(
+        device_id,
+        &auth.shard_prefix,
+        auth.location,
+        auth.language.clone(),
+    );
     let connected_at = Utc::now();
     state.metrics.connects.inc();
     state.metrics.connections.inc();
@@ -325,6 +336,7 @@ async fn handle_socket(socket: WebSocket, state: WorkerState, device_id: Uuid, a
                 device_id,
                 auth.shard_prefix.clone(),
                 auth.location,
+                auth.language.clone(),
                 connected_at,
                 sender,
             ))

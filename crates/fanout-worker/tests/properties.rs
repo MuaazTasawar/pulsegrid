@@ -101,6 +101,8 @@ proptest! {
                 center: if *near { device } else { far },
                 radius_meters: 5_000.0,
                 polygon: None,
+                language: None,
+                translations: Default::default(),
                 severity: AlertSeverity::Info,
                 title: format!("alert {i}"),
                 message: "m".into(),
@@ -121,7 +123,7 @@ proptest! {
         let expected = &eligible[eligible.len().saturating_sub(limit)..];
 
         let events = stored.into_iter().map(AlertEvent::Alert).collect();
-        let sent: Vec<AlertId> = plan_replay(events, &device, connected_at, connected_at, limit)
+        let sent: Vec<AlertId> = plan_replay(events, &device, None, connected_at, connected_at, limit)
             .iter()
             .map(|outbound| match outbound {
                 Outbound::Alert(bytes) => {
