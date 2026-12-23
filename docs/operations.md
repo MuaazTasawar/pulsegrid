@@ -102,6 +102,7 @@ Both binaries serve `/metrics`. Metrics are hand-rolled (`crates/infra/src/metri
 | `pulsegrid_alert_dispatch_duration_seconds` | coordinator | histogram | Accepting an alert → published to every shard |
 | `pulsegrid_alert_target_shards` | coordinator | histogram | Shards one alert was routed to |
 | `pulsegrid_alerts_dispatched_total`, `pulsegrid_alerts_updated_total`, `pulsegrid_alerts_cancelled_total` | coordinator | counter | Alerts sent, updated and cancelled |
+| `pulsegrid_alerts_scheduled_total`, `pulsegrid_scheduled_alerts_sent_total` | coordinator | counter | Alerts accepted for later, and scheduled alerts published to every shard when due. A growing gap between them, beyond the alerts still waiting or cancelled, means scheduled alerts are not going out: look for `scheduled alert not published` and `cannot read scheduled alerts` in the coordinator logs |
 | `pulsegrid_alerts_partial_total` | coordinator | counter | Alerts, updates and cancellations that missed at least one shard |
 | `pulsegrid_alert_shards_published_total`, `pulsegrid_alert_shard_failures_total{shard}` | coordinator | counter | Shard publishes acknowledged, and failed ones by shard |
 | `pulsegrid_audit_entries_written_total`, `pulsegrid_audit_write_failures_total` | coordinator | counter | Audit trail writes; failures should stay at zero |

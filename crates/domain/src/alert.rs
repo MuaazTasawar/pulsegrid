@@ -54,6 +54,25 @@ impl AlertSeverity {
 
 /// The longest an alert may be set to last.
 pub const MAX_EXPIRY_SECS: i64 = 30 * 24 * 3600;
+/// The furthest ahead an alert may be scheduled.
+pub const MAX_SCHEDULE_SECS: i64 = 30 * 24 * 3600;
+
+/// Why `send_at` cannot be used as of `now`, if it cannot: it must lie in
+/// the future and at most `MAX_SCHEDULE_SECS` ahead.
+pub fn check_send_at(send_at: DateTime<Utc>, now: DateTime<Utc>) -> Result<(), AppError> {
+    if send_at <= now {
+        return Err(AppError::Validation(
+            "send_at must be in the future; leave it out to send the alert now".into(),
+        ));
+    }
+    if send_at > now + Duration::seconds(MAX_SCHEDULE_SECS) {
+        return Err(AppError::Validation(format!(
+            "send_at can be at most {} days ahead",
+            MAX_SCHEDULE_SECS / 86_400
+        )));
+    }
+    Ok(())
+}
 
 fn first_revision() -> u32 {
     1
@@ -163,6 +182,13 @@ impl Alert {
             revision: first_revision(),
             updated_at: None,
         })
+    }
+
+    /// The same alert, to be sent at `send_at`: that becomes its creation
+    /// time, which is what devices see and what an expiry counts from.
+    pub fn scheduled_for(mut self, send_at: DateTime<Utc>) -> Self {
+        self.created_at = send_at.trunc_subsecs(6);
+        self
     }
 
     /// The same alert, expiring `seconds` after it was created.
@@ -310,6 +336,36 @@ mod tests {
         assert!(!alert.is_expired(alert.created_at + Duration::seconds(59)));
         assert!(alert.is_expired(alert.created_at + Duration::seconds(60)));
         assert!(make().expiring_in(MAX_EXPIRY_SECS).is_ok());
+    }
+
+    #[test]
+    fn a_scheduled_alert_expires_counting_from_its_send_time() {
+        let now = Utc::now();
+        let send_at = now + Duration::hours(2);
+        assert!(check_send_at(send_at, now).is_ok());
+        for bad in [
+            now,
+            now - Duration::seconds(1),
+            now + Duration::seconds(MAX_SCHEDULE_SECS + 1),
+        ] {
+            assert!(check_send_at(bad, now).is_err(), "{bad}");
+        }
+        let alert = Alert::new(
+            karachi(),
+            100.0,
+            AlertSeverity::Info,
+            "t".into(),
+            "m".into(),
+        )
+        .unwrap()
+        .scheduled_for(send_at)
+        .expiring_in(600)
+        .unwrap();
+        assert_eq!(alert.created_at, send_at.trunc_subsecs(6));
+        assert_eq!(
+            alert.expires_at,
+            Some(alert.created_at + Duration::seconds(600))
+        );
     }
 
     #[test]

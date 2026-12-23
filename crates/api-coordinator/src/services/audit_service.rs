@@ -77,7 +77,7 @@ impl AuditService {
     }
 
     /// Records an action that has already happened (or a refusal).
-    /// `outcome` is `ok`, `partial`, `expired` or `forbidden`. The action is never
+    /// `outcome` is `ok`, `partial`, `scheduled`, `expired` or `forbidden`. The action is never
     /// undone because the record could not be written: the change is real,
     /// so the caller still gets its answer. Instead the failure is logged at
     /// ERROR with every detail (so the log still has the record) and counted

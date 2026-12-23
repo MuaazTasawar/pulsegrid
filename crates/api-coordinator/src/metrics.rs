@@ -32,6 +32,8 @@ pub struct Metrics {
     pub alerts_partial: Arc<Counter>,
     pub alerts_updated: Arc<Counter>,
     pub alerts_cancelled: Arc<Counter>,
+    pub alerts_scheduled: Arc<Counter>,
+    pub scheduled_alerts_sent: Arc<Counter>,
     pub alert_shards_published: Arc<Counter>,
     pub alert_shard_failures: Arc<CounterVec>,
     pub alert_dispatch_duration: Arc<Histogram>,
@@ -103,6 +105,14 @@ impl Metrics {
             alerts_cancelled: registry.counter(
                 "pulsegrid_alerts_cancelled_total",
                 "Cancellations of alerts accepted and published, repeated ones included.",
+            ),
+            alerts_scheduled: registry.counter(
+                "pulsegrid_alerts_scheduled_total",
+                "Alerts accepted to be sent at a later time.",
+            ),
+            scheduled_alerts_sent: registry.counter(
+                "pulsegrid_scheduled_alerts_sent_total",
+                "Scheduled alerts published to every shard when they were due.",
             ),
             alert_shards_published: registry.counter(
                 "pulsegrid_alert_shards_published_total",

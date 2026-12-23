@@ -157,6 +157,18 @@ impl Stack {
         }
     }
 
+    /// Another coordinator on the same dependencies, as a second replica
+    /// would be. It stops when the returned value is dropped.
+    pub async fn add_coordinator(&self) -> Coordinator {
+        spawn_coordinator(
+            &self.database_url,
+            &self.redis_url,
+            &self.nats_url,
+            &self.shared_settings,
+        )
+        .await
+    }
+
     fn own<'a, T>(container: &'a Option<T>, what: &str) -> &'a T {
         container
             .as_ref()

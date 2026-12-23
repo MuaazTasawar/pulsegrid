@@ -24,7 +24,7 @@ flowchart TB
     end
 
     subgraph Control["Control Plane (stateless, horizontally scalable)"]
-        API["api-coordinator<br/>Axum HTTP :8090<br/>- registration, tokens, WS tickets<br/>- location updates, revocation<br/>- alert dispatch<br/>- dashboard + SSE stream<br/>- retention sweep<br/>- per-IP rate limiting"]
+        API["api-coordinator<br/>Axum HTTP :8090<br/>- registration, tokens, WS tickets<br/>- location updates, revocation<br/>- alert dispatch<br/>- scheduled alerts<br/>- dashboard + SSE stream<br/>- retention sweep<br/>- per-IP rate limiting"]
     end
 
     subgraph Data["Shared Infrastructure"]
@@ -440,8 +440,9 @@ flowchart LR
 - **Error mapping.** `ApiError` wraps `AppError`: not found → 404, unauthorized → 401, forbidden → 403, conflict → 409, service unavailable → 503, other client errors → 400, everything else → 500 with a generic body (details are logged, not leaked).
 - **Request IDs.** Middleware reads or generates `x-request-id`, echoes it on the response and puts it on the access-log line.
 - **Graceful shutdown** on Ctrl+C / SIGTERM; the server is created with `ConnectInfo<SocketAddr>` so the rate limiter can see client IPs.
-- **Startup order.** load config → connect Postgres and **run migrations** → connect NATS and **ensure the alert stream** → build the Redis pool → build the services → start background tasks (retention sweep, telemetry feed) → serve. It fails fast if a dependency is unreachable.
+- **Startup order.** load config → connect Postgres and **run migrations** → connect NATS and **ensure the alert stream** → build the Redis pool → build the services → start background tasks (retention sweep, alert scheduler, telemetry feed) → serve. It fails fast if a dependency is unreachable.
 - **Retention.** A sweep every `RETENTION_SWEEP_INTERVAL_MINUTES` deletes devices that have been inactive longer than `DEVICE_RETENTION_DAYS` alerts older than `ALERT_RETENTION_DAYS` (their delivery rows go with them) and operator audit entries older than `AUDIT_RETENTION_DAYS`.
+- **Alert scheduler.** Every coordinator checks Postgres once a second for scheduled alerts that are due, claims them with `FOR UPDATE SKIP LOCKED` so each goes out once, publishes them like any other alert, and tries failed shards again every 5 seconds. See [ADR 0017](adr/0017-scheduled-alerts.md).
 - **Telemetry feed.** One background task subscribes to `telemetry.delivery` and re-broadcasts each report in-process, so any number of dashboards can follow along without each one touching NATS. A dashboard that reads too slowly only loses its own events.
 
 #### Dispatch behavior (`AlertDispatchService::dispatch`)

@@ -131,7 +131,8 @@ Dispatches an alert to every shard its area reaches: a circle, or a polygon. **R
   "severity": "critical",                // "info" | "warning" | "critical" (lowercase)
   "title": "Earthquake Warning",         // 1..200 chars
   "message": "Magnitude 5.2 detected nearby",  // 1..2000 chars
-  "expires_in_seconds": 3600             // optional, 1 .. 2592000 (30 days)
+  "expires_in_seconds": 3600,            // optional, 1 .. 2592000 (30 days), counted from when it is sent
+  "send_at": "2026-12-24T09:00:00+05:00" // optional: send it then (RFC 3339), at most 30 days ahead
 }
 
 // Or, for a polygon, instead of lat, lon and radius_meters:
@@ -156,8 +157,9 @@ Dispatches an alert to every shard its area reaches: a circle, or a polygon. **R
 | Status | When |
 |---|---|
 | `200` | Every targeted shard was published |
+| `202` | Scheduled: it has a `send_at` and is sent then (see below) |
 | `207` | Partial: one or more shards listed in `failed_shards` were **not** reached |
-| `400` | Validation error |
+| `400` | Validation error, or a `send_at` that has passed or is more than 30 days ahead |
 | `401` / `403` | Missing or wrong operator key |
 | `429` | Rate limit exceeded |
 
@@ -165,15 +167,25 @@ Dispatches an alert to every shard its area reaches: a circle, or a polygon. **R
 
 An alert without `expires_in_seconds` applies until it is cancelled.
 
+**Scheduled alerts.** With `send_at`, the alert is stored and nothing is published yet. The answer is `202`:
+
+```jsonc
+{ "alert_id": "29be0c7d-...", "status": "scheduled", "send_at": "2026-12-24T04:00:00Z", "shards_targeted": 4 }
+```
+
+Every coordinator looks for due alerts once a second, so the alert goes out within about a second of its time, and only one coordinator sends it. It then carries `send_at` as its `created_at`, which is what devices see, and an expiry counts from that time. If some shards cannot be reached (NATS is down, say), the coordinator tries those again every 5 seconds until they are reached, or the alert is cancelled or expires. Until it is due, the alert can be changed (`PATCH`, which can also move `send_at`) or cancelled; neither reaches any device, since none has it. Its status is `scheduled` until a coordinator takes it to send it, and `active` from then on. `GET /alerts/{id}` lists its shards once it has been published to them. See [ADR 0017](adr/0017-scheduled-alerts.md).
+
 **Polygons.** Give either `polygon` or all of `lat`, `lon` and `radius_meters`; both, or neither, is `400`. A polygon has 3 to 100 corners as `[lat, lon]` pairs (repeating the first at the end is allowed), between latitudes -85 and 85. Its edges may not cross, it may not cross the antimeridian, and it must fit within 500 km of its centre. Edges are straight lines on a Web Mercator map, like the dashboard's, so the devices that get the alert are exactly those inside the shape drawn there. The stored and delivered alert keeps `center` and `radius_meters`, which then describe a circle around the polygon, and adds `polygon`. `devices_in_radius` counts the devices inside the polygon. See [routing](routing.md#polygons).
 
 ## `PATCH /alerts/{id}`
 
-Changes an alert that still applies and sends the new revision to the devices inside its circle. **Requires** the operator key. **Rate limit:** as `POST /alerts`, but counted separately from it, together with cancelling.
+Changes an alert that still applies and sends the new revision to the devices inside its area. An alert that is still `scheduled` is changed in place instead: it stays at revision 1, nothing is published, and it is sent with the changes when it is due. **Requires** the operator key. **Rate limit:** as `POST /alerts`, but counted separately from it, together with cancelling.
 
 ```jsonc
 // Request: at least one of these fields
 { "severity": "warning", "title": "...", "message": "...", "expires_in_seconds": 600 }   // counted from now
+// For a scheduled alert, also "send_at"; its expires_in_seconds counts from the send time,
+// and moving send_at without one moves the expiry by as much.
 
 // Response 200 (all shards published) or 207 (some failed)
 { "alert_id": "29be0c7d-...", "status": "active", "revision": 2,
@@ -188,18 +200,18 @@ The area cannot be changed, and an expiry cannot be removed, only moved. To warn
 | `207` | The change is saved, but the shards in `failed_shards` were **not** told. Send the request again (it makes another revision) |
 | `400` | Nothing to change, or a value out of range |
 | `404` | Unknown alert |
-| `409` | The alert was cancelled or has expired |
+| `409` | The alert was cancelled or has expired, or a `send_at` for an alert that was already sent |
 | `422` | An unknown field, such as `radius_meters` |
 
 ## `POST /alerts/{id}/cancel`
 
 Calls an alert off. Every device connected in the alert's shards is sent `alert_cancelled`; a device that is away gets it when it reconnects. **Requires** the operator key. The body is optional: `{"reason": "false alarm"}` (1 to 500 characters, shown to devices).
 
-Answers like `PATCH`, with `"status": "cancelled"`. It cannot be undone, and it is safe to repeat: the first time and reason stay and are published again. Do that after a `207`. `404` for an unknown alert.
+Answers like `PATCH`, with `"status": "cancelled"`. A scheduled alert cancelled before it is due is never sent, and no device is told (`shards_published` is 0). It cannot be undone, and it is safe to repeat: the first time and reason stay and are published again. Do that after a `207`. `404` for an unknown alert.
 
 ## `GET /alerts` and `GET /alerts/{id}`
 
-Operator only. Each alert has its newest content, a `status` (`active`, `expired` or `cancelled`), `cancelled_at` and `cancel_reason`, and, if they apply, `expires_at`, `revision` (left out for the first) and `updated_at`. `GET /alerts?limit=N` lists the newest alerts first (default 20, at most 100). `GET /alerts/{id}` returns the alert, the shards it was published to, and what the workers reported delivering to live sockets when it was first sent (updates are not added). `404` for an unknown id.
+Operator only. Each alert has its newest content, a `status` (`scheduled`, `active`, `expired` or `cancelled`), `cancelled_at` and `cancel_reason`, and, if they apply, `expires_at`, `revision` (left out for the first) and `updated_at`. A scheduled alert also has `send_at`, and `sent_at` once a coordinator took it to send it. `GET /alerts?limit=N` lists the newest alerts first (default 20, at most 100). `GET /alerts/{id}` returns the alert, the shards it was published to, and what the workers reported delivering to live sockets when it was first sent (updates are not added). `404` for an unknown id.
 
 ## Admin endpoints
 
@@ -217,7 +229,7 @@ Every successful dispatch, update and cancellation of an alert, revoke and delet
   "target":"6f1c...","outcome":"ok","request_id":"7d3e..."}]
 ```
 
-`outcome` is `partial` for an alert, update or cancellation that answered `207`, and for a key revocation whose devices could not all be put on the fast revocation list in Redis (they are still refused, by the database check). `role` is empty for entries written before roles existed. Send your own `X-Request-Id` to find the entry again easily.
+`outcome` is `scheduled` for an alert sent with `send_at` (it is not recorded again when it goes out), `partial` for an alert, update or cancellation that answered `207`, and for a key revocation whose devices could not all be put on the fast revocation list in Redis (they are still refused, by the database check). `role` is empty for entries written before roles existed. Send your own `X-Request-Id` to find the entry again easily.
 
 ### Enrolment keys
 

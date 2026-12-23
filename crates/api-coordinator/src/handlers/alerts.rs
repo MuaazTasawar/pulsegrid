@@ -2,8 +2,8 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
-use chrono::Utc;
-use domain::alert::expiry_after;
+use chrono::{DateTime, SubsecRound, Utc};
+use domain::alert::{check_send_at, expiry_after};
 use domain::{Alert, AlertId, AlertSeverity, Location, Polygon};
 use infra::db::{AlertChanges, AlertRecord};
 use serde::Deserialize;
@@ -35,8 +35,11 @@ pub struct DispatchAlertRequest {
     pub title: String,
     #[validate(length(min = 1, max = 2000))]
     pub message: String,
-    /// How long the alert applies. Left out: until it is cancelled.
+    /// How long the alert applies, counted from when it is sent. Left out:
+    /// until it is cancelled.
     pub expires_in_seconds: Option<i64>,
+    /// When to send it (RFC 3339), at most 30 days ahead. Left out: now.
+    pub send_at: Option<DateTime<Utc>>,
 }
 
 impl DispatchAlertRequest {
@@ -71,21 +74,44 @@ fn status_and_outcome(partial: bool) -> (StatusCode, &'static str) {
 }
 
 /// `POST /alerts` (operators). Answers 200 when every shard was published,
-/// 207 when some failed (see `failed_shards`).
+/// 207 when some failed (see `failed_shards`), and 202 for an alert with a
+/// `send_at`, which is only stored until then.
 pub async fn dispatch_alert(
     State(state): State<AppState>,
     operator: Operator,
     Json(payload): Json<DispatchAlertRequest>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<axum::response::Response, ApiError> {
     payload
         .validate()
         .map_err(|e| AppError::Validation(e.to_string()))?;
 
     let expires_in_seconds = payload.expires_in_seconds;
+    let send_at = payload.send_at;
+    if let Some(send_at) = send_at {
+        check_send_at(send_at, Utc::now())?;
+    }
     let mut alert = payload.into_alert()?;
+    if let Some(send_at) = send_at {
+        alert = alert.scheduled_for(send_at);
+    }
     if let Some(seconds) = expires_in_seconds {
         alert = alert.expiring_in(seconds)?;
     }
+
+    if send_at.is_some() {
+        let result = state.alert_dispatch_service.schedule(alert).await?;
+        state
+            .audit
+            .record(
+                &operator,
+                AuditAction::AlertDispatch,
+                &result.alert_id,
+                "scheduled",
+            )
+            .await;
+        return Ok((StatusCode::ACCEPTED, Json(result)).into_response());
+    }
+
     let result = state.alert_dispatch_service.dispatch(alert).await?;
 
     let (status, outcome) = status_and_outcome(result.is_partial());
@@ -99,7 +125,7 @@ pub async fn dispatch_alert(
         )
         .await;
 
-    Ok((status, Json(result)))
+    Ok((status, Json(result)).into_response())
 }
 
 /// What to change; at least one field. Unknown fields are refused, so that
@@ -113,8 +139,11 @@ pub struct UpdateAlertRequest {
     pub title: Option<String>,
     #[validate(length(min = 1, max = 2000))]
     pub message: Option<String>,
-    /// Counted from now, not from when the alert was sent.
+    /// Counted from now for an alert that was sent, and from its send time
+    /// for one that is still scheduled.
     pub expires_in_seconds: Option<i64>,
+    /// A new send time, only while the alert is still scheduled.
+    pub send_at: Option<DateTime<Utc>>,
 }
 
 impl UpdateAlertRequest {
@@ -124,22 +153,29 @@ impl UpdateAlertRequest {
         if self.title.as_deref().is_some_and(|t| t.trim().is_empty()) {
             return Err(AppError::Validation("alert title cannot be empty".into()));
         }
+        if let Some(seconds) = self.expires_in_seconds {
+            // Only the range: the time it counts from depends on the alert.
+            expiry_after(Utc::now(), seconds)?;
+        }
+        if let Some(send_at) = self.send_at {
+            check_send_at(send_at, Utc::now())?;
+        }
         let changes = AlertChanges {
             severity: self.severity,
             title: self.title,
             message: self.message,
-            expires_at: self
-                .expires_in_seconds
-                .map(|s| expiry_after(Utc::now(), s))
-                .transpose()?,
+            expires_in_seconds: self.expires_in_seconds,
+            send_at: self.send_at.map(|at| at.trunc_subsecs(6)),
         };
         if changes.severity.is_none()
             && changes.title.is_none()
             && changes.message.is_none()
-            && changes.expires_at.is_none()
+            && changes.expires_in_seconds.is_none()
+            && changes.send_at.is_none()
         {
             return Err(AppError::Validation(
-                "nothing to change: give severity, title, message or expires_in_seconds".into(),
+                "nothing to change: give severity, title, message, expires_in_seconds or send_at"
+                    .into(),
             ));
         }
         Ok(changes)
@@ -169,8 +205,9 @@ async fn finish_change(
 }
 
 /// `PATCH /alerts/{id}` (operators): changes an alert that still applies and
-/// sends the new revision to the devices in its circle. 409 once the alert
-/// was cancelled or has expired.
+/// sends the new revision to the devices in its area. A scheduled alert is
+/// changed in place and sent when it is due. 409 once the alert was
+/// cancelled or has expired, or for a `send_at` once it was sent.
 pub async fn update_alert(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
@@ -302,8 +339,11 @@ mod tests {
     fn an_update_names_what_it_changes_and_cannot_move_the_alert() {
         let ok = changes(r#"{"severity":"info","expires_in_seconds":60}"#).unwrap();
         assert_eq!(ok.severity, Some(AlertSeverity::Info));
-        assert!(ok.expires_at.unwrap() > Utc::now());
-        assert!(ok.title.is_none() && ok.message.is_none());
+        assert_eq!(ok.expires_in_seconds, Some(60));
+        assert!(ok.title.is_none() && ok.message.is_none() && ok.send_at.is_none());
+        let later = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let moved = changes(&format!(r#"{{"send_at":"{later}"}}"#)).unwrap();
+        assert!(moved.send_at.unwrap() > Utc::now());
         for bad in [
             "{}",
             r#"{"title":""}"#,
@@ -312,8 +352,30 @@ mod tests {
             r#"{"expires_in_seconds":0}"#,
             r#"{"expires_in_seconds":2592001}"#,
             r#"{"title":"t","radius_meters":10}"#,
+            r#"{"send_at":"2020-01-01T00:00:00Z"}"#,
+            r#"{"send_at":"tomorrow"}"#,
         ] {
             assert!(changes(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn send_at_is_optional_and_read_as_a_time() {
+        let body = |extra: &str| {
+            format!(
+                r#"{{"lat":1,"lon":2,"radius_meters":100,"severity":"info","title":"t","message":"m"{extra}}}"#
+            )
+        };
+        let now: DispatchAlertRequest = serde_json::from_str(&body("")).unwrap();
+        assert!(now.send_at.is_none());
+        let later: DispatchAlertRequest =
+            serde_json::from_str(&body(r#","send_at":"2030-05-01T09:30:00+05:00""#)).unwrap();
+        assert_eq!(
+            later.send_at.unwrap().to_rfc3339(),
+            "2030-05-01T04:30:00+00:00"
+        );
+        assert!(
+            serde_json::from_str::<DispatchAlertRequest>(&body(r#","send_at":"soon""#)).is_err()
+        );
     }
 }

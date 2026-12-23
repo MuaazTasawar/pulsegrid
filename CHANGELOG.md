@@ -4,6 +4,11 @@ What changed, grouped by milestone. There are no numbered releases: `main` is al
 
 ## Unreleased
 
+- **Phase 62, scheduled alerts:**
+  - `POST /alerts` takes `send_at`, at most 30 days ahead. The alert is stored and answered with `202` and `"status":"scheduled"`; every coordinator looks for due alerts once a second, and one of them sends it. Its send time becomes its `created_at`, and an expiry counts from it. Shards that cannot be reached are tried again every 5 seconds until the alert is sent, cancelled or expired.
+  - Until it is due, `PATCH` changes it in place (still revision 1) and can move `send_at`; cancelling it means no device is ever told. Once sent, it changes like any other alert. `GET /alerts` shows `scheduled`, `send_at` and `sent_at`.
+  - The dashboard has **Send: at a set time**, shows scheduled alerts with their time, and can cancel them. New metrics `pulsegrid_alerts_scheduled_total` and `pulsegrid_scheduled_alerts_sent_total`. Migration 0009 adds four columns and an index. See [ADR 0017](docs/adr/0017-scheduled-alerts.md).
+
 - **Phase 61, dashboard fixes:** each polygon corner is marked with a dot, so the first one or two clicks show on the map before there is a shape. The delivery tooltip says "outside the area" instead of "outside the circle", and the README and architecture docs describe drawing a polygon and the **Show devices in area** button.
 
 - **Phase 60, polygon alert areas:**

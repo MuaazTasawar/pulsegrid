@@ -69,6 +69,16 @@
         <option value="86400">after 1 day</option>
       </select>
 
+      <label for="when">Send</label>
+      <select id="when">
+        <option value="now" selected>now</option>
+        <option value="later">at a set time</option>
+      </select>
+      <div id="send-at-controls" hidden>
+        <label for="send-at">Send at (your local time)</label>
+        <input id="send-at" type="datetime-local">
+      </div>
+
       <button id="send" type="button">Send alert</button>
       <p id="result" class="muted"></p>
     </section>

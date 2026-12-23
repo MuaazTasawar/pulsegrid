@@ -77,6 +77,10 @@ name = "polygon_test"
 path = "polygon_test.rs"
 
 [[test]]
+name = "schedule_test"
+path = "schedule_test.rs"
+
+[[test]]
 name = "pool_test"
 path = "pool_test.rs"
 

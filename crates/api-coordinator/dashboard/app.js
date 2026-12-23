@@ -39,6 +39,9 @@ const els = {
   title: $('title'),
   message: $('message'),
   expires: $('expires'),
+  when: $('when'),
+  sendAtControls: $('send-at-controls'),
+  sendAt: $('send-at'),
   send: $('send'),
   result: $('result'),
   showDevices: $('show-devices'),
@@ -232,7 +235,7 @@ function alertRecord(id) {
   if (!record) {
     record = {
       id, title: null, center: null, radius: 0, rippled: false,
-      status: 'active', expiresAt: null, cancelling: false,
+      status: 'active', expiresAt: null, sendAt: null, cancelling: false,
       delivered: 0, dropped: 0, filteredOut: 0, shards: new Set(), maxUs: 0,
     };
     alerts.set(id, record);
@@ -252,6 +255,7 @@ function onDelivery(t) {
   const record = alertRecord(t.alert_id);
   flashShard(t);
   if (t.kind === 'cancellation') record.status = 'cancelled';
+  else if (record.status === 'scheduled') record.status = 'active'; // it went out
   if (t.kind && t.kind !== 'alert') {
     // Not a delivery of the alert itself: its numbers stay as they are.
     renderLog();
@@ -267,6 +271,11 @@ function onDelivery(t) {
 }
 
 function statusOf(record) {
+  if (record.status === 'scheduled') {
+    return record.sendAt && record.sendAt <= Date.now()
+      ? 'sending'
+      : 'scheduled for ' + new Date(record.sendAt).toLocaleString();
+  }
   if (record.status !== 'active') return record.status;
   if (!record.expiresAt) return 'active';
   return record.expiresAt <= Date.now()
@@ -285,6 +294,7 @@ async function loadRecent() {
       record.title = alert.title;
       if (record.status !== 'cancelled') record.status = alert.status;
       record.expiresAt = alert.expires_at ? Date.parse(alert.expires_at) : null;
+      record.sendAt = alert.send_at ? Date.parse(alert.send_at) : null;
     }
     renderLog();
   } catch (_) {
@@ -294,7 +304,10 @@ async function loadRecent() {
 
 async function cancelAlert(record) {
   const name = record.title || 'alert ' + record.id.slice(0, 8);
-  if (!window.confirm('Cancel "' + name + '"? Devices that received it are told, and this cannot be undone.')) return;
+  const what = record.status === 'scheduled'
+    ? 'It has not been sent yet, so no device will get it.'
+    : 'Devices that received it are told.';
+  if (!window.confirm('Cancel "' + name + '"? ' + what + ' This cannot be undone.')) return;
   record.cancelling = true;
   renderLog();
   try {
@@ -344,7 +357,7 @@ function renderLog() {
     const label = document.createElement('span');
     label.textContent = status;
     state.append(label);
-    if (maySend && status.startsWith('active')) {
+    if (maySend && (status.startsWith('active') || status.startsWith('scheduled'))) {
       const button = document.createElement('button');
       button.type = 'button';
       button.textContent = record.cancelling ? 'Cancelling\u2026' : 'Cancel alert';
@@ -370,6 +383,20 @@ async function sendAlert() {
     message: els.message.value.trim() || 'Sent from the dashboard',
   };
   if (els.expires.value) body.expires_in_seconds = Number(els.expires.value);
+  let sendAt = null;
+  if (els.when.value === 'later') {
+    // datetime-local is read in the browser's own time zone.
+    sendAt = els.sendAt.value ? new Date(els.sendAt.value) : null;
+    if (!sendAt || Number.isNaN(sendAt.getTime())) {
+      els.result.textContent = 'Choose when to send it.';
+      return;
+    }
+    if (sendAt.getTime() <= Date.now()) {
+      els.result.textContent = 'That time has passed; choose a later one, or send now.';
+      return;
+    }
+    body.send_at = sendAt.toISOString();
+  }
 
   els.send.disabled = true;
   els.result.textContent = 'Sending\u2026';
@@ -388,12 +415,23 @@ async function sendAlert() {
     record.title = body.title;
     record.center = area.center;
     record.radius = area.radius;
-    if (body.expires_in_seconds) record.expiresAt = Date.now() + body.expires_in_seconds * 1000;
+    const sentAt = sendAt ? sendAt.getTime() : Date.now();
+    if (body.expires_in_seconds) record.expiresAt = sentAt + body.expires_in_seconds * 1000;
+    if (sendAt) {
+      record.status = 'scheduled';
+      record.sendAt = sentAt;
+      // Look again once it is due, in case it reaches no live device and so
+      // no delivery report says that it went out.
+      const due = sentAt - Date.now() + 3000;
+      if (due < 24 * 3600 * 1000) setTimeout(loadRecent, due);
+    }
     maybeRipple(record);
     renderLog();
-    els.result.textContent = response.status === 207
-      ? 'Sent, but some shards failed (HTTP 207).'
-      : 'Sent.';
+    els.result.textContent = sendAt
+      ? 'Scheduled for ' + sendAt.toLocaleString() + '.'
+      : response.status === 207
+        ? 'Sent, but some shards failed (HTTP 207).'
+        : 'Sent.';
   } catch (error) {
     els.result.textContent = 'Could not send: ' + error.message;
   } finally {
@@ -401,6 +439,9 @@ async function sendAlert() {
   }
 }
 els.send.addEventListener('click', sendAlert);
+els.when.addEventListener('change', () => {
+  els.sendAtControls.hidden = els.when.value !== 'later';
+});
 
 // ---------------------------------------------------------------- devices
 

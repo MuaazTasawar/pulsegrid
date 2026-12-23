@@ -1,23 +1,35 @@
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use domain::{Alert, AlertId, AppError, ServerMessage};
 use futures_util::future::BoxFuture;
 use futures_util::stream::{self, StreamExt};
 use infra::db::{
     AlertChanges, AlertRecord, AlertRepository, AlertStatus, DeliveryRecord, DeviceRepository,
-    ShardCounts,
+    DueAlert, ShardCounts,
 };
 use infra::redis::AlertStats;
 use infra::AlertStatsStore;
 use serde::Serialize;
+use tokio::task::JoinHandle;
 
 use crate::metrics::Metrics;
 
 /// How many shards are published to (or counted) at the same time. Below the
 /// database pool size, so a large alert cannot starve other requests.
 pub const MAX_PARALLEL_SHARDS: usize = 16;
+
+/// How often every coordinator looks for scheduled alerts that are due. A
+/// scheduled alert goes out at most about this long after its time.
+pub const SCHEDULE_POLL: Duration = Duration::from_secs(1);
+/// How long a claimed alert is hidden from other coordinators. If the one
+/// that claimed it stops while sending, another sends it after this.
+const SEND_LEASE_SECS: i64 = 60;
+/// How long to wait before trying shards that failed again.
+const SEND_RETRY_SECS: i64 = 5;
+/// Scheduled alerts taken in one claim.
+const SEND_BATCH: i64 = 20;
 
 /// Where alert payloads go. The real implementation writes to JetStream;
 /// tests plug in a fake to exercise partial failures.
@@ -133,6 +145,16 @@ pub fn summarize(
     }
 }
 
+/// The answer to an alert scheduled for later.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ScheduleResult {
+    pub alert_id: String,
+    pub status: AlertStatus,
+    pub send_at: DateTime<Utc>,
+    /// The shards it will be published to when it is due.
+    pub shards_targeted: usize,
+}
+
 /// What an update or a cancellation did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LifecycleResult {
@@ -245,6 +267,11 @@ impl AlertDispatchService {
         changes: AlertChanges,
     ) -> Result<LifecycleResult, AppError> {
         let record = self.alerts.update_alert(id, &changes, Utc::now()).await?;
+        if record.status == AlertStatus::Scheduled {
+            // No device has it yet: the scheduler sends the changed alert.
+            self.metrics.alerts_updated.inc();
+            return not_published(&record);
+        }
         let payload =
             serde_json::to_vec(&record.alert).map_err(|e| AppError::Internal(e.into()))?;
         let result = self.publish_change(&record, &payload).await?;
@@ -260,6 +287,11 @@ impl AlertDispatchService {
     ) -> Result<LifecycleResult, AppError> {
         let now = Utc::now();
         let record = self.alerts.cancel_alert(id, reason, now).await?;
+        if record.never_sent() {
+            // Called off before it was due: there is no one to tell.
+            self.metrics.alerts_cancelled.inc();
+            return not_published(&record);
+        }
         let message = ServerMessage::AlertCancelled {
             alert_id: id.0,
             cancelled_at: record.cancelled_at.unwrap_or(now),
@@ -285,14 +317,30 @@ impl AlertDispatchService {
         let payload = serde_json::to_vec(&alert).map_err(|e| AppError::Internal(e.into()))?;
         let (ok_prefixes, failed_shards) = self.publish(&shard_prefixes, &payload).await;
 
-        let alert_ref = &alert;
-        let published: Vec<ShardDispatch> = stream::iter(ok_prefixes)
+        let published = self.count_and_record(&alert, ok_prefixes).await;
+        let result = summarize(alert.id, shard_prefixes.len(), published, failed_shards);
+
+        self.metrics.alerts_dispatched.inc();
+        self.metrics
+            .alert_target_shards
+            .observe(shard_prefixes.len() as f64);
+        self.metrics
+            .alert_dispatch_duration
+            .observe_duration(started.elapsed());
+
+        Ok(result)
+    }
+
+    /// Counts the registered devices inside the alert's area in each shard it
+    /// was published to, and records the publish for `GET /alerts/{id}`.
+    async fn count_and_record(&self, alert: &Alert, published: Vec<String>) -> Vec<ShardDispatch> {
+        stream::iter(published)
             .map(|prefix| async move {
-                let counted = match &alert_ref.polygon {
+                let counted = match &alert.polygon {
                     Some(polygon) => self.devices.count_in_shard_and_polygon(&prefix, polygon).await,
                     None => {
                         self.devices
-                            .count_in_shard_and_radius(&prefix, &alert_ref.center, alert_ref.radius_meters)
+                            .count_in_shard_and_radius(&prefix, &alert.center, alert.radius_meters)
                             .await
                     }
                 };
@@ -308,7 +356,7 @@ impl AlertDispatchService {
                 };
                 if let Err(e) = self
                     .alerts
-                    .record_shard_delivery(alert_ref.id, &prefix, counts)
+                    .record_shard_delivery(alert.id, &prefix, counts)
                     .await
                 {
                     tracing::error!(shard = %prefix, error = ?e, "alert published but the audit write failed");
@@ -321,19 +369,109 @@ impl AlertDispatchService {
             })
             .buffer_unordered(MAX_PARALLEL_SHARDS)
             .collect()
+            .await
+    }
+
+    /// Saves an alert to be sent at its `created_at` (see
+    /// `Alert::scheduled_for`). Nothing is published now.
+    pub async fn schedule(&self, alert: Alert) -> Result<ScheduleResult, AppError> {
+        // Resolved now, so an area that cannot be routed is refused at once
+        // rather than failing when it is due.
+        let shard_prefixes = alert.target_shard_prefixes()?;
+        self.alerts
+            .insert_scheduled(&alert, &shard_prefixes)
+            .await?;
+        self.metrics.alerts_scheduled.inc();
+        Ok(ScheduleResult {
+            alert_id: alert.id.0.to_string(),
+            status: AlertStatus::Scheduled,
+            send_at: alert.created_at,
+            shards_targeted: shard_prefixes.len(),
+        })
+    }
+
+    /// Sends the scheduled alerts that are due at `now`, and tries again the
+    /// shards that failed before. Returns how many alerts it took.
+    pub async fn send_due(&self, now: DateTime<Utc>) -> Result<usize, AppError> {
+        let due = self
+            .alerts
+            .claim_due(now, chrono::Duration::seconds(SEND_LEASE_SECS), SEND_BATCH)
+            .await?;
+        let taken = due.len();
+        stream::iter(due)
+            .for_each_concurrent(4, |item| self.send_claimed(item))
             .await;
+        Ok(taken)
+    }
 
-        let result = summarize(alert.id, shard_prefixes.len(), published, failed_shards);
+    /// Publishes a claimed alert, as it is now (an update may have come in
+    /// since it was due), to the shards it has not reached yet.
+    async fn send_claimed(&self, due: DueAlert) {
+        let alert = &due.record.alert;
+        let payload = match serde_json::to_vec(alert) {
+            Ok(payload) => payload,
+            Err(e) => {
+                tracing::error!(alert_id = %alert.id.0, error = ?e, "scheduled alert cannot be encoded");
+                return;
+            }
+        };
+        let (published, failed) = self.publish(&due.shards, &payload).await;
+        let published_count = published.len();
+        self.count_and_record(alert, published).await;
+        let retry_at = Utc::now() + chrono::Duration::seconds(SEND_RETRY_SECS);
+        if let Err(e) = self.alerts.finish_send(alert.id, &failed, retry_at).await {
+            // The lease runs out and the alert is sent again: devices
+            // de-duplicate by id, so a repeat is harmless and a loss is not.
+            tracing::warn!(alert_id = %alert.id.0, error = ?e, "scheduled alert sent, but recording it failed; it will be sent again");
+            return;
+        }
+        if failed.is_empty() {
+            self.metrics.scheduled_alerts_sent.inc();
+            tracing::info!(alert_id = %alert.id.0, shards = published_count, "scheduled alert sent");
+        } else {
+            tracing::warn!(
+                alert_id = %alert.id.0,
+                failed_shards = ?failed,
+                retry_in_secs = SEND_RETRY_SECS,
+                "scheduled alert not published to every shard; trying those again"
+            );
+        }
+    }
 
-        self.metrics.alerts_dispatched.inc();
-        self.metrics
-            .alert_target_shards
-            .observe(shard_prefixes.len() as f64);
-        self.metrics
-            .alert_dispatch_duration
-            .observe_duration(started.elapsed());
-
-        Ok(result)
+    /// Runs `send_due` every `SCHEDULE_POLL` on this coordinator. Every
+    /// coordinator runs one; the database makes sure each alert is taken by
+    /// one of them.
+    pub fn spawn_scheduler(self) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(SCHEDULE_POLL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut failing = false;
+            loop {
+                ticker.tick().await;
+                // A full batch means more may be due: carry on at once.
+                loop {
+                    match self.send_due(Utc::now()).await {
+                        Ok(taken) => {
+                            if failing {
+                                tracing::info!("scheduled alerts can be read again");
+                                failing = false;
+                            }
+                            if taken < SEND_BATCH as usize {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            // Once per outage, not once a second.
+                            if !failing {
+                                tracing::warn!(error = ?e, "cannot read scheduled alerts; trying again every second");
+                                failing = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        })
     }
 
     /// The alert, its audit trail and what workers actually delivered.
@@ -358,6 +496,19 @@ impl AlertDispatchService {
     pub async fn recent(&self, limit: i64) -> Result<Vec<AlertRecord>, AppError> {
         self.alerts.recent_alerts(limit).await
     }
+}
+
+/// What a change to an alert that no device has yet did: nothing was
+/// published.
+fn not_published(record: &AlertRecord) -> Result<LifecycleResult, AppError> {
+    Ok(LifecycleResult {
+        alert_id: record.alert.id.0.to_string(),
+        status: record.status,
+        revision: record.alert.revision,
+        shards_targeted: 0,
+        shards_published: 0,
+        failed_shards: Vec::new(),
+    })
 }
 
 #[cfg(test)]

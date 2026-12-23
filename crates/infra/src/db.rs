@@ -587,6 +587,8 @@ pub struct DeliveryRecord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AlertStatus {
+    /// Waiting for its `send_at`; no device has it yet.
+    Scheduled,
     Active,
     Expired,
     Cancelled,
@@ -601,6 +603,20 @@ pub struct AlertRecord {
     pub status: AlertStatus,
     pub cancelled_at: Option<DateTime<Utc>>,
     pub cancel_reason: Option<String>,
+    /// When a scheduled alert is due. Absent for one sent at once.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub send_at: Option<DateTime<Utc>>,
+    /// When a scheduled alert was taken to be sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sent_at: Option<DateTime<Utc>>,
+}
+
+impl AlertRecord {
+    /// A scheduled alert that no device can have had yet: it was cancelled
+    /// or changed before it was due.
+    pub fn never_sent(&self) -> bool {
+        self.send_at.is_some() && self.sent_at.is_none()
+    }
 }
 
 /// What an update changes; None leaves a field as it is.
@@ -609,12 +625,24 @@ pub struct AlertChanges {
     pub severity: Option<AlertSeverity>,
     pub title: Option<String>,
     pub message: Option<String>,
-    pub expires_at: Option<DateTime<Utc>>,
+    /// Counted from now for an alert that was sent, and from its send time
+    /// for one that is still scheduled. Checked by the caller.
+    pub expires_in_seconds: Option<i64>,
+    /// A new send time; only for an alert that is still scheduled.
+    pub send_at: Option<DateTime<Utc>>,
+}
+
+/// A scheduled alert a coordinator has taken to send, with the shards it
+/// still has to reach.
+#[derive(Debug, Clone)]
+pub struct DueAlert {
+    pub record: AlertRecord,
+    pub shards: Vec<String>,
 }
 
 const ALERT_COLUMNS: &str =
     "id, center_lat, center_lon, radius_meters, polygon, severity, title, message, \
-     created_at, expires_at, revision, updated_at, cancelled_at, cancel_reason";
+     created_at, expires_at, revision, updated_at, cancelled_at, cancel_reason, send_at, sent_at";
 
 #[derive(Clone)]
 pub struct AlertRepository {
@@ -627,11 +655,22 @@ impl AlertRepository {
     }
 
     pub async fn insert_alert(&self, alert: &Alert) -> Result<(), AppError> {
+        self.insert(alert, None).await
+    }
+
+    /// Stores an alert to be sent at its `created_at` to `shards`; the
+    /// scheduler (`claim_due`) sends it.
+    pub async fn insert_scheduled(&self, alert: &Alert, shards: &[String]) -> Result<(), AppError> {
+        self.insert(alert, Some(shards)).await
+    }
+
+    async fn insert(&self, alert: &Alert, scheduled: Option<&[String]>) -> Result<(), AppError> {
+        let send_at = scheduled.map(|_| alert.created_at);
         sqlx::query(
             r#"
             INSERT INTO alerts (id, center_lat, center_lon, radius_meters, severity, title, message,
-                                created_at, expires_at, polygon)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                                created_at, expires_at, polygon, send_at, retry_at, pending_shards)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, $12)
             "#,
         )
         .bind(alert.id.0)
@@ -644,22 +683,43 @@ impl AlertRepository {
         .bind(alert.created_at)
         .bind(alert.expires_at)
         .bind(alert.polygon.as_ref().map(sqlx::types::Json))
+        .bind(send_at)
+        .bind(scheduled)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
         Ok(())
     }
 
-    /// Makes the next revision of an alert that still applies at `now`.
-    /// `Conflict` if it was cancelled or has expired. The check and the
-    /// change are one statement, so of two updates at the same moment each
-    /// gets its own revision, and none can follow a cancellation.
+    /// Changes an alert. One that is still scheduled is changed in place: no
+    /// device has it, so it stays at revision 1. One that was sent gets its
+    /// next revision, if it still applies at `now`. `Conflict` if it was
+    /// cancelled or has expired, or for a new send time once it was sent.
     pub async fn update_alert(
         &self,
         id: AlertId,
         changes: &AlertChanges,
         now: DateTime<Utc>,
     ) -> Result<AlertRecord, AppError> {
+        if let Some(record) = self.update_scheduled(id, changes, now).await? {
+            return Ok(record);
+        }
+        if changes.send_at.is_some() {
+            let record = self.get_alert(id).await?;
+            return Err(AppError::Conflict(format!(
+                "alert {} {} and its send time can no longer be changed",
+                id.0,
+                match record.status {
+                    AlertStatus::Cancelled => "was cancelled",
+                    AlertStatus::Expired => "has expired",
+                    _ => "was already sent",
+                }
+            )));
+        }
+        let expires_at = changes
+            .expires_in_seconds
+            .map(|seconds| domain::alert::expiry_after(now, seconds))
+            .transpose()?;
         // The time always moves forward, also when two coordinators' clocks
         // disagree: devices compare it with their replay cursor.
         let updated = sqlx::query_as::<_, AlertRow>(sqlx::AssertSqlSafe(format!(
@@ -672,6 +732,7 @@ impl AlertRepository {
                 revision = revision + 1,
                 updated_at = GREATEST($6, COALESCE(updated_at, created_at) + INTERVAL '1 microsecond')
             WHERE id = $1 AND cancelled_at IS NULL AND (expires_at IS NULL OR expires_at > $6)
+              AND (send_at IS NULL OR sent_at IS NOT NULL)
             RETURNING {ALERT_COLUMNS}
             "#
         )))
@@ -679,7 +740,7 @@ impl AlertRepository {
         .bind(changes.severity.map(|s| s.as_str()))
         .bind(&changes.title)
         .bind(&changes.message)
-        .bind(changes.expires_at)
+        .bind(expires_at)
         .bind(now)
         .fetch_optional(&self.pool)
         .await
@@ -699,6 +760,118 @@ impl AlertRepository {
         }
     }
 
+    /// Changes an alert that is still waiting to be sent; None if it is not
+    /// (it was sent, cancelled or never scheduled). A new send time moves the
+    /// expiry with it, so the alert applies for as long as before. The row
+    /// lock orders this against `claim_due`: the scheduler sends either the
+    /// old content or the new, never half of each.
+    async fn update_scheduled(
+        &self,
+        id: AlertId,
+        changes: &AlertChanges,
+        now: DateTime<Utc>,
+    ) -> Result<Option<AlertRecord>, AppError> {
+        let row = sqlx::query_as::<_, AlertRow>(sqlx::AssertSqlSafe(format!(
+            r#"
+            UPDATE alerts SET
+                severity = COALESCE($2, severity),
+                title = COALESCE($3, title),
+                message = COALESCE($4, message),
+                expires_at = CASE
+                    WHEN $5::bigint IS NOT NULL
+                        THEN COALESCE($6, created_at) + $5::bigint * INTERVAL '1 second'
+                    ELSE expires_at + (COALESCE($6, created_at) - created_at)
+                END,
+                created_at = COALESCE($6, created_at),
+                send_at = COALESCE($6, send_at),
+                retry_at = COALESCE($6, retry_at)
+            WHERE id = $1 AND send_at IS NOT NULL AND sent_at IS NULL AND cancelled_at IS NULL
+            RETURNING {ALERT_COLUMNS}
+            "#
+        )))
+        .bind(id.0)
+        .bind(changes.severity.map(|s| s.as_str()))
+        .bind(&changes.title)
+        .bind(&changes.message)
+        .bind(changes.expires_in_seconds)
+        .bind(changes.send_at)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        row.map(|row| row.record(now)).transpose()
+    }
+
+    /// Takes up to `limit` scheduled alerts that are due at `now` and have
+    /// shards left to reach, and hides them from other coordinators for
+    /// `lease`. SKIP LOCKED lets several coordinators share the work without
+    /// waiting for each other or sending one alert twice. The first claim
+    /// marks the alert sent: from then on it is changed and cancelled like
+    /// any other. A coordinator that stops before `finish_send` leaves the
+    /// alert to be taken again once the lease ends.
+    pub async fn claim_due(
+        &self,
+        now: DateTime<Utc>,
+        lease: chrono::Duration,
+        limit: i64,
+    ) -> Result<Vec<DueAlert>, AppError> {
+        let rows = sqlx::query_as::<_, DueRow>(sqlx::AssertSqlSafe(format!(
+            r#"
+            UPDATE alerts SET
+                sent_at = COALESCE(sent_at, $1),
+                retry_at = $2
+            WHERE id IN (
+                SELECT id FROM alerts
+                WHERE pending_shards IS NOT NULL AND retry_at <= $1
+                  AND cancelled_at IS NULL AND (expires_at IS NULL OR expires_at > $1)
+                ORDER BY retry_at
+                LIMIT $3
+                FOR UPDATE SKIP LOCKED
+            )
+            RETURNING {ALERT_COLUMNS}, pending_shards
+            "#
+        )))
+        .bind(now)
+        .bind(now + lease)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(DueAlert {
+                    record: row.alert.record(now)?,
+                    shards: row.pending_shards.unwrap_or_default(),
+                })
+            })
+            .collect()
+    }
+
+    /// Records the outcome of sending a claimed alert: the shards that still
+    /// failed are tried again at `retry_at`; with none left the alert is
+    /// done. A cancellation in the meantime has cleared the shards and stays.
+    pub async fn finish_send(
+        &self,
+        id: AlertId,
+        failed_shards: &[String],
+        retry_at: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        sqlx::query(
+            r#"
+            UPDATE alerts SET
+                pending_shards = CASE WHEN cardinality($2::text[]) = 0 THEN NULL ELSE $2::text[] END,
+                retry_at = $3
+            WHERE id = $1 AND pending_shards IS NOT NULL
+            "#,
+        )
+        .bind(id.0)
+        .bind(failed_shards)
+        .bind(retry_at)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
     /// Cancels an alert. Cancelling it again changes nothing and returns the
     /// first cancellation, so a caller can repeat a request that did not
     /// reach every shard.
@@ -715,7 +888,8 @@ impl AlertRepository {
                 cancelled_at = COALESCE(
                     cancelled_at,
                     GREATEST($3, COALESCE(updated_at, created_at) + INTERVAL '1 microsecond')
-                )
+                ),
+                pending_shards = NULL
             WHERE id = $1
             RETURNING {ALERT_COLUMNS}
             "#
@@ -865,6 +1039,15 @@ struct AlertRow {
     updated_at: Option<DateTime<Utc>>,
     cancelled_at: Option<DateTime<Utc>>,
     cancel_reason: Option<String>,
+    send_at: Option<DateTime<Utc>>,
+    sent_at: Option<DateTime<Utc>>,
+}
+
+#[derive(sqlx::FromRow)]
+struct DueRow {
+    #[sqlx(flatten)]
+    alert: AlertRow,
+    pending_shards: Option<Vec<String>>,
 }
 
 impl AlertRow {
@@ -886,6 +1069,8 @@ impl AlertRow {
         };
         let status = if self.cancelled_at.is_some() {
             AlertStatus::Cancelled
+        } else if self.send_at.is_some() && self.sent_at.is_none() {
+            AlertStatus::Scheduled
         } else if alert.is_expired(now) {
             AlertStatus::Expired
         } else {
@@ -896,6 +1081,8 @@ impl AlertRow {
             status,
             cancelled_at: self.cancelled_at,
             cancel_reason: self.cancel_reason,
+            send_at: self.send_at,
+            sent_at: self.sent_at,
         })
     }
 }

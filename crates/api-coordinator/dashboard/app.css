@@ -65,7 +65,7 @@ section:last-child { border-bottom: 0; }
 
 label { display: block; margin: 8px 0 2px; font-weight: 600; }
 
-input[type="text"], input[type="password"], select {
+input[type="text"], input[type="password"], input[type="datetime-local"], select {
   width: 100%;
   box-sizing: border-box;
   padding: 6px 8px;
