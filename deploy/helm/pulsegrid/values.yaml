@@ -82,7 +82,8 @@ coordinator:
     # https://<dashboard host>/dashboard/auth/callback, registered at the
     # provider.
     redirectUrl: ""
-    # group=role,... (roles: viewer, dispatcher, admin).
+    # group=role,... (roles: viewer, dispatcher, admin). group=role@acme is
+    # for the organisation acme only.
     roleMap: ""
     roleClaim: groups
     scopes: openid profile email

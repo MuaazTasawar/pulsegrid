@@ -15,6 +15,7 @@ A deployment had one owner. Every operator saw every alert and every device, and
 - **An alert of an organisation reaches only its devices.** An alert of no organisation reaches every device, also those of organisations: a deployment run by a national service can warn everyone.
 - **An operator without an organisation runs the whole deployment**, as every operator did before. They see everything and may make alerts and enrolment keys for any organisation by naming it (`"org": "acme"`).
 - **An operator of an organisation sees and changes only what belongs to it**: alerts, devices, enrolment keys, the live stream and its operators' entries in the audit trail. Anything else is answered `404`, as if it did not exist. What concerns everyone (ending all dashboard sessions, asking a worker who holds a device) is `403`.
+- **People who sign in get their organisation from their group** at the identity provider: `OIDC_ROLE_MAP=acme-ops=dispatcher@acme`. A session is for one organisation or for the whole deployment, so what a person sees and sends is never a mixture; someone with a role in several chooses when they sign in. A role in the whole deployment counts in every organisation.
 - **The worker decides who gets an alert** from the device's record in Redis, which the coordinator writes, never from what the device says. Alerts of all organisations share the subjects and the stream of a shard.
 - **A replay filters by organisation while it reads.** It keeps the newest 500 alerts of a shard, and these are the newest 500 *for this device*, so one organisation that sends a lot cannot push out what another's devices missed.
 
@@ -24,7 +25,8 @@ A deployment had one owner. Every operator saw every alert and every device, and
 - Devices and alerts from before belong to no organisation. [Security](../security.md#several-organisations) says how to hand existing devices to one.
 - Organisations share the machines. The limits on requests are per address, not per organisation, so one that sends very many alerts slows the others down.
 - `/metrics` counts everything together, and must not be shown to operators of an organisation.
-- People who sign in to the dashboard through the identity provider are operators of the whole deployment for now.
+- All organisations share one identity provider. One of their own for each would need a set of `OIDC_*` settings for each; today it means signing in through a provider that federates theirs.
+- A session limited to an organisation is stored in a form that coordinators of the version before cannot read. During an upgrade they refuse it, where otherwise they would take it for a session of the whole deployment.
 
 ## Alternatives
 

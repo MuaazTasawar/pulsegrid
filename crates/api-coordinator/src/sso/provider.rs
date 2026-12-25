@@ -17,7 +17,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 
-use super::config::SsoConfig;
+use super::config::{Access, SsoConfig};
 
 /// Why a sign-in did not work. The text is for logs; people see a short,
 /// general message.
@@ -33,6 +33,8 @@ pub enum SsoError {
     UnknownState,
     #[error("{0} has no PulseGrid role")]
     NoRole(String),
+    #[error("the person has a role in several organisations and has to choose")]
+    Choose(Vec<Access>),
     #[error("{0}")]
     Store(String),
 }
@@ -384,9 +386,17 @@ pub fn identity_from_claims(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sso::config::Resolved;
     use domain::OperatorRole;
     use serde_json::json;
     use std::collections::BTreeMap;
+
+    fn ops() -> Access {
+        Access {
+            role: OperatorRole::Dispatcher,
+            org: None,
+        }
+    }
 
     fn config() -> SsoConfig {
         SsoConfig {
@@ -396,7 +406,7 @@ mod tests {
             redirect_url: "https://api.example.com/dashboard/auth/callback".into(),
             scopes: "openid".into(),
             role_claim: "groups".into(),
-            role_map: BTreeMap::from([("ops".into(), OperatorRole::Dispatcher)]),
+            role_map: BTreeMap::from([("ops".into(), ops())]),
             session_ttl_secs: 3600,
         }
     }
@@ -429,8 +439,8 @@ mod tests {
         assert_eq!(id.display, "sso:ayesha");
         assert_eq!(id.groups, ["ops", "other"]);
         assert_eq!(
-            c.role_for(id.groups.iter().map(String::as_str)),
-            Some(OperatorRole::Dispatcher)
+            c.access_for(id.groups.iter().map(String::as_str), None),
+            Resolved::One(ops())
         );
 
         let email_only =

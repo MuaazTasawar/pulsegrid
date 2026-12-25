@@ -141,7 +141,7 @@ async fn identify_request(
     let operator = Operator {
         name: Arc::from(session.name.as_str()),
         role: session.role,
-        scope: Scope::everything(),
+        scope: session.scope(),
         expires_at: Some(session.expires_at),
         request_id: request_id(headers),
     };

@@ -6,9 +6,11 @@
 //! 2. The provider sends the browser back to `/dashboard/auth/callback`
 //!    with a code. The `state` is taken out of Redis (so a callback works
 //!    once), the code is exchanged, and the ID token is checked.
-//! 3. The person's groups are mapped to a role (`OIDC_ROLE_MAP`). With a
-//!    role, a session is made: a random cookie value, whose SHA-256 is the
-//!    key of the session in Redis. Without one, they are not let in.
+//! 3. The person's groups are mapped to a role (`OIDC_ROLE_MAP`), in the
+//!    whole deployment or in one organisation. With a role, a session is
+//!    made: a random cookie value, whose SHA-256 is the key of the session
+//!    in Redis. Without one, they are not let in. Someone with a role in
+//!    several organisations is asked which one, and signs in again to it.
 //!
 //! The operator gate accepts the session cookie wherever it accepts an
 //! operator key. A request that changes something and is authenticated by
@@ -21,12 +23,13 @@ pub mod provider;
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use domain::OperatorRole;
+use domain::{OperatorRole, Scope};
 use infra::SsoStore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub use config::SsoConfig;
+use config::Resolved;
+pub use config::{Access, SsoConfig, Wanted};
 use provider::{random_token, Provider, SsoError};
 
 /// How long a started sign-in may take.
@@ -41,15 +44,62 @@ pub struct Session {
     /// `sso:<name>`: what the audit trail and the dashboard show.
     pub name: String,
     pub role: OperatorRole,
+    /// The organisation the session is limited to; None for the whole
+    /// deployment. Kept beside the other fields, see [`Session::to_stored`].
+    #[serde(skip)]
+    pub org: Option<String>,
     pub subject: String,
     pub expires_at: DateTime<Utc>,
     pub generation: u64,
+}
+
+/// A session limited to an organisation, as it is stored. A coordinator of a
+/// version that does not know organisations finds none of the fields it
+/// needs and refuses the session, where with an extra field it would have
+/// let the person into the whole deployment.
+#[derive(Serialize, Deserialize)]
+struct OrgSession {
+    org: String,
+    session: Session,
+}
+
+impl Session {
+    /// What the person may see and change.
+    pub fn scope(&self) -> Scope {
+        match &self.org {
+            Some(org) => Scope::org(org),
+            None => Scope::everything(),
+        }
+    }
+
+    fn to_stored(&self) -> Result<String, serde_json::Error> {
+        match &self.org {
+            Some(org) => serde_json::to_string(&OrgSession {
+                org: org.clone(),
+                session: self.clone(),
+            }),
+            None => serde_json::to_string(self),
+        }
+    }
+
+    fn from_stored(stored: &str) -> Option<Self> {
+        if let Ok(OrgSession { org, session }) = serde_json::from_str(stored) {
+            return Some(Self {
+                org: Some(org),
+                ..session
+            });
+        }
+        serde_json::from_str(stored).ok()
+    }
 }
 
 #[derive(Serialize, Deserialize)]
 struct PendingLogin {
     nonce: String,
     verifier: String,
+    /// `org=` of the login link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    org: Option<String>,
 }
 
 fn store_err(e: impl std::fmt::Display) -> SsoError {
@@ -128,12 +178,14 @@ impl Sso {
         hex(&Sha256::digest(cookie.as_bytes()))
     }
 
-    /// Step 1: returns the URL to send the browser to.
-    pub async fn start_login(&self) -> Result<String, SsoError> {
+    /// Step 1: returns the URL to send the browser to. `org` is what the
+    /// person asks to sign in to, already checked with [`Wanted::parse`].
+    pub async fn start_login(&self, org: Option<String>) -> Result<String, SsoError> {
         let started = self.provider.start().await?;
         let pending = serde_json::to_string(&PendingLogin {
             nonce: started.nonce,
             verifier: started.verifier,
+            org,
         })
         .map_err(store_err)?;
         if !self
@@ -166,19 +218,23 @@ impl Sso {
             .provider
             .finish(code, &pending.nonce, &pending.verifier)
             .await?;
-        let role = self
-            .config()
-            .role_for(identity.groups.iter().map(String::as_str))
-            .ok_or_else(|| SsoError::NoRole(identity.display.clone()))?;
+        let wanted = pending.org.as_deref().and_then(Wanted::parse);
+        let groups = identity.groups.iter().map(String::as_str);
+        let access = match self.config().access_for(groups, wanted.as_ref()) {
+            Resolved::One(access) => access,
+            Resolved::Choose(choices) => return Err(SsoError::Choose(choices)),
+            Resolved::Nothing => return Err(SsoError::NoRole(identity.display)),
+        };
         let session = Session {
             name: identity.display,
-            role,
+            role: access.role,
+            org: access.org,
             subject: identity.subject,
             expires_at: Utc::now() + ChronoDuration::seconds(self.config().session_ttl_secs as i64),
             generation: self.store.generation().await.map_err(store_err)?,
         };
         let cookie = random_token(32);
-        let value = serde_json::to_string(&session).map_err(store_err)?;
+        let value = session.to_stored().map_err(store_err)?;
         self.store
             .put_session(&Self::key(&cookie), &value, self.config().session_ttl_secs)
             .await
@@ -196,7 +252,7 @@ impl Sso {
         else {
             return Ok(None);
         };
-        let Ok(session) = serde_json::from_str::<Session>(&value) else {
+        let Some(session) = Session::from_stored(&value) else {
             return Ok(None);
         };
         if session.expires_at <= Utc::now() {
@@ -242,7 +298,13 @@ mod tests {
             redirect_url: redirect.into(),
             scopes: "openid".into(),
             role_claim: "groups".into(),
-            role_map: BTreeMap::from([("ops".into(), OperatorRole::Dispatcher)]),
+            role_map: BTreeMap::from([(
+                "ops".into(),
+                Access {
+                    role: OperatorRole::Dispatcher,
+                    org: None,
+                },
+            )]),
             session_ttl_secs: 3600,
         };
         // A pool that is never used by these tests.
@@ -280,6 +342,33 @@ mod tests {
             None
         );
         assert_eq!(s.cookie_value(""), None);
+    }
+
+    #[test]
+    fn a_stored_session_keeps_its_organisation() {
+        let everywhere = Session {
+            name: "sso:ayesha".into(),
+            role: OperatorRole::Admin,
+            org: None,
+            subject: "u-1".into(),
+            expires_at: Utc::now(),
+            generation: 3,
+        };
+        let stored = everywhere.to_stored().unwrap();
+        assert_eq!(Session::from_stored(&stored).unwrap(), everywhere);
+        assert_eq!(everywhere.scope(), Scope::everything());
+
+        let acme = Session {
+            org: Some("acme".into()),
+            ..everywhere
+        };
+        let stored = acme.to_stored().unwrap();
+        assert_eq!(Session::from_stored(&stored).unwrap(), acme);
+        assert_eq!(acme.scope(), Scope::org("acme"));
+        // As a coordinator from before organisations reads it: not at all,
+        // rather than as an admin of the whole deployment.
+        assert!(serde_json::from_str::<Session>(&stored).is_err());
+        assert_eq!(Session::from_stored("{}"), None);
     }
 
     #[test]

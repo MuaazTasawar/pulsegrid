@@ -42,7 +42,7 @@ All JSON errors from the coordinator have the shape `{"error": "<message>"}`. "O
 | `GET /dashboard/stream` | operator (viewer) | Server-Sent Events of delivery reports |
 | `GET /dashboard/devices` | operator (viewer) | Registered devices inside a circle or polygon |
 | `GET /dashboard/sso` | none | `{"sso":true}` when sign-in is on; the page then shows a Sign in button |
-| `GET /dashboard/login` | none | `303` to the identity provider, with a fresh state, nonce and PKCE challenge. `404` when sign-in is off |
+| `GET /dashboard/login` | none | `303` to the identity provider, with a fresh state, nonce and PKCE challenge. `?org=acme` signs in to that [organisation](security.md#several-organisations) and `?org=*` to the whole deployment, for people with a role in several; without it they are asked. `404` when sign-in is off |
 | `GET /dashboard/auth/callback` | none | Where the provider sends the browser back. On success: the session cookie and `303` to `/dashboard`. A plain-text page otherwise: `400` (expired, reused or incomplete link), `401` (token not valid), `403` (no group with a role), `503` (provider unreachable) |
 | `POST /dashboard/logout` | operator (viewer) | Ends this session and clears its cookie; `{"logout_url":"..."}` is the provider's own sign-out page, or `null` |
 | `GET /dashboard/whoami` | operator (viewer) | The key's operator, role and expiry |
@@ -308,8 +308,8 @@ A key is `pgek_` and 43 random characters. Only its SHA-256 hash is stored, so t
 |---|---|---|
 | `GET /dashboard`, `/dashboard/app.js`, `/dashboard/app.css` | none | Static, embedded in the binary; the page carries a strict Content-Security-Policy |
 | `GET /dashboard/stream` | operator (viewer) | Server-Sent Events. One `delivery` event per shard per alert; a client that falls behind gets a `lagged` event with the number of events it missed |
-| `GET /dashboard/devices?lat=&lon=&radius_meters=` or `?polygon=lat,lon;lat,lon;...` | operator (viewer) | Registered devices inside the circle or polygon (put <code>&#124;</code> between several polygons), **at most 500** (the `limit` parameter can only lower that) |
-| `GET /dashboard/whoami` | operator (viewer) | `{"operator":"dan","role":"dispatcher","expires_at":"2027-04-01T00:00:00Z"}` (`expires_at` is `null` for a key that never expires). The page shows it and turns off sending for a viewer. |
+| `GET /dashboard/devices?lat=&lon=&radius_meters=` or `?polygon=lat,lon;lat,lon;...` | operator (viewer) | Registered devices inside the circle or polygon (put <code>&#124;</code> between several polygons), **at most 500** (the `limit` parameter can only lower that). `org` limits them to the devices of one organisation |
+| `GET /dashboard/whoami` | operator (viewer) | `{"operator":"dan","role":"dispatcher","org":null,"expires_at":"2027-04-01T00:00:00Z"}` (`org` is `null` for an operator of the whole deployment, `expires_at` is `null` for a key that never expires). The page shows it and turns off sending for a viewer. |
 
 ```jsonc
 // event: delivery   (data is one JSON object)

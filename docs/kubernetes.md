@@ -136,7 +136,7 @@ The chart does not run NATS, Redis or Postgres in production. Run them highly av
 
 ## Dashboard sign-in
 
-Set `coordinator.sso.enabled=true` with `issuerUrl`, `clientId`, `redirectUrl` (`https://<dashboard host>/dashboard/auth/callback`, registered at the provider) and `roleMap` (`pg-ops=dispatcher,pg-admins=admin`), and the client secret in `secrets.oidcClientSecret`. The chart refuses to render if one of them is missing. Sessions are in Redis, so every coordinator replica accepts every session. What the settings mean is in [Configuration](configuration.md), and how sign-in is secured is in [Security](security.md).
+Set `coordinator.sso.enabled=true` with `issuerUrl`, `clientId`, `redirectUrl` (`https://<dashboard host>/dashboard/auth/callback`, registered at the provider) and `roleMap` (`pg-ops=dispatcher,pg-admins=admin`, or `acme-ops=dispatcher@acme` for a role in one organisation), and the client secret in `secrets.oidcClientSecret`. The chart refuses to render if one of them is missing. Sessions are in Redis, so every coordinator replica accepts every session. What the settings mean is in [Configuration](configuration.md), and how sign-in is secured is in [Security](security.md).
 
 ## Checking a release
 

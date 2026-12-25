@@ -61,7 +61,7 @@ and one **test crate**:
 
 | Crate | Role |
 |---|---|
-| `integration-tests` (`tests/`) | 92 integration and end-to-end tests that start real Postgres, Redis and NATS with `testcontainers`, and, for the end-to-end ones, run the real coordinator and worker in-process. |
+| `integration-tests` (`tests/`) | 93 integration and end-to-end tests that start real Postgres, Redis and NATS with `testcontainers`, and, for the end-to-end ones, run the real coordinator and worker in-process. |
 
 ---
 

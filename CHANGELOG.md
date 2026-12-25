@@ -4,6 +4,11 @@ What changed, grouped by milestone. There are no numbered releases: `main` is al
 
 ## Unreleased
 
+- **Phase 67, sign-in for each organisation:**
+  - `OIDC_ROLE_MAP` takes `group=role@organisation`, so people who sign in to the dashboard work in the organisation of their group. A role without `@` is for the whole deployment, as before. Someone with a role in several is asked where they want to work; `/dashboard/login?org=acme` goes there directly.
+  - The dashboard shows whoever runs the deployment which organisation an alert is for, and lets them send one to a single organisation and show only its devices on the map (`GET /dashboard/devices?org=`). Operators of an organisation are told that only its devices get their alerts. Connecting with another operator's key clears what the page showed the one before.
+  - After limiting a group to an organisation, end the sessions from before with `POST /admin/sessions/revoke`. See [Several organisations](docs/security.md#several-organisations).
+
 - **Phase 66, several organisations on one deployment:**
   - An operator key can belong to an organisation: `ann;org=acme:<key>`. Its operator sees and changes only that organisation's alerts, devices, enrolment keys, live deliveries and audit entries; anything else is answered `404`. Keys without `org` run the whole deployment, as before.
   - Devices belong to the organisation of the enrolment key they registered with. An organisation's alert, its updates and its cancellation reach only its devices, live and by replay. An alert without one still reaches everyone.

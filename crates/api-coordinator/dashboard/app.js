@@ -40,6 +40,9 @@ const els = {
   title: $('title'),
   message: $('message'),
   language: $('language'),
+  orgControls: $('org-controls'),
+  org: $('org'),
+  orgNote: $('org-note'),
   translations: $('translations'),
   addTranslation: $('add-translation'),
   expires: $('expires'),
@@ -261,12 +264,13 @@ function ripple(alert) {
 
 const alerts = new Map(); // alert_id -> record, oldest first
 let maySend = false; // whether this key or session may send and cancel
+let wholeDeployment = false; // whether it is limited to no organisation
 
 function alertRecord(id) {
   let record = alerts.get(id);
   if (!record) {
     record = {
-      id, title: null, center: null, radius: 0, rippled: false,
+      id, title: null, org: null, center: null, radius: 0, rippled: false,
       status: 'active', expiresAt: null, sendAt: null, cancelling: false,
       delivered: 0, dropped: 0, filteredOut: 0, shards: new Set(), maxUs: 0,
     };
@@ -285,6 +289,7 @@ function maybeRipple(record) {
 
 function onDelivery(t) {
   const record = alertRecord(t.alert_id);
+  if (t.org) record.org = t.org;
   flashShard(t);
   if (t.kind === 'cancellation') record.status = 'cancelled';
   else if (record.status === 'scheduled') record.status = 'active'; // it went out
@@ -324,6 +329,7 @@ async function loadRecent() {
     for (const alert of (await response.json()).reverse()) {
       const record = alertRecord(alert.id);
       record.title = alert.title;
+      record.org = alert.org || null;
       if (record.status !== 'cancelled') record.status = alert.status;
       record.expiresAt = alert.expires_at ? Date.parse(alert.expires_at) : null;
       record.sendAt = alert.send_at ? Date.parse(alert.send_at) : null;
@@ -382,6 +388,15 @@ function renderLog() {
       ? 'no deliveries seen by this page'
       : 'delivered ' + record.delivered + ', dropped ' + record.dropped +
       ', shards ' + record.shards.size + ', slowest fan-out ' + record.maxUs + ' \u00b5s';
+
+    // An operator of an organisation only ever sees their own.
+    if (wholeDeployment && record.org) {
+      const org = document.createElement('span');
+      org.className = 'org';
+      org.textContent = record.org;
+      org.title = 'Only for the devices of ' + record.org;
+      name.append(' ', org);
+    }
 
     const status = statusOf(record);
     const state = document.createElement('div');
@@ -453,6 +468,11 @@ function readTranslations() {
   return translations;
 }
 
+// The organisation typed in, by an operator who may name one.
+function chosenOrg() {
+  return wholeDeployment ? els.org.value.trim() : '';
+}
+
 async function sendAlert() {
   if (!haveCredentials()) { els.result.textContent = 'Sign in or enter the operator key first.'; return; }
 
@@ -465,6 +485,7 @@ async function sendAlert() {
     message: els.message.value.trim() || 'Sent from the dashboard',
   };
   if (els.language.value.trim()) body.language = els.language.value.trim();
+  if (chosenOrg()) body.org = chosenOrg();
   const translations = readTranslations();
   if (typeof translations === 'string') { els.result.textContent = translations; return; }
   if (Object.keys(translations).length > 0) {
@@ -507,6 +528,7 @@ async function sendAlert() {
     }
     const record = alertRecord(data.alert_id);
     record.title = body.title;
+    record.org = body.org || null;
     record.center = area.center;
     record.radius = area.radius;
     const sentAt = sendAt ? sendAt.getTime() : Date.now();
@@ -554,6 +576,10 @@ async function showDevices() {
       radius_meters: String(area.fields.radius_meters),
     });
 
+  // The devices that an alert sent now would be for.
+  const org = chosenOrg();
+  if (org) query.set('org', org);
+
   els.showDevices.disabled = true;
   els.devicesNote.textContent = 'Loading\u2026';
   try {
@@ -570,7 +596,7 @@ async function showDevices() {
         radius: 3, color: '#1f6feb', weight: 1, fillOpacity: 0.8, interactive: false,
       }).addTo(deviceLayer);
     }
-    els.devicesNote.textContent = data.devices.length + ' devices shown' +
+    els.devicesNote.textContent = data.devices.length + ' devices ' + (org ? 'of ' + org + ' ' : '') + 'shown' +
       (data.truncated ? ' (capped at ' + data.limit + '; more exist in this area)' : '') + '.';
   } catch (error) {
     els.devicesNote.textContent = 'Could not load devices: ' + error.message;
@@ -623,6 +649,24 @@ async function readEvents(body, signal) {
 
 function setStatus(text) { els.status.textContent = text; }
 
+// Who the alerts and devices on the page were loaded for.
+let shownTo = null;
+
+// What one operator loaded must not stay on the screen for the next, who may
+// belong to another organisation.
+function forgetOthers(who) {
+  if (shownTo !== null && shownTo !== who) {
+    alerts.clear();
+    renderLog();
+    deviceLayer.clearLayers();
+    els.devicesNote.textContent = '';
+    els.result.textContent = '';
+    els.logNote.textContent = '';
+    els.org.value = '';
+  }
+  shownTo = who;
+}
+
 // Shows who the key belongs to and its role, and turns off sending for a
 // viewer key. The server checks the role on every request anyway; this only
 // saves the operator a refused click.
@@ -630,17 +674,26 @@ async function showIdentity() {
   els.identity.textContent = '';
   els.sendNote.hidden = true;
   els.send.disabled = false;
+  els.orgControls.hidden = true;
+  els.orgNote.hidden = true;
   maySend = false;
+  wholeDeployment = false;
   try {
     const response = await fetch('/dashboard/whoami', { headers: authHeaders() });
     if (!response.ok) return false;
     const me = await response.json();
+    forgetOthers(JSON.stringify([me.operator, me.org]));
     let text = 'Signed in as ' + me.operator + ' (' + me.role + (me.org ? ', ' + me.org : '') + ')';
     if (me.expires_at) {
       text += (signedIn ? '; session ends ' : '; key expires ') + new Date(me.expires_at).toLocaleString();
     }
     els.identity.textContent = text + '.';
     maySend = me.role !== 'viewer';
+    wholeDeployment = !me.org;
+    els.orgControls.hidden = !wholeDeployment;
+    els.orgNote.hidden = wholeDeployment;
+    els.orgNote.textContent = wholeDeployment ? '' :
+      'Only the devices of ' + me.org + ' get your alerts.';
     if (!maySend) {
       els.sendNote.hidden = false;
       els.send.disabled = true;
@@ -724,7 +777,10 @@ async function signOut() {
   els.signOut.hidden = true;
   els.signIn.hidden = false;
   els.identity.textContent = '';
+  els.orgControls.hidden = true;
+  els.orgNote.hidden = true;
   maySend = false;
+  wholeDeployment = false;
   renderLog();
   setStatus('signed out');
 }

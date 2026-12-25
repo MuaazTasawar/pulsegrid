@@ -124,6 +124,8 @@ pub struct DevicesQuery {
     #[validate(length(max = 30000))]
     pub polygon: Option<String>,
     pub limit: Option<i64>,
+    /// Only the devices of this organisation: those its alert would reach.
+    pub org: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -146,6 +148,7 @@ pub async fn devices(
         .validate()
         .map_err(|e| AppError::Validation(e.to_string()))?;
 
+    let scope = operator.scope.within(query.org.as_deref())?;
     let limit = clamp_device_limit(query.limit);
     // Ask for one more than the limit to learn whether the list was cut.
     let mut found = match (&query.polygon, query.lat, query.lon, query.radius_meters) {
@@ -154,7 +157,7 @@ pub async fn devices(
             let shard_prefixes = polygon::shard_prefixes(&polygons)?;
             state
                 .device_repo
-                .list_in_polygons(&shard_prefixes, &polygons, limit + 1, &operator.scope)
+                .list_in_polygons(&shard_prefixes, &polygons, limit + 1, &scope)
                 .await?
         }
         (None, Some(lat), Some(lon), Some(radius)) => {
@@ -162,7 +165,7 @@ pub async fn devices(
             let shard_prefixes = geo::shard_prefixes_for_radius(&center, radius)?;
             state
                 .device_repo
-                .list_in_circle(&shard_prefixes, &center, radius, limit + 1, &operator.scope)
+                .list_in_circle(&shard_prefixes, &center, radius, limit + 1, &scope)
                 .await?
         }
         _ => {
@@ -241,6 +244,7 @@ mod tests {
             radius_meters: Some(5000.0),
             polygon: None,
             limit: None,
+            org: None,
         };
         assert!(ok.validate().is_ok());
 
@@ -256,6 +260,7 @@ mod tests {
                 radius_meters: Some(radius),
                 polygon: None,
                 limit: None,
+                org: None,
             };
             assert!(bad.validate().is_err(), "{lat} {lon} {radius}");
         }

@@ -1,7 +1,10 @@
 //! Dashboard sign-in through the identity provider (see [`crate::sso`]).
 
 use axum::extract::{Query, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, LOCATION, SET_COOKIE};
+use axum::http::header::{
+    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, LOCATION, SET_COOKIE,
+    X_CONTENT_TYPE_OPTIONS,
+};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -11,7 +14,9 @@ use serde_json::json;
 use crate::errors::ApiError;
 use crate::extractors::operator_auth::Operator;
 use crate::services::audit_service::AuditAction;
+use crate::sso::config::WHOLE_DEPLOYMENT;
 use crate::sso::provider::SsoError;
+use crate::sso::{Access, Wanted};
 use crate::AppState;
 
 /// A short page for the person in the browser. Plain text, so nothing from
@@ -28,6 +33,44 @@ fn page(status: StatusCode, text: &str) -> Response {
         .into_response()
 }
 
+/// Asks someone with a role in several organisations which one to work in.
+/// The only page here that is HTML: it holds nothing but role names and
+/// organisation names, which are letters, digits and `-`.
+fn choice_page(choices: &[Access]) -> Response {
+    let links: String = choices
+        .iter()
+        .map(|access| {
+            let (value, name) = match &access.org {
+                Some(org) => (org.as_str(), org.as_str()),
+                None => (WHOLE_DEPLOYMENT, "The whole deployment"),
+            };
+            let role = access.role;
+            format!("<li><a href=\"/dashboard/login?org={value}\">{name}</a> ({role})</li>\n")
+        })
+        .collect();
+    let html = format!(
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+         <title>PulseGrid: choose where to work</title>\n</head>\n<body>\n\
+         <h1>Where do you want to work?</h1>\n\
+         <p>Your account has a role in more than one place, and a session is for one of them. \
+         To change it later, sign out and sign in again.</p>\n<ul>\n{links}</ul>\n</body>\n</html>\n"
+    );
+    (
+        [
+            (CONTENT_TYPE, "text/html; charset=utf-8"),
+            (
+                CONTENT_SECURITY_POLICY,
+                "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+            ),
+            (X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (CACHE_CONTROL, "no-store"),
+        ],
+        html,
+    )
+        .into_response()
+}
+
 fn not_configured() -> Response {
     page(
         StatusCode::NOT_FOUND,
@@ -40,12 +83,26 @@ pub async fn sso_status(State(state): State<AppState>) -> Json<serde_json::Value
     Json(json!({ "sso": state.sso.is_some() }))
 }
 
-/// `GET /dashboard/login` (open): sends the browser to the provider.
-pub async fn login(State(state): State<AppState>) -> Response {
+#[derive(Debug, Deserialize)]
+pub struct Login {
+    /// An organisation, or `*` for the whole deployment.
+    org: Option<String>,
+}
+
+/// `GET /dashboard/login` (open): sends the browser to the provider. With
+/// `?org=`, to sign in to that organisation.
+pub async fn login(State(state): State<AppState>, Query(query): Query<Login>) -> Response {
     let Some(sso) = &state.sso else {
         return not_configured();
     };
-    match sso.start_login().await {
+    if query
+        .org
+        .as_deref()
+        .is_some_and(|o| Wanted::parse(o).is_none())
+    {
+        return page(StatusCode::BAD_REQUEST, "This sign-in link is not valid.");
+    }
+    match sso.start_login(query.org).await {
         Ok(url) => (
             StatusCode::SEE_OTHER,
             [(LOCATION, url.as_str()), (CACHE_CONTROL, "no-store")],
@@ -107,7 +164,7 @@ pub async fn callback(
             let operator = Operator {
                 name: session.name.as_str().into(),
                 role: session.role,
-                scope: domain::Scope::everything(),
+                scope: session.scope(),
                 expires_at: Some(session.expires_at),
                 request_id: headers
                     .get("x-request-id")
@@ -129,13 +186,17 @@ pub async fn callback(
                 .into_response()
         }
         Err(SsoError::NoRole(who)) => {
-            tracing::warn!(person = %who, "signed in at the provider, but no group maps to a role");
+            tracing::warn!(person = %who, "signed in at the provider, but no group maps to a role there");
             metrics.inc("no_role");
             page(
                 StatusCode::FORBIDDEN,
-                "You signed in, but your account is in no group that has a PulseGrid role. \
+                "You signed in, but your account is in no group that has a PulseGrid role here. \
                  Ask an administrator to add you to one.",
             )
+        }
+        Err(SsoError::Choose(choices)) => {
+            metrics.inc("choose_org");
+            choice_page(&choices)
         }
         Err(SsoError::UnknownState) => {
             metrics.inc("unknown_state");

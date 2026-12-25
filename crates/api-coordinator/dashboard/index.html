@@ -48,6 +48,12 @@
         <button id="clear-corners" type="button">Clear corners</button>
       </div>
 
+      <div id="org-controls" hidden>
+        <label for="org">Only for the devices of an organisation (optional)</label>
+        <input id="org" type="text" maxlength="32" placeholder="everyone" autocapitalize="off" autocomplete="off" spellcheck="false">
+      </div>
+      <p id="org-note" class="muted" hidden></p>
+
       <label for="severity">Severity</label>
       <select id="severity">
         <option value="info">info</option>

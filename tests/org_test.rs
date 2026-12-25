@@ -6,6 +6,7 @@ mod common;
 
 use std::time::Duration;
 
+use common::oidc::{browser, sign_in, sign_in_with, MockProvider};
 use common::{Dependencies, Device, Socket, Stack};
 use reqwest::Method;
 use serde_json::{json, Value};
@@ -317,4 +318,127 @@ async fn an_operator_sees_and_changes_nothing_of_another_organisation() {
     let revoke = format!("/admin/devices/{}/revoke", bolt.id);
     let (status, _) = send_as(&stack, BOLT, Method::POST, &revoke, None).await;
     assert_eq!(status, 204);
+}
+
+/// A request of a signed-in browser.
+async fn browse(
+    person: &reqwest::Client,
+    stack: &Stack,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> (u16, Value) {
+    let mut request = person
+        .request(method, stack.url(path))
+        .header("X-PulseGrid-CSRF", "1");
+    if let Some(body) = body {
+        request = request.json(&body);
+    }
+    let response = request.send().await.expect("request");
+    let status = response.status().as_u16();
+    (status, response.json().await.unwrap_or(Value::Null))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn people_sign_in_to_the_organisation_of_their_group() {
+    let provider = MockProvider::start().await;
+    let mut settings = provider.settings();
+    settings.retain(|(name, _)| *name != "OIDC_ROLE_MAP");
+    settings.push((
+        "OIDC_ROLE_MAP",
+        "watch=viewer,acme-admins=admin@acme,bolt-ops=dispatcher@bolt".to_owned(),
+    ));
+    let keys = format!(
+        "{},ann;org=acme:{ACME},ben;org=bolt:{BOLT}",
+        common::operator_keys()
+    );
+    let stack = Stack::start_on(Dependencies {
+        shared_settings: vec![("OPERATOR_API_KEYS", keys)],
+        coordinator_settings: settings,
+        ..Default::default()
+    })
+    .await;
+    let base = stack.coordinator.base.clone();
+    let (acme, _) = enrol(&stack, ACME).await;
+    let (bolt, _) = enrol(&stack, BOLT).await;
+    let mut acme_socket = stack.connect(&acme).await;
+    let mut bolt_socket = stack.connect(&bolt).await;
+    acme_socket.finish_replay().await;
+    bolt_socket.finish_replay().await;
+    let bolts = dispatch(&stack, BOLT, "bolt").await;
+    assert_eq!(title(&mut bolt_socket, SOON).await.unwrap(), "bolt");
+
+    // One group, one organisation: straight in, and only there.
+    provider.sign_in_as("u-1", "aisha", &["acme-admins"]);
+    let aisha = browser();
+    assert_eq!(sign_in(&aisha, &base).await.status(), 303);
+    let (_, me) = browse(&aisha, &stack, Method::GET, "/dashboard/whoami", None).await;
+    assert_eq!((&me["org"], &me["role"]), (&json!("acme"), &json!("admin")));
+    let (_, seen) = browse(&aisha, &stack, Method::GET, "/alerts", None).await;
+    assert_eq!(seen, json!([]));
+    let path = format!("/alerts/{}/cancel", bolts["alert_id"].as_str().unwrap());
+    let (status, _) = browse(&aisha, &stack, Method::POST, &path, None).await;
+    assert_eq!(status, 404);
+    let body = Some(alert("from aisha"));
+    let (status, sent) = browse(&aisha, &stack, Method::POST, "/alerts", body).await;
+    assert_eq!((status, &sent["devices_in_radius"]), (200, &json!(1)));
+    assert_eq!(title(&mut acme_socket, SOON).await.unwrap(), "from aisha");
+    assert!(title(&mut bolt_socket, QUIET).await.is_none());
+    // An admin, but not of everyone's sessions. The entries are acme's.
+    let everyone = "/admin/sessions/revoke";
+    let (status, _) = browse(&aisha, &stack, Method::POST, everyone, None).await;
+    assert_eq!(status, 403);
+    let (_, trail) = send_as(&stack, ACME, Method::GET, "/admin/audit", None).await;
+    let entries = trail.as_array().unwrap();
+    assert!(entries
+        .iter()
+        .any(|e| e["operator"] == "sso:aisha" && e["action"] == "session.start"));
+    let elsewhere = sign_in_with(&aisha, &base, "/dashboard/login?org=bolt").await;
+    assert_eq!(elsewhere.status(), 403, "no role in bolt");
+
+    // Several: asked first, and there is no session until they have chosen.
+    provider.sign_in_as("u-2", "omar", &["watch", "acme-admins", "bolt-ops"]);
+    let omar = browser();
+    let asked = sign_in(&omar, &base).await;
+    assert_eq!(asked.status(), 200);
+    assert!(asked.headers().get("set-cookie").is_none());
+    let page = asked.text().await.unwrap();
+    for link in ["org=*", "org=acme", "org=bolt"] {
+        let link = format!("href=\"/dashboard/login?{link}\"");
+        assert!(page.contains(&link), "{link} missing from {page}");
+    }
+    let (status, _) = browse(&omar, &stack, Method::GET, "/dashboard/whoami", None).await;
+    assert_eq!(status, 401);
+    for (choice, org, role) in [
+        ("bolt", json!("bolt"), "dispatcher"),
+        ("*", Value::Null, "viewer"),
+        ("acme", json!("acme"), "admin"),
+    ] {
+        let link = format!("/dashboard/login?org={choice}");
+        assert_eq!(sign_in_with(&omar, &base, &link).await.status(), 303);
+        let (_, me) = browse(&omar, &stack, Method::GET, "/dashboard/whoami", None).await;
+        assert_eq!((&me["org"], &me["role"]), (&org, &json!(role)));
+    }
+    let bad = omar
+        .get(stack.url("/dashboard/login?org=Not%20Valid"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 400);
+
+    // The map shows whoever runs the deployment the devices of the
+    // organisation they are about to warn, and others only their own.
+    let area = format!(
+        "/dashboard/devices?lat={}&lon={}&radius_meters=3000",
+        CENTER.0, CENTER.1
+    );
+    let count = |body: &Value| body["devices"].as_array().map(Vec::len);
+    let (_, all) = stack.operator_send(Method::GET, &area, None).await;
+    assert_eq!(count(&all), Some(2));
+    let of_acme = format!("{area}&org=acme");
+    let (_, some) = stack.operator_send(Method::GET, &of_acme, None).await;
+    assert_eq!(count(&some), Some(1));
+    assert_eq!(some["devices"][0]["id"], json!(acme.id));
+    let (status, _) = send_as(&stack, BOLT, Method::GET, &of_acme, None).await;
+    assert_eq!(status, 403);
 }

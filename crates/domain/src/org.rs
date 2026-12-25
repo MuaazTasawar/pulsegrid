@@ -75,6 +75,15 @@ impl Scope {
         Ok(requested.or(self.org_name()).map(str::to_owned))
     }
 
+    /// This scope limited to the organisation that a request names, if it
+    /// names one. An operator of an organisation can only name their own.
+    pub fn within(&self, requested: Option<&str>) -> Result<Self, AppError> {
+        Ok(match self.owner_for(requested)? {
+            Some(org) => Self::org(&org),
+            None => Self::everything(),
+        })
+    }
+
     /// Refuses operators of one organisation what concerns all of them.
     pub fn require_everything(&self) -> Result<(), AppError> {
         match self.0 {
@@ -138,5 +147,16 @@ mod tests {
             all.owner_for(Some("Not Valid")),
             Err(AppError::Validation(_))
         ));
+    }
+
+    #[test]
+    fn a_scope_narrows_but_never_widens() {
+        let all = Scope::everything();
+        let acme = Scope::org("acme");
+        assert_eq!(all.within(None).unwrap(), all);
+        assert_eq!(all.within(Some("acme")).unwrap(), acme);
+        assert_eq!(acme.within(None).unwrap(), acme);
+        assert_eq!(acme.within(Some("acme")).unwrap(), acme);
+        assert!(acme.within(Some("bolt")).is_err());
     }
 }

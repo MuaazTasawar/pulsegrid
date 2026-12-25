@@ -347,8 +347,17 @@ pub fn location(response: &reqwest::Response) -> String {
 /// provider, and back to the coordinator's callback. Returns the callback's
 /// response.
 pub async fn sign_in(browser: &reqwest::Client, coordinator: &str) -> reqwest::Response {
+    sign_in_with(browser, coordinator, "/dashboard/login").await
+}
+
+/// The same from another link to the login page (one with `?org=`).
+pub async fn sign_in_with(
+    browser: &reqwest::Client,
+    coordinator: &str,
+    link: &str,
+) -> reqwest::Response {
     let start = browser
-        .get(format!("{coordinator}/dashboard/login"))
+        .get(format!("{coordinator}{link}"))
         .send()
         .await
         .unwrap();
