@@ -2,7 +2,9 @@ use axum::routing::{delete, post, put};
 use axum::Router;
 
 use crate::config::RateLimits;
-use crate::handlers::devices::{delete_me, heartbeat, register, update_location, ws_ticket};
+use crate::handlers::devices::{
+    delete_me, heartbeat, register, renew_token, update_location, ws_ticket,
+};
 use crate::middleware::rate_limit::with_limit;
 use crate::AppState;
 
@@ -19,6 +21,7 @@ pub fn router(limits: &RateLimits) -> Router<AppState> {
         Router::new()
             .route("/devices/location", put(update_location))
             .route("/devices/heartbeat", post(heartbeat))
+            .route("/devices/token", post(renew_token))
             .route("/devices/ws-ticket", post(ws_ticket))
             .route("/devices/me", delete(delete_me)),
         limits.location,

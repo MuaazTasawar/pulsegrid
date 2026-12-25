@@ -73,6 +73,8 @@ pub enum ServerMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+    /// The answer to a device's `ping`.
+    Pong,
 }
 
 /// What the alert subjects (`alerts.geo.<shard>`) and the stream behind them
@@ -140,6 +142,10 @@ pub enum ClientMessage {
         alert_id: Uuid,
         created_at: DateTime<Utc>,
     },
+    /// Asks for a `pong`, so that a device can tell a dead connection from
+    /// a quiet one. The worker's own protocol-level pings do not help it:
+    /// browsers and most mobile runtimes answer those without telling the app.
+    Ping,
 }
 
 /// What a delivery report is about.
@@ -270,6 +276,9 @@ mod tests {
         let raw = r#"{"type":"ack","alert_id":"29be0c7d-3a52-4b0e-9d1e-7f1f0c6b9a11","created_at":"2026-10-21T10:15:30Z"}"#;
         let m: ClientMessage = serde_json::from_str(raw).unwrap();
         assert!(matches!(m, ClientMessage::Ack { .. }));
+        let ping: ClientMessage = serde_json::from_str(r#"{"type":"ping"}"#).unwrap();
+        assert_eq!(ping, ClientMessage::Ping);
+        assert_eq!(ServerMessage::Pong.to_json(), r#"{"type":"pong"}"#);
         assert!(serde_json::from_str::<ClientMessage>(r#"{"type":"nope"}"#).is_err());
     }
 }

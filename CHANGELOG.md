@@ -4,6 +4,12 @@ What changed, grouped by milestone. There are no numbered releases: `main` is al
 
 ## Unreleased
 
+- **Phase 65, device client library:**
+  - [`clients/js`](clients/js/README.md): registers a device, keeps it connected, follows its shard, and hands an app each alert once, acknowledged only after the app has handled it. No dependencies, with TypeScript types and a file store for Node.
+  - `POST /devices/token` gives a device a new token before the old one expires. Until now a device was refused 30 days after it had registered. `POST /devices/register` also answers `token_expires_in_secs`.
+  - A device may send `{"type":"ping"}` over its WebSocket and gets `{"type":"pong"}`, so an app can tell a dead connection from a quiet one.
+  - CI runs the client's tests, alone and against the real services, with Node 22. See [ADR 0020](docs/adr/0020-a-device-client-library.md).
+
 - **Phase 64, areas of several shapes and across longitude 180:**
   - `POST /alerts` takes `polygons`, up to 20 polygons with 500 corners together, for one alert that covers, say, several islands. Devices inside any of them get it. The whole area must fit within 500 km of its centre.
   - A polygon may cross longitude 180: an edge takes the shorter way round. It was refused before.

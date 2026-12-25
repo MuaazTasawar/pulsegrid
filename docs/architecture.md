@@ -39,7 +39,7 @@ flowchart TB
         WN["fanout-worker N<br/>leases other prefixes"]
     end
 
-    D1 -- "register, ws-ticket" --> API
+    D1 -- "register, ws-ticket, token" --> API
     D2 -- "PUT /devices/location" --> API
     OP -- "POST /alerts (X-API-Key)" --> API
     DASH -- "SSE /dashboard/stream" --> API
@@ -125,6 +125,8 @@ sequenceDiagram
     API->>API: issue device token (HS256 or EdDSA)
     API-->>C: 200 {device_id, token, shard_prefix, ...}
 ```
+
+The token expires (after 30 days by default). A device renews it before that with `POST /devices/token`. The [JavaScript client](../clients/js/README.md) does this, and the steps below, for an app.
 
 The device's **location record in Redis** is what the worker later trusts when the device connects; the client never tells the worker where it is.
 

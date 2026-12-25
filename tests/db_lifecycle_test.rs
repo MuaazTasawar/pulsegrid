@@ -268,7 +268,10 @@ async fn device_heartbeat_delete_and_retention_purge() {
     assert_eq!(repo.purge_inactive(cutoff, 1).await.unwrap(), 0);
     assert_eq!(repo.count_all().await.unwrap(), 1);
 
-    // touch refreshes last_seen and rejects unknown devices.
+    // touch refreshes last_seen and rejects unknown devices. The first touch
+    // is there so that both times come from Postgres: its clock can be a
+    // little behind this machine's.
+    repo.touch(fresh.id).await.unwrap();
     let before = repo.find_by_id(fresh.id).await.unwrap().last_seen;
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     repo.touch(fresh.id).await.unwrap();

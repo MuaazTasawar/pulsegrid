@@ -55,11 +55,13 @@ two **libraries** shared by those programs:
 | `domain` | Pure business logic with no I/O: types, validation, tokens, geohash routing, the wire protocol shared by coordinator and worker. |
 | `infra` | Adapters for Postgres, Redis, and NATS / JetStream. |
 
+a **client library** for devices, in JavaScript: [`clients/js`](clients/js/README.md),
+
 and one **test crate**:
 
 | Crate | Role |
 |---|---|
-| `integration-tests` (`tests/`) | 88 integration and end-to-end tests that start real Postgres, Redis and NATS with `testcontainers`, and, for the end-to-end ones, run the real coordinator and worker in-process. |
+| `integration-tests` (`tests/`) | 90 integration and end-to-end tests that start real Postgres, Redis and NATS with `testcontainers`, and, for the end-to-end ones, run the real coordinator and worker in-process. |
 
 ---
 
@@ -148,6 +150,7 @@ The **control plane** (the coordinator) is stateless and can be scaled freely; t
 - **Rust**, version pinned by `rust-toolchain.toml` (currently 1.97). `rustup` installs it automatically the first time you build.
 - **Docker** with Compose v2 (infrastructure, the integration tests, and the optional container build).
 - **PowerShell** for the helper scripts in `scripts/` (Windows PowerShell 5.1 or PowerShell 7). Everything they do can be done with `curl`; see [Smoke test](#smoke-test).
+- **Node 22** or later, only for the tests of the JavaScript client.
 - Optional: [`websocat`](https://github.com/vi/websocat) for opening a WebSocket by hand.
 
 ### Run locally
@@ -370,6 +373,7 @@ These are listed so no one mistakes the system for something it isn't.
 - [x] Controlled device registration with enrolment keys that expire, run out and can be revoked with their devices
 - [x] Failures under load: a worker, Redis and NATS killed every night with thousands of devices connected, and the recovery measured
 - [x] Polygon alert areas, drawn on the dashboard and delivered to exactly the shape drawn
+- [x] A JavaScript client library for devices, which can also renew their token and notice a dead connection
 - [x] Areas of several shapes in one alert, also across longitude 180
 - [x] Alerts in several languages, each device getting the text in its own
 - [x] Scheduled alerts, sent once at their time by whichever coordinator is up, and changed or called off until then

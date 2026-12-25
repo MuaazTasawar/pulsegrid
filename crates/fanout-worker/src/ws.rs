@@ -10,7 +10,7 @@ use axum::Json;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use domain::device::Location;
-use domain::ClientMessage;
+use domain::{ClientMessage, ServerMessage};
 use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -262,11 +262,12 @@ async fn write_cursor(state: &WorkerState, device_id: Uuid, cursor: DateTime<Utc
     }
 }
 
-/// Handles a text frame from the device. The only message it understands is
-/// an acknowledgement; anything else is counted and ignored.
+/// Handles a text frame from the device: an acknowledgement or a ping.
+/// Anything else is counted and ignored.
 async fn on_client_text(
     state: &WorkerState,
     device_id: Uuid,
+    conn_id: u64,
     batcher: &Mutex<AckBatcher>,
     text: &str,
 ) {
@@ -274,7 +275,21 @@ async fn on_client_text(
         state.replay_metrics.bad_messages.inc();
         return;
     };
-    let ClientMessage::Ack { created_at, .. } = message;
+    let created_at = match message {
+        ClientMessage::Ack { created_at, .. } => created_at,
+        ClientMessage::Ping => {
+            // The sender is looked up each time and not kept: the queue must
+            // close when a newer connection takes this one's place. If the
+            // queue is full, what is in it shows the device that it is alive.
+            if let Some(sender) = state.registry.sender_for(&device_id, conn_id) {
+                let _ = sender.try_send(Outbound::Control {
+                    text: ServerMessage::Pong.to_json(),
+                    close: false,
+                });
+            }
+            return;
+        }
+    };
 
     let outcome = batcher.lock().unwrap_or_else(|e| e.into_inner()).offer(
         created_at,
@@ -404,7 +419,7 @@ async fn handle_socket(socket: WebSocket, state: WorkerState, device_id: Uuid, a
                     Ok(Message::Close(_)) | Err(_) => break,
                     Ok(Message::Text(text)) => {
                         last_activity.store(now_ms(), Ordering::Relaxed);
-                        on_client_text(&state, device_id, &batcher, text.as_str()).await;
+                        on_client_text(&state, device_id, conn_id, &batcher, text.as_str()).await;
                     }
                     Ok(_) => last_activity.store(now_ms(), Ordering::Relaxed),
                 }

@@ -194,6 +194,20 @@ impl DeviceService {
         self.publish_location(&device).await
     }
 
+    /// Issues a new token to a device whose present one is still good, so
+    /// that a device in use never has to register again. The old token stays
+    /// valid until it expires: if the answer is lost, the device can still
+    /// ask again. Like a ticket, it is refused by the database too.
+    pub async fn renew_token(&self, device_id: Uuid) -> Result<String, AppError> {
+        let device = self.p.repo.find_active_by_id(DeviceId(device_id)).await?;
+        self.p.signer.issue(device.id.0)
+    }
+
+    /// How long a token issued now is valid.
+    pub fn token_lifetime_secs(&self) -> i64 {
+        self.p.signer.ttl_hours() * 3600
+    }
+
     /// Issues a single-use ticket for opening the device's WebSocket.
     pub async fn issue_ws_ticket(&self, device_id: Uuid) -> Result<WsTicket, AppError> {
         // A revoked device is refused here even if Redis has forgotten the

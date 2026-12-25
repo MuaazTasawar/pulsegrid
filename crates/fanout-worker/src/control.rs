@@ -63,6 +63,7 @@ pub fn handle_control(registry: &ConnectionRegistry, subject: &str, payload: &[u
         // Cancellations go to whole shards, with the alerts.
         ServerMessage::ReplayComplete { .. }
         | ServerMessage::ShardMoved { .. }
+        | ServerMessage::Pong
         | ServerMessage::AlertCancelled { .. } => Handled::Ignored,
     }
 }

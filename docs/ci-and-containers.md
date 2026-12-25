@@ -31,8 +31,8 @@ flowchart LR
 | Job | What it does |
 |---|---|
 | **Format and lint** | `cargo fmt --all -- --check`, then `cargo clippy --workspace --all-targets -- -D warnings` |
-| **Unit tests** | `cargo test --workspace --exclude integration-tests`: the unit tests and the property tests |
-| **Integration and end-to-end tests** | `cargo test -p integration-tests` on GitHub's Ubuntu runners, which have Docker; each test starts its own containers, so this is the slowest job |
+| **Unit tests** | `cargo test --workspace --exclude integration-tests`: the unit tests and the property tests; then `npm test` in `clients/js`, the tests of the JavaScript client |
+| **Integration and end-to-end tests** | `cargo test -p integration-tests` on GitHub's Ubuntu runners, which have Docker; each test starts its own containers, so this is the slowest job. One of them runs the JavaScript client, with Node 22 |
 | **Fuzzing** | Builds the targets in `fuzz/` with a pinned nightly toolchain (cargo-fuzz needs one) and runs each for 60 seconds, starting from its seeds in `fuzz/seeds/`. If a target crashes, the job fails and prints the crashing input in base64 |
 | **Deployment files** | `shellcheck` on the deploy and backup scripts; the tests of `deploy/deploy.sh` (against a fake `docker`) and of the backup and restore scripts (against fake Postgres tools); `docker compose config` for the base file and both overlays; `caddy validate` on the Caddyfile; `promtool check config` and `promtool test rules` for Prometheus and its alert rules; `amtool check-config` for Alertmanager |
 | **Helm chart in kind** | Installs Helm and kind (pinned by SHA-256), lints the chart, checks that bad values are refused for the right reason, builds the image, installs the chart in a kind cluster with two coordinators, two worker groups and in-cluster dependencies, runs `helm test`, runs `scripts/smoke.ps1` through port-forwards, then restarts a worker group and tests again. See [Kubernetes](kubernetes.md#how-ci-tests-the-chart) |

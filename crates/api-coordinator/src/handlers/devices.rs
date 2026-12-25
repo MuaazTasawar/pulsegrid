@@ -26,6 +26,8 @@ pub struct RegisterDeviceRequest {
 pub struct RegisterDeviceResponse {
     pub device_id: String,
     pub token: String,
+    /// How long the token is valid. Renew it before (`POST /devices/token`).
+    pub token_expires_in_secs: i64,
     pub shard_prefix: String,
     /// Base WebSocket URL of the fanout-worker instance that currently
     /// owns this device's shard. None if no worker has registered
@@ -75,6 +77,7 @@ pub async fn register(
     Ok(Json(RegisterDeviceResponse {
         device_id: device.id.to_string(),
         token,
+        token_expires_in_secs: state.device_service.token_lifetime_secs(),
         shard_prefix: device.shard_prefix,
         ws_url,
     })
@@ -140,6 +143,23 @@ pub async fn heartbeat(
 ) -> Result<StatusCode, ApiError> {
     state.device_service.heartbeat(auth.device_id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Serialize)]
+pub struct TokenResponse {
+    pub token: String,
+    pub token_expires_in_secs: i64,
+}
+
+/// `POST /devices/token`: a new token for a device that still has a valid one.
+pub async fn renew_token(
+    State(state): State<AppState>,
+    auth: AuthDevice,
+) -> Result<Json<TokenResponse>, ApiError> {
+    Ok(Json(TokenResponse {
+        token: state.device_service.renew_token(auth.device_id).await?,
+        token_expires_in_secs: state.device_service.token_lifetime_secs(),
+    }))
 }
 
 #[derive(Debug, Serialize)]

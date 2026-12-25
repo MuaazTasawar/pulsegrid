@@ -48,6 +48,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Unit tests of every crate except the integration suite
         run: cargo test --workspace --exclude integration-tests --no-fail-fast
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Tests of the JavaScript client
+        working-directory: clients/js
+        run: npm test
 
   integration:
     name: Integration and end-to-end tests
@@ -59,6 +65,10 @@ jobs:
         with:
           toolchain: "1.97"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # client_test runs the JavaScript client as a program of its own.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
       # These tests start their own Postgres, Redis and NATS with
       # testcontainers; GitHub's Ubuntu runners have Docker.
       - name: Integration tests

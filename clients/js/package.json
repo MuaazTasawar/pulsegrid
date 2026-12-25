@@ -1,0 +1,15 @@
+{
+  "name": "pulsegrid-client",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Keeps a device connected to PulseGrid and hands its alerts to your app.",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": { "types": "./index.d.ts", "default": "./index.js" },
+    "./file-store": { "types": "./file-store.d.ts", "default": "./file-store.js" }
+  },
+  "files": ["index.js", "index.d.ts", "file-store.js", "file-store.d.ts", "README.md"],
+  "engines": { "node": ">=22" },
+  "scripts": { "test": "node --test \"**/*.test.js\"" }
+}

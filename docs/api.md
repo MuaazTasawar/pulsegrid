@@ -5,6 +5,7 @@
 Every HTTP and WebSocket endpoint of the coordinator and the worker.
 
 - [POST /devices/register](#post-devicesregister)
+- [POST /devices/token](#post-devicestoken)
 - [POST /devices/ws-ticket](#post-devicesws-ticket)
 - [PUT /devices/location](#put-deviceslocation)
 - [DELETE /devices/me](#delete-devicesme)
@@ -24,6 +25,7 @@ All JSON errors from the coordinator have the shape `{"error": "<message>"}`. "O
 | Method and path | Auth | Purpose |
 |---|---|---|
 | `POST /devices/register` | enrolment key when `DEVICE_ENROLMENT=key` (rate limited) | Register a device, get a token |
+| `POST /devices/token` | device | Gives the device a new token before the old one expires |
 | `POST /devices/ws-ticket` | device | Get a one-time WebSocket ticket and the worker's URL |
 | `PUT /devices/location` | device | Update the device's position |
 | `DELETE /devices/me` | device | Deregister the device |
@@ -62,6 +64,7 @@ Registers a device at a location and issues its token. **Rate limit:** default 5
 {
   "device_id": "c8b00808-8462-459f-ac73-f59dbbe28f32",
   "token": "eyJ0eXAi...",
+  "token_expires_in_secs": 2592000,
   "shard_prefix": "tkrt"
 }
 ```
@@ -73,6 +76,21 @@ Registers a device at a location and issues its token. **Rate limit:** default 5
 | `401` | No enrolment key when one is needed, or a key that is unknown, revoked, expired or used up. The answer does not say which. |
 | `429` | Rate limit exceeded |
 | `500` | Database or other internal failure |
+
+## `POST /devices/token`
+
+Gives the device a new token. **Requires** `Authorization: Bearer <token>` with a token that is still valid, so renew it well before it expires; after that the device must register again. The old token keeps working until its own expiry. Revoking or deleting the device ends both.
+
+```jsonc
+// Response 200
+{ "token": "eyJ0eXAi...", "token_expires_in_secs": 2592000 }
+```
+
+| Status | When |
+|---|---|
+| `200` | Renewed |
+| `401` | Missing, invalid or expired token, or the device was revoked or deleted |
+| `429` | Rate limit exceeded |
 
 ## `POST /devices/ws-ticket`
 
@@ -323,14 +341,19 @@ After the upgrade the worker first sends any replayed alerts as binary frames, t
 | Direction | Frame | Content |
 |---|---|---|
 | server → device | binary | One alert as UTF-8 JSON (`id`, `center`, `radius_meters`, `severity`, `title`, `message`, `created_at`, and, if they apply, `language`, `translations`, `polygon` or `polygons`, `expires_at`, `revision`, `updated_at`) |
-| server → device | text | `{"type":"replay_complete","replayed":N}`, `{"type":"shard_changed","shard_prefix":"…","ws_url":"…"}`, `{"type":"shard_moved","shard_prefix":"…"}`, `{"type":"revoked"}`, `{"type":"alert_cancelled","alert_id":"…","cancelled_at":"…","reason":"…"}` (`reason` may be left out) |
+| server → device | text | `{"type":"replay_complete","replayed":N}`, `{"type":"shard_changed","shard_prefix":"…","ws_url":"…"}`, `{"type":"shard_moved","shard_prefix":"…"}`, `{"type":"revoked"}`, `{"type":"pong"}`, `{"type":"alert_cancelled","alert_id":"…","cancelled_at":"…","reason":"…"}` (`reason` may be left out) |
 | device → server | text | `{"type":"ack","alert_id":"…","created_at":"…"}`: echo the alert's `id` and the time of what you received: `updated_at` if the alert has one, otherwise `created_at`, or a cancellation's `cancelled_at`. The worker stores it as the replay cursor |
+| device → server | text | `{"type":"ping"}`: answered with `{"type":"pong"}`. For apps that cannot see the protocol's own pings, as in browsers: no answer means that the connection is dead. Every 30 s is enough |
 | both | ping / pong / close | The worker pings every 25 s, closes a connection silent for 90 s, and answers a client's close handshake |
 | device → server | any | A message or frame over 16 KiB closes the connection; acknowledgements are about 100 bytes |
 
 **Language.** Add `&lang=<tag>` to the URL (`ur`, `pt-BR`; `pt_BR` works too) to get alerts in that language, live and replayed. The alert then has one title and message, and `language` says what they are in, if known. Without `lang`, or with one that is not a language tag, the alert comes with all its `translations`, and the device can choose. Give it on every connection: it is not remembered.
 
+The [JavaScript client](../clients/js/README.md) does all of the following, and the reconnecting, for you.
+
 **What a device must do with alerts:**
+
+- Acknowledge only after `replay_complete`: until then a new alert can arrive before older ones that were missed, and its acknowledgement would say that those had arrived too. Then acknowledge the newest.
 
 - The same `id` can arrive more than once. Keep the one with the highest `revision` (no `revision` means 1).
 - Stop showing an alert at its `expires_at`.
