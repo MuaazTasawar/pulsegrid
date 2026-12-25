@@ -52,6 +52,9 @@ pub struct Device {
     pub shard_prefix: String,
     pub registered_at: DateTime<Utc>,
     pub last_seen: DateTime<Utc>,
+    /// The organisation it belongs to: that of the enrolment key it
+    /// registered with.
+    pub org: Option<String>,
 }
 
 impl Device {
@@ -69,6 +72,7 @@ impl Device {
             shard_prefix,
             registered_at: now,
             last_seen: now,
+            org: None,
         })
     }
 

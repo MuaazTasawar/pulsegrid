@@ -1,5 +1,5 @@
 use domain::device::Location;
-use domain::{AppError, Device, DeviceId, ServerMessage, TokenSigner};
+use domain::{AppError, Device, DeviceId, Scope, ServerMessage, TokenSigner};
 use infra::redis::DeviceLocationRecord;
 use infra::{
     DeviceLocationStore, DeviceRepository, EnrolmentKeyRepository, RevocationStore, ShardRegistry,
@@ -70,6 +70,7 @@ impl DeviceService {
                     lat: device.location.lat,
                     lon: device.location.lon,
                     shard_prefix: device.shard_prefix.clone(),
+                    org: device.org.clone(),
                 },
                 self.p.location_ttl_secs,
             )
@@ -96,15 +97,17 @@ impl DeviceService {
         enrolment_key: Option<&str>,
     ) -> Result<(Device, String), AppError> {
         let location = Location::new(lat, lon)?;
-        let device = Device::register(location)?;
+        let mut device = Device::register(location)?;
 
         let key_id = match enrolment_key {
             Some(key) => {
                 if !looks_like_key(key) {
                     return Err(AppError::Unauthorized);
                 }
-                let key_id = self.p.enrolment_keys.enrol(&device, &hash_key(key)).await?;
-                Some(key_id.ok_or(AppError::Unauthorized)?)
+                let enrolled = self.p.enrolment_keys.enrol(&device, &hash_key(key)).await?;
+                let enrolled = enrolled.ok_or(AppError::Unauthorized)?;
+                device.org = enrolled.org;
+                Some(enrolled.key_id)
             }
             None if self.p.enrolment == DeviceEnrolment::Key => return Err(AppError::Unauthorized),
             None => {
@@ -235,6 +238,16 @@ impl DeviceService {
             ws_url,
             expires_in_secs: self.p.ws_ticket_ttl_secs,
         })
+    }
+
+    /// `DeviceNotFound` if the device belongs to an organisation the
+    /// operator may not touch, as if it did not exist.
+    pub async fn check_scope(&self, device_id: Uuid, scope: &Scope) -> Result<(), AppError> {
+        match scope.org_name() {
+            // The action itself finds out whether the device exists.
+            None => Ok(()),
+            Some(_) => self.p.repo.check_scope(DeviceId(device_id), scope).await,
+        }
     }
 
     /// Operator action: the device's token stops working at once and any live

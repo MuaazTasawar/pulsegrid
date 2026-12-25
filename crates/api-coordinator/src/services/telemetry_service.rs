@@ -94,6 +94,7 @@ mod tests {
         DeliveryTelemetry {
             alert_id: Uuid::new_v4(),
             kind: domain::DeliveryKind::Alert,
+            org: None,
             shard_prefix: "tkrt".into(),
             delivered,
             dropped: 0,

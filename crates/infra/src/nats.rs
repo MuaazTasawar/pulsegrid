@@ -245,6 +245,19 @@ pub async fn replay_alerts(
     since: DateTime<Utc>,
     max: usize,
 ) -> Result<Vec<AlertEvent>, AppError> {
+    replay_alerts_where(client, shard_prefix, since, max, |_| true).await
+}
+
+/// `replay_alerts`, of only the events that `keep` accepts. The others do
+/// not count towards `max`: however many alerts one organisation sends, they
+/// push none of another's out of the answer.
+pub async fn replay_alerts_where(
+    client: &Client,
+    shard_prefix: &str,
+    since: DateTime<Utc>,
+    max: usize,
+    keep: impl Fn(&AlertEvent) -> bool,
+) -> Result<Vec<AlertEvent>, AppError> {
     let max = max.max(1);
     let js = jetstream::new(client.clone());
     let stream = js.get_stream(ALERT_STREAM_NAME).await.map_err(msg_err)?;
@@ -285,13 +298,15 @@ pub async fn replay_alerts(
             let message = message.map_err(msg_err)?;
             received += 1;
             match AlertEvent::parse(&message.payload) {
-                Ok(event) if event.at().trunc_subsecs(6) > since.trunc_subsecs(6) => {
+                Ok(event)
+                    if event.at().trunc_subsecs(6) > since.trunc_subsecs(6) && keep(&event) =>
+                {
                     if events.len() == max {
                         events.pop_front();
                     }
                     events.push_back(event)
                 }
-                Ok(_) => {} // from before the cursor: already seen
+                Ok(_) => {} // from before the cursor (already seen), or not wanted
                 Err(e) => tracing::warn!(error = %e, "skipping unparseable stored alert"),
             }
         }

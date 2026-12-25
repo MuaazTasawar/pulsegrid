@@ -99,11 +99,13 @@ pub fn to_payload(event: &AlertEvent) -> Option<Bytes> {
             alert_id,
             cancelled_at,
             reason,
+            org,
         } => Some(Bytes::from(
             ServerMessage::AlertCancelled {
                 alert_id: *alert_id,
                 cancelled_at: *cancelled_at,
                 reason: reason.clone(),
+                org: org.clone(),
             }
             .to_json(),
         )),
@@ -168,6 +170,7 @@ mod tests {
             alert_id: first.id.0,
             cancelled_at: first.created_at + ChronoDuration::seconds(60),
             reason: None,
+            org: None,
         };
         let mut seen = Seen::new(first.created_at);
         for event in [
@@ -208,6 +211,7 @@ mod tests {
             alert_id: Uuid::new_v4(),
             cancelled_at: Utc::now(),
             reason: Some("false alarm".into()),
+            org: None,
         };
         for event in [event, cancelled] {
             let payload = to_payload(&event).unwrap();

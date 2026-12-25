@@ -4,6 +4,13 @@ What changed, grouped by milestone. There are no numbered releases: `main` is al
 
 ## Unreleased
 
+- **Phase 66, several organisations on one deployment:**
+  - An operator key can belong to an organisation: `ann;org=acme:<key>`. Its operator sees and changes only that organisation's alerts, devices, enrolment keys, live deliveries and audit entries; anything else is answered `404`. Keys without `org` run the whole deployment, as before.
+  - Devices belong to the organisation of the enrolment key they registered with. An organisation's alert, its updates and its cancellation reach only its devices, live and by replay. An alert without one still reaches everyone.
+  - `POST /alerts` and `POST /admin/enrolment-keys` take `org`, for operators of the whole deployment.
+  - A replay keeps the newest 500 alerts meant for the device, not the newest 500 of its shard, so one organisation cannot push out another's.
+  - Migration 0012. Upgrade every coordinator and worker before using organisations: older workers deliver to everyone. See [Several organisations](docs/security.md#several-organisations) and [ADR 0021](docs/adr/0021-several-organisations.md).
+
 - **Phase 65, device client library:**
   - [`clients/js`](clients/js/README.md): registers a device, keeps it connected, follows its shard, and hands an app each alert once, acknowledged only after the app has handled it. No dependencies, with TypeScript types and a file store for Node.
   - `POST /devices/token` gives a device a new token before the old one expires. Until now a device was refused 30 days after it had registered. `POST /devices/register` also answers `token_expires_in_secs`.

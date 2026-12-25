@@ -209,6 +209,7 @@ async fn device_location_roundtrip_delete_and_expiry() {
         lat: 24.8607,
         lon: 67.0011,
         shard_prefix: "tkrt".into(),
+        org: Some("acme".into()),
     };
 
     assert_eq!(store.get(id).await.unwrap(), None);
@@ -360,6 +361,14 @@ async fn durable_publish_and_replay_since_a_timestamp() {
     let recent = stored_alerts(&n.client, &shard, cutoff, 50).await;
     let titles: Vec<&str> = recent.iter().map(|a| a.title.as_str()).collect();
     assert_eq!(titles, ["second"]);
+
+    // What the reader does not want takes no room from what it does.
+    let start = cutoff - ChronoDuration::seconds(60);
+    let kept =
+        infra::nats::replay_alerts_where(&n.client, &shard, start, 1, |event| event.at() < cutoff)
+            .await
+            .unwrap();
+    assert!(matches!(&kept[..], [domain::AlertEvent::Alert(a)] if a.id == first.id));
 
     // Nothing newer than "now".
     let none = infra::nats::replay_alerts(
@@ -533,6 +542,7 @@ async fn control_and_telemetry_messages_are_delivered() {
         .await
         .unwrap();
     let report = DeliveryTelemetry {
+        org: None,
         alert_id: Uuid::new_v4(),
         kind: domain::DeliveryKind::Update,
         shard_prefix: "tkrt".into(),

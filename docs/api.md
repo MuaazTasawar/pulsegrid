@@ -212,6 +212,8 @@ Every coordinator looks for due alerts once a second, so the alert goes out with
 
 **Languages.** `translations` gives the title and message in other languages, by language tag (BCP 47: `ur`, `pt-BR`), with the same limits on length. Tags are stored in lower case. A tag that is not valid, the same one twice, or one equal to `language` is `400`. A device that names its language when it [connects](#get-connectdevice_idticketticket-websocket-worker) gets only the text that suits it: the tag it asked for, then shorter forms of it (`ur-pk`, then `ur`), then another variant of the same language, and otherwise the main `title` and `message`. PulseGrid does not translate anything itself. See [ADR 0018](adr/0018-alerts-in-several-languages.md).
 
+**For one organisation.** An operator whose key has an [organisation](security.md#several-organisations) sends to its devices only, and the counts in the answer are of those. An operator without one reaches every device, or with `"org": "acme"` those of that organisation. Naming another organisation than one's own is refused with `403`. The alert carries `"org"` wherever it is shown.
+
 ## `PATCH /alerts/{id}`
 
 Changes an alert that still applies and sends the new revision to the devices inside its area. An alert that is still `scheduled` is changed in place instead: it stays at revision 1, nothing is published, and it is sent with the changes when it is due. **Requires** the operator key. **Rate limit:** as `POST /alerts`, but counted separately from it, together with cancelling.
@@ -273,7 +275,7 @@ A key is `pgek_` and 43 random characters. Only its SHA-256 hash is stored, so t
 
 ```jsonc
 // POST /admin/enrolment-keys
-{ "name": "field team, Karachi", "expires_in_seconds": 2592000, "max_devices": 500 }
+{ "name": "field team, Karachi", "expires_in_seconds": 2592000, "max_devices": 500, "org": "acme" }
 
 // Response 201
 {
@@ -289,6 +291,7 @@ A key is `pgek_` and 43 random characters. Only its SHA-256 hash is stored, so t
 |---|---|
 | `name` | Required. 1 to 64 characters, no control characters. |
 | `expires_in_seconds` | Optional, 1 to 31,536,000 (a year). Without it the key does not expire. |
+| `org` | Optional. The [organisation](security.md#several-organisations) that devices registering with the key belong to. An organisation's admin can leave it out, and can name no other. |
 | `max_devices` | Optional, 1 to 10,000,000. Without it there is no limit. |
 
 `400` for a value outside these rules, `422` for a missing name or an unknown field.

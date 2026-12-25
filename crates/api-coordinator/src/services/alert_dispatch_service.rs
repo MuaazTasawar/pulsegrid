@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use domain::{Alert, AlertId, AppError, ServerMessage};
+use domain::{Alert, AlertId, AppError, Scope, ServerMessage};
 use futures_util::future::BoxFuture;
 use futures_util::stream::{self, StreamExt};
 use infra::db::{
@@ -259,13 +259,27 @@ impl AlertDispatchService {
         })
     }
 
+    /// The alert, if it is one the operator may see. Another organisation's
+    /// is answered like one that does not exist. An alert never changes
+    /// hands, so what is checked here still holds for what follows.
+    async fn visible(&self, id: AlertId, scope: &Scope) -> Result<AlertRecord, AppError> {
+        let record = self.alerts.get_alert(id).await?;
+        if scope.covers(record.alert.org.as_deref()) {
+            Ok(record)
+        } else {
+            Err(AppError::NotFound(format!("alert {}", id.0)))
+        }
+    }
+
     /// Changes an alert that still applies and sends the new revision to the
     /// devices inside its circle.
     pub async fn update(
         &self,
         id: AlertId,
         changes: AlertChanges,
+        scope: &Scope,
     ) -> Result<LifecycleResult, AppError> {
+        self.visible(id, scope).await?;
         let record = self.alerts.update_alert(id, &changes, Utc::now()).await?;
         if record.status == AlertStatus::Scheduled {
             // No device has it yet: the scheduler sends the changed alert.
@@ -284,7 +298,9 @@ impl AlertDispatchService {
         &self,
         id: AlertId,
         reason: Option<&str>,
+        scope: &Scope,
     ) -> Result<LifecycleResult, AppError> {
+        self.visible(id, scope).await?;
         let now = Utc::now();
         let record = self.alerts.cancel_alert(id, reason, now).await?;
         if record.never_sent() {
@@ -296,6 +312,7 @@ impl AlertDispatchService {
             alert_id: id.0,
             cancelled_at: record.cancelled_at.unwrap_or(now),
             reason: record.cancel_reason.clone(),
+            org: record.alert.org.clone(),
         };
         let result = self
             .publish_change(&record, message.to_json().as_bytes())
@@ -336,13 +353,14 @@ impl AlertDispatchService {
     async fn count_and_record(&self, alert: &Alert, published: Vec<String>) -> Vec<ShardDispatch> {
         stream::iter(published)
             .map(|prefix| async move {
+                let org = alert.org.as_deref();
                 let counted = match alert.polygons() {
                     [] => {
                         self.devices
-                            .count_in_shard_and_radius(&prefix, &alert.center, alert.radius_meters)
+                            .count_in_shard_and_radius(&prefix, &alert.center, alert.radius_meters, org)
                             .await
                     }
-                    parts => self.devices.count_in_shard_and_polygons(&prefix, parts).await,
+                    parts => self.devices.count_in_shard_and_polygons(&prefix, parts, org).await,
                 };
                 let counts = match counted {
                     Ok(counts) => counts,
@@ -475,8 +493,12 @@ impl AlertDispatchService {
     }
 
     /// The alert, its audit trail and what workers actually delivered.
-    pub async fn alert_details(&self, id: AlertId) -> Result<AlertDetails, AppError> {
-        let alert = self.alerts.get_alert(id).await?;
+    pub async fn alert_details(
+        &self,
+        id: AlertId,
+        scope: &Scope,
+    ) -> Result<AlertDetails, AppError> {
+        let alert = self.visible(id, scope).await?;
         let deliveries = self.alerts.list_deliveries(id).await?;
         let live_stats = match self.stats.get(id.0).await {
             Ok(stats) => stats,
@@ -492,9 +514,9 @@ impl AlertDispatchService {
         })
     }
 
-    /// Newest alerts first.
-    pub async fn recent(&self, limit: i64) -> Result<Vec<AlertRecord>, AppError> {
-        self.alerts.recent_alerts(limit).await
+    /// The alerts the operator may see, newest first.
+    pub async fn recent(&self, limit: i64, scope: &Scope) -> Result<Vec<AlertRecord>, AppError> {
+        self.alerts.recent_alerts(limit, scope).await
     }
 }
 

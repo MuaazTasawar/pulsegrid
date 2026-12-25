@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::alert::Alert;
+use crate::org;
 
 /// Name of the JetStream stream that durably stores published alerts.
 pub const ALERT_STREAM_NAME: &str = "ALERTS";
@@ -72,6 +73,9 @@ pub enum ServerMessage {
         cancelled_at: DateTime<Utc>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        /// The organisation of the alert: only its devices are told.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        org: Option<String>,
     },
     /// The answer to a device's `ping`.
     Pong,
@@ -92,6 +96,7 @@ pub enum AlertEvent {
         alert_id: Uuid,
         cancelled_at: DateTime<Utc>,
         reason: Option<String>,
+        org: Option<String>,
     },
 }
 
@@ -106,13 +111,28 @@ impl AlertEvent {
                 alert_id,
                 cancelled_at,
                 reason,
+                org,
             }) => Ok(Self::Cancelled {
                 alert_id,
                 cancelled_at,
                 reason,
+                org,
             }),
             _ => Err(not_an_alert),
         }
+    }
+
+    /// The organisation it belongs to; None: it is for every device.
+    pub fn org(&self) -> Option<&str> {
+        match self {
+            Self::Alert(alert) => alert.org.as_deref(),
+            Self::Cancelled { org, .. } => org.as_deref(),
+        }
+    }
+
+    /// Whether a device of this organisation is to hear of it.
+    pub fn is_for(&self, device_org: Option<&str>) -> bool {
+        org::reaches(self.org(), device_org)
     }
 
     /// When it happened, compared with a device's replay cursor.
@@ -167,11 +187,15 @@ pub struct DeliveryTelemetry {
     #[serde(default)]
     pub kind: DeliveryKind,
     pub shard_prefix: String,
+    /// The alert's organisation, whose operators may see this report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
     /// Sockets the alert was queued to.
     pub delivered: usize,
     /// Sockets skipped because their outbound queue was full.
     pub dropped: usize,
-    /// Sockets in the shard that were outside the alert circle.
+    /// Sockets in the shard that were outside the alert circle. Those of
+    /// other organisations are not counted anywhere.
     pub filtered_out: usize,
     pub broadcast_duration_us: u64,
     pub worker_id: String,
@@ -238,20 +262,27 @@ mod tests {
         assert_eq!(event, AlertEvent::Alert(alert.clone()));
 
         let at = alert.created_at + chrono::Duration::seconds(9);
-        for reason in [None, Some("false alarm".to_string())] {
+        for (reason, org) in [
+            (None, None),
+            (Some("false alarm".to_string()), Some("acme".to_string())),
+        ] {
             let message = ServerMessage::AlertCancelled {
                 alert_id: alert.id.0,
                 cancelled_at: at,
                 reason: reason.clone(),
+                org: org.clone(),
             };
             let event = AlertEvent::parse(message.to_json().as_bytes()).unwrap();
             assert_eq!(event.at(), at);
+            assert!(event.is_for(Some("acme")));
+            assert_eq!(event.is_for(Some("bolt")), org.is_none());
             assert_eq!(
                 event,
                 AlertEvent::Cancelled {
                     alert_id: alert.id.0,
                     cancelled_at: at,
-                    reason
+                    reason,
+                    org,
                 }
             );
         }

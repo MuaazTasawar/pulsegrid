@@ -6,7 +6,7 @@ use axum::http::{HeaderMap, Method};
 use axum::middleware::Next;
 use axum::response::Response;
 use chrono::{DateTime, Utc};
-use domain::{ApiKeys, AppError, OperatorRole};
+use domain::{ApiKeys, AppError, OperatorRole, Scope};
 
 use crate::errors::ApiError;
 use crate::services::audit_service::{AuditAction, AuditService};
@@ -22,6 +22,9 @@ const REQUEST_ID_HEADER: &str = "x-request-id";
 pub struct Operator {
     pub name: Arc<str>,
     pub role: OperatorRole,
+    /// What the operator may see and change: everything, or what belongs to
+    /// their organisation.
+    pub scope: Scope,
     /// When the key that was used stops working, if it ever does.
     pub expires_at: Option<DateTime<Utc>>,
     pub request_id: Option<String>,
@@ -88,6 +91,7 @@ fn identify(
     let operator = Operator {
         name: Arc::from(found.name),
         role: found.role,
+        scope: found.scope(),
         expires_at: found.expires_at,
         request_id: request_id(headers),
     };
@@ -137,6 +141,7 @@ async fn identify_request(
     let operator = Operator {
         name: Arc::from(session.name.as_str()),
         role: session.role,
+        scope: Scope::everything(),
         expires_at: Some(session.expires_at),
         request_id: request_id(headers),
     };

@@ -8,6 +8,7 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::errors::ApiError;
 use crate::extractors::operator_auth::Operator;
 use crate::services::audit_service::AuditAction;
 use crate::sso::provider::SsoError;
@@ -106,6 +107,7 @@ pub async fn callback(
             let operator = Operator {
                 name: session.name.as_str().into(),
                 role: session.role,
+                scope: domain::Scope::everything(),
                 expires_at: Some(session.expires_at),
                 request_id: headers
                     .get("x-request-id")
@@ -193,6 +195,9 @@ pub async fn logout(
 
 /// `POST /admin/sessions/revoke` (admins): ends every dashboard session.
 pub async fn revoke_sessions(State(state): State<AppState>, operator: Operator) -> Response {
+    if let Err(e) = operator.scope.require_everything() {
+        return ApiError(e).into_response();
+    }
     let Some(sso) = &state.sso else {
         return (
             StatusCode::NOT_FOUND,

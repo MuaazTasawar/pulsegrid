@@ -77,6 +77,10 @@ name = "polygon_test"
 path = "polygon_test.rs"
 
 [[test]]
+name = "org_test"
+path = "org_test.rs"
+
+[[test]]
 name = "client_test"
 path = "client_test.rs"
 

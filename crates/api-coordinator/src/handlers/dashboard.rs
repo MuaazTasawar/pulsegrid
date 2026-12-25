@@ -77,12 +77,15 @@ pub async fn app_css() -> impl IntoResponse {
 
 /// `GET /dashboard/stream` (operators): a Server-Sent Events stream with one
 /// `delivery` event per shard per alert, as reported by the workers. A client
-/// that falls behind gets a `lagged` event carrying how many it missed.
+/// that falls behind gets a `lagged` event carrying how many it missed. An
+/// operator of an organisation sees only the deliveries of its own alerts.
 pub async fn stream(
     State(state): State<AppState>,
+    operator: Operator,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let events = BroadcastStream::new(state.telemetry.subscribe()).filter_map(|item| {
+    let events = BroadcastStream::new(state.telemetry.subscribe()).filter_map(move |item| {
         let event = match item {
+            Ok(telemetry) if !operator.scope.covers(telemetry.org.as_deref()) => None,
             Ok(telemetry) => Event::default()
                 .event("delivery")
                 .json_data(&telemetry)
@@ -136,6 +139,7 @@ pub struct DevicesResponse {
 /// `MAX_DASHBOARD_DEVICES`.
 pub async fn devices(
     State(state): State<AppState>,
+    operator: Operator,
     Query(query): Query<DevicesQuery>,
 ) -> Result<Json<DevicesResponse>, ApiError> {
     query
@@ -150,7 +154,7 @@ pub async fn devices(
             let shard_prefixes = polygon::shard_prefixes(&polygons)?;
             state
                 .device_repo
-                .list_in_polygons(&shard_prefixes, &polygons, limit + 1)
+                .list_in_polygons(&shard_prefixes, &polygons, limit + 1, &operator.scope)
                 .await?
         }
         (None, Some(lat), Some(lon), Some(radius)) => {
@@ -158,7 +162,7 @@ pub async fn devices(
             let shard_prefixes = geo::shard_prefixes_for_radius(&center, radius)?;
             state
                 .device_repo
-                .list_in_circle(&shard_prefixes, &center, radius, limit + 1)
+                .list_in_circle(&shard_prefixes, &center, radius, limit + 1, &operator.scope)
                 .await?
         }
         _ => {
@@ -185,6 +189,7 @@ pub async fn whoami(operator: Operator) -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "operator": &*operator.name,
         "role": operator.role,
+        "org": operator.scope.org_name(),
         "expires_at": operator.expires_at,
     }))
 }

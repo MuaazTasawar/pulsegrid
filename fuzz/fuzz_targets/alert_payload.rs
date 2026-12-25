@@ -1,6 +1,6 @@
 //! An alert or cancellation payload from NATS, as the worker fans it out to
 //! the sockets of a shard. Bad payloads must be rejected, never panic, and a delivered alert
-//! must only reach sockets inside its circle.
+//! must only reach sockets inside its circle and of its organisation.
 #![no_main]
 
 use bytes::Bytes;
@@ -19,8 +19,11 @@ fuzz_target!(|data: &[u8]| {
         let delivered = result.result.delivered;
         assert!(delivered <= 1);
         match result.event {
-            AlertEvent::Alert(alert) => assert_eq!(delivered == 1, alert.contains(&device)),
-            AlertEvent::Cancelled { .. } => assert_eq!(delivered, 1),
+            AlertEvent::Alert(alert) => {
+                // The device belongs to no organisation.
+                assert_eq!(delivered == 1, alert.org.is_none() && alert.contains(&device))
+            }
+            AlertEvent::Cancelled { org, .. } => assert_eq!(delivered == 1, org.is_none()),
         }
     }
 });

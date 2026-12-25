@@ -96,6 +96,7 @@ impl AuditService {
             target,
             outcome,
             request_id: operator.request_id.as_deref(),
+            org: operator.scope.org_name(),
         };
         match self.repo.record(&entry).await {
             Ok(()) => {

@@ -22,7 +22,7 @@ environment: production
 secrets:
   existingSecret: ""
   jwtSecret: ""
-  # name[;role=viewer|dispatcher|admin][;expires=YYYY-MM-DD]:key, comma
+  # name[;role=viewer|dispatcher|admin][;org=NAME][;expires=YYYY-MM-DD]:key, comma
   # separated. See docs/configuration.md.
   operatorApiKeys: ""
   # Only when coordinator.sso.enabled is true.

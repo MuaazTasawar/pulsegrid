@@ -92,10 +92,13 @@ impl IntoResponse for Rejection {
 }
 
 /// What a successfully authorized connection knows about its device.
+#[derive(Clone)]
 pub struct Authorized {
     pub shard_prefix: String,
     pub location: Location,
     pub language: Option<String>,
+    /// The device's organisation, from the coordinator's record of it.
+    pub org: Option<String>,
 }
 
 /// Decides whether `device_id` may open a WebSocket here, before upgrading.
@@ -209,6 +212,7 @@ pub async fn authorize(
             .lang
             .as_deref()
             .and_then(domain::language::normalize_tag),
+        org: record.org,
     })
 }
 
@@ -311,11 +315,12 @@ async fn handle_socket(socket: WebSocket, state: WorkerState, device_id: Uuid, a
     let Registered {
         conn_id,
         mut receiver,
-    } = state.registry.register_with_language(
+    } = state.registry.register_with(
         device_id,
         &auth.shard_prefix,
         auth.location,
         auth.language.clone(),
+        auth.org.clone(),
     );
     let connected_at = Utc::now();
     state.metrics.connects.inc();
@@ -349,9 +354,7 @@ async fn handle_socket(socket: WebSocket, state: WorkerState, device_id: Uuid, a
             tokio::spawn(replay::run_replay(
                 state.clone(),
                 device_id,
-                auth.shard_prefix.clone(),
-                auth.location,
-                auth.language.clone(),
+                auth.clone(),
                 connected_at,
                 sender,
             ))

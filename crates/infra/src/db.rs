@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use domain::device::Location;
 use domain::{
     geo, polygon, Alert, AlertId, AlertSeverity, AppError, Device, DeviceId, Polygon, Polygons,
-    Translations,
+    Scope, Translations,
 };
 use serde::Serialize;
 use sqlx::postgres::PgPoolOptions;
@@ -255,8 +255,8 @@ impl DeviceRepository {
     pub async fn insert(&self, device: &Device) -> Result<(), AppError> {
         sqlx::query(
             r#"
-            INSERT INTO devices (id, lat, lon, geohash, shard_prefix, registered_at, last_seen)
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            INSERT INTO devices (id, lat, lon, geohash, shard_prefix, registered_at, last_seen, org)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
             "#,
         )
         .bind(device.id.0)
@@ -266,6 +266,7 @@ impl DeviceRepository {
         .bind(&device.shard_prefix)
         .bind(device.registered_at)
         .bind(device.last_seen)
+        .bind(&device.org)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
@@ -303,7 +304,7 @@ impl DeviceRepository {
 
     pub async fn find_by_id(&self, id: DeviceId) -> Result<Device, AppError> {
         let row = sqlx::query_as::<_, DeviceRow>(
-            r#"SELECT id, lat, lon, geohash, shard_prefix, registered_at, last_seen
+            r#"SELECT id, lat, lon, geohash, shard_prefix, registered_at, last_seen, org
                FROM devices WHERE id = $1"#,
         )
         .bind(id.0)
@@ -321,7 +322,7 @@ impl DeviceRepository {
     /// the fast half and can be lost (see migration 0003).
     pub async fn find_active_by_id(&self, id: DeviceId) -> Result<Device, AppError> {
         let row = sqlx::query_as::<_, ActiveDeviceRow>(
-            r#"SELECT id, lat, lon, geohash, shard_prefix, registered_at, last_seen,
+            r#"SELECT id, lat, lon, geohash, shard_prefix, registered_at, last_seen, org,
                       revoked_at IS NOT NULL AS revoked
                FROM devices WHERE id = $1"#,
         )
@@ -364,18 +365,20 @@ impl DeviceRepository {
     }
 
     /// Counts the devices of one shard, and how many of them lie inside the
-    /// alert circle, in a single pass over the shard's index range.
+    /// alert circle, in a single pass over the shard's index range. For an
+    /// alert of an organisation, only the devices of that `org` count.
     pub async fn count_in_shard_and_radius(
         &self,
         shard_prefix: &str,
         center: &Location,
         radius_meters: f64,
+        org: Option<&str>,
     ) -> Result<ShardCounts, AppError> {
         let p = CircleParams::new(center, radius_meters)?;
         let (in_shard, in_radius): (i64, i64) = sqlx::query_as(concat!(
             "SELECT COUNT(*), COUNT(*) FILTER (WHERE ",
             in_circle_sql!(),
-            ") FROM devices WHERE shard_prefix = $1"
+            ") FROM devices WHERE shard_prefix = $1 AND ($11::TEXT IS NULL OR org = $11)"
         ))
         .bind(shard_prefix)
         .bind(p.lat)
@@ -387,6 +390,7 @@ impl DeviceRepository {
         .bind(p.lon2.0)
         .bind(p.lon2.1)
         .bind(p.radius)
+        .bind(org)
         .fetch_one(&self.pool)
         .await
         .map_err(db_err)?;
@@ -402,13 +406,14 @@ impl DeviceRepository {
         &self,
         shard_prefix: &str,
         polygons: &[Polygon],
+        org: Option<&str>,
     ) -> Result<ShardCounts, AppError> {
         let b = polygon::bounds(polygons);
         let ([y1, x1, y2, x2], rings) = polygon::edges(polygons);
         let (in_shard, in_radius): (i64, i64) = sqlx::query_as(concat!(
             "SELECT COUNT(*), COUNT(*) FILTER (WHERE ",
             in_polygon_sql!(),
-            ") FROM devices WHERE shard_prefix = $1"
+            ") FROM devices WHERE shard_prefix = $1 AND ($11::TEXT IS NULL OR org = $11)"
         ))
         .bind(shard_prefix)
         .bind(b.min_lat)
@@ -420,6 +425,7 @@ impl DeviceRepository {
         .bind(y2)
         .bind(x2)
         .bind(rings)
+        .bind(org)
         .fetch_one(&self.pool)
         .await
         .map_err(db_err)?;
@@ -436,6 +442,7 @@ impl DeviceRepository {
         shard_prefixes: &[String],
         polygons: &[Polygon],
         limit: i64,
+        scope: &Scope,
     ) -> Result<Vec<DeviceSummary>, AppError> {
         let b = polygon::bounds(polygons);
         let ([y1, x1, y2, x2], rings) = polygon::edges(polygons);
@@ -443,7 +450,7 @@ impl DeviceRepository {
             "SELECT id, lat, lon, shard_prefix FROM devices \
              WHERE shard_prefix = ANY($1) AND ",
             in_polygon_sql!(),
-            " ORDER BY id LIMIT $11"
+            " AND ($12::TEXT IS NULL OR org = $12) ORDER BY id LIMIT $11"
         ))
         .bind(shard_prefixes)
         .bind(b.min_lat)
@@ -456,6 +463,7 @@ impl DeviceRepository {
         .bind(x2)
         .bind(rings)
         .bind(limit)
+        .bind(scope.org_name())
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)
@@ -469,6 +477,7 @@ impl DeviceRepository {
         center: &Location,
         radius_meters: f64,
         limit: i64,
+        scope: &Scope,
     ) -> Result<Vec<DeviceSummary>, AppError> {
         let p = CircleParams::new(center, radius_meters)?;
         // $1 is the shard list here, so the shared placeholders $2..$10
@@ -477,7 +486,7 @@ impl DeviceRepository {
             "SELECT id, lat, lon, shard_prefix FROM devices \
              WHERE shard_prefix = ANY($1) AND ",
             in_circle_sql!(),
-            " ORDER BY id LIMIT $11"
+            " AND ($12::TEXT IS NULL OR org = $12) ORDER BY id LIMIT $11"
         ))
         .bind(shard_prefixes)
         .bind(p.lat)
@@ -490,9 +499,20 @@ impl DeviceRepository {
         .bind(p.lon2.1)
         .bind(p.radius)
         .bind(limit)
+        .bind(scope.org_name())
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)
+    }
+
+    /// `DeviceNotFound` unless the device exists and is in `scope`: an
+    /// operator learns nothing about the devices of other organisations.
+    pub async fn check_scope(&self, id: DeviceId, scope: &Scope) -> Result<(), AppError> {
+        if scope.covers(self.find_by_id(id).await?.org.as_deref()) {
+            Ok(())
+        } else {
+            Err(AppError::DeviceNotFound(id.to_string()))
+        }
     }
 
     /// Marks a device as seen now (the client heartbeat).
@@ -555,6 +575,7 @@ struct DeviceRow {
     shard_prefix: String,
     registered_at: DateTime<Utc>,
     last_seen: DateTime<Utc>,
+    org: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -576,6 +597,7 @@ impl TryFrom<DeviceRow> for Device {
             shard_prefix: row.shard_prefix,
             registered_at: row.registered_at,
             last_seen: row.last_seen,
+            org: row.org,
         })
     }
 }
@@ -670,7 +692,7 @@ pub struct DueAlert {
 const ALERT_COLUMNS: &str =
     "id, center_lat, center_lon, radius_meters, polygon, polygons, severity, title, message, \
      created_at, expires_at, revision, updated_at, cancelled_at, cancel_reason, send_at, sent_at, \
-     language, translations";
+     language, translations, org";
 
 #[derive(Clone)]
 pub struct AlertRepository {
@@ -698,8 +720,8 @@ impl AlertRepository {
             r#"
             INSERT INTO alerts (id, center_lat, center_lon, radius_meters, severity, title, message,
                                 created_at, expires_at, polygon, send_at, retry_at, pending_shards,
-                                language, translations, polygons)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, $12, $13, $14, $15)
+                                language, translations, polygons, org)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, $12, $13, $14, $15, $16)
             "#,
         )
         .bind(alert.id.0)
@@ -717,6 +739,7 @@ impl AlertRepository {
         .bind(&alert.language)
         .bind(translations_column(&alert.translations))
         .bind(alert.polygons.as_ref().map(sqlx::types::Json))
+        .bind(&alert.org)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
@@ -1009,12 +1032,18 @@ impl AlertRepository {
         .record(Utc::now())
     }
 
-    /// Newest alerts first.
-    pub async fn recent_alerts(&self, limit: i64) -> Result<Vec<AlertRecord>, AppError> {
+    /// The alerts in `scope`, newest first.
+    pub async fn recent_alerts(
+        &self,
+        limit: i64,
+        scope: &Scope,
+    ) -> Result<Vec<AlertRecord>, AppError> {
         let rows = sqlx::query_as::<_, AlertRow>(sqlx::AssertSqlSafe(format!(
-            "SELECT {ALERT_COLUMNS} FROM alerts ORDER BY created_at DESC LIMIT $1"
+            "SELECT {ALERT_COLUMNS} FROM alerts WHERE $2::TEXT IS NULL OR org = $2 \
+             ORDER BY created_at DESC LIMIT $1"
         )))
         .bind(limit)
+        .bind(scope.org_name())
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)?;
@@ -1105,6 +1134,7 @@ struct AlertRow {
     sent_at: Option<DateTime<Utc>>,
     language: Option<String>,
     translations: Option<sqlx::types::Json<Translations>>,
+    org: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -1133,6 +1163,7 @@ impl AlertRow {
             expires_at: self.expires_at,
             revision: self.revision.max(1) as u32,
             updated_at: self.updated_at,
+            org: self.org,
         };
         let status = if self.cancelled_at.is_some() {
             AlertStatus::Cancelled
@@ -1164,6 +1195,8 @@ pub struct NewOperatorAction<'a> {
     pub target: &'a str,
     pub outcome: &'a str,
     pub request_id: Option<&'a str>,
+    /// The operator's organisation, whose admins may read the entry.
+    pub org: Option<&'a str>,
 }
 
 /// One row of the audit trail, as read back.
@@ -1179,6 +1212,9 @@ pub struct OperatorAction {
     pub target: String,
     pub outcome: String,
     pub request_id: Option<String>,
+    /// The operator's organisation; absent for one of the whole deployment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
 }
 
 /// What to list from the audit trail. Every filter is optional; `before_id`
@@ -1189,6 +1225,8 @@ pub struct AuditFilter {
     pub action: Option<String>,
     pub target: Option<String>,
     pub before_id: Option<i64>,
+    /// Only what operators of this organisation did.
+    pub org: Option<String>,
     pub limit: i64,
 }
 
@@ -1206,8 +1244,8 @@ impl AuditRepository {
     pub async fn record(&self, entry: &NewOperatorAction<'_>) -> Result<(), AppError> {
         sqlx::query(
             r#"
-            INSERT INTO operator_actions (operator, role, action, target, outcome, request_id)
-            VALUES ($1, $2, $3, $4, $5, $6)
+            INSERT INTO operator_actions (operator, role, action, target, outcome, request_id, org)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
             "#,
         )
         .bind(entry.operator)
@@ -1216,6 +1254,7 @@ impl AuditRepository {
         .bind(entry.target)
         .bind(entry.outcome)
         .bind(entry.request_id)
+        .bind(entry.org)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
@@ -1226,12 +1265,13 @@ impl AuditRepository {
     pub async fn list(&self, filter: &AuditFilter) -> Result<Vec<OperatorAction>, AppError> {
         sqlx::query_as::<_, OperatorAction>(
             r#"
-            SELECT id, at, operator, role, action, target, outcome, request_id
+            SELECT id, at, operator, role, action, target, outcome, request_id, org
             FROM operator_actions
             WHERE ($1::TEXT IS NULL OR operator = $1)
               AND ($2::TEXT IS NULL OR action = $2)
               AND ($3::TEXT IS NULL OR target = $3)
               AND ($4::BIGINT IS NULL OR id < $4)
+              AND ($6::TEXT IS NULL OR org = $6)
             ORDER BY id DESC
             LIMIT $5
             "#,
@@ -1241,6 +1281,7 @@ impl AuditRepository {
         .bind(filter.target.as_deref())
         .bind(filter.before_id)
         .bind(filter.limit)
+        .bind(filter.org.as_deref())
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)

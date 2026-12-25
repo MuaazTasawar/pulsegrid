@@ -20,6 +20,10 @@ pub async fn revoke_device(
     operator: Operator,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
+    state
+        .device_service
+        .check_scope(id, &operator.scope)
+        .await?;
     state.device_service.revoke(id).await?;
     state.metrics.admin_revocations.inc();
     state
@@ -35,6 +39,10 @@ pub async fn delete_device(
     operator: Operator,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
+    state
+        .device_service
+        .check_scope(id, &operator.scope)
+        .await?;
     state.device_service.delete(id).await?;
     state.metrics.devices_deleted.inc();
     state
@@ -53,6 +61,10 @@ pub struct CreateEnrolmentKeyRequest {
     pub expires_in_seconds: Option<i64>,
     /// How many devices may register with it. Default: no limit.
     pub max_devices: Option<i32>,
+    /// The organisation its devices will belong to. An admin of one can
+    /// leave it out; an admin of the deployment who does makes a key for
+    /// devices of no organisation.
+    pub org: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -69,6 +81,7 @@ pub async fn create_enrolment_key(
     operator: Operator,
     Json(body): Json<CreateEnrolmentKeyRequest>,
 ) -> Result<(StatusCode, Json<CreatedEnrolmentKey>), ApiError> {
+    let org = operator.scope.owner_for(body.org.as_deref())?;
     let (record, key) = state
         .enrolment
         .create(&KeyRequest {
@@ -76,6 +89,7 @@ pub async fn create_enrolment_key(
             expires_in_seconds: body.expires_in_seconds,
             max_devices: body.max_devices,
             created_by: &operator.name,
+            org: org.as_deref(),
         })
         .await?;
     state
@@ -93,12 +107,13 @@ pub async fn create_enrolment_key(
     ))
 }
 
-/// `GET /admin/enrolment-keys` (admins): every key, newest first, without
+/// `GET /admin/enrolment-keys` (admins): every key the admin may see, newest first, without
 /// the keys themselves.
 pub async fn list_enrolment_keys(
     State(state): State<AppState>,
+    operator: Operator,
 ) -> Result<Json<Vec<EnrolmentKey>>, ApiError> {
-    Ok(Json(state.enrolment.list().await?))
+    Ok(Json(state.enrolment.list(&operator.scope).await?))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -128,7 +143,10 @@ pub async fn revoke_enrolment_key(
     body: Option<Json<RevokeEnrolmentKeyRequest>>,
 ) -> Result<Json<RevokedEnrolmentKey>, ApiError> {
     let with_devices = body.is_some_and(|Json(b)| b.revoke_devices);
-    let revocation = state.enrolment.revoke(id, with_devices).await?;
+    let revocation = state
+        .enrolment
+        .revoke(id, with_devices, &operator.scope)
+        .await?;
     let devices = revocation.devices_revoked;
     let failed = state.device_service.finish_revocations(&devices).await;
     state.metrics.admin_revocations.add(devices.len() as u64);
@@ -192,6 +210,7 @@ impl AuditQuery {
             target: self.target.filter(|t| !t.is_empty()),
             before_id: self.before,
             limit: clamp_audit_limit(self.limit),
+            org: None,
         })
     }
 }
@@ -209,13 +228,16 @@ fn is_valid_operator_filter(name: &str) -> bool {
     }
 }
 
-/// `GET /admin/audit` (operators): the audit trail, newest first. Filters:
+/// `GET /admin/audit` (admins): the audit trail, newest first; for an admin
+/// of an organisation, what its own operators did. Filters:
 /// `operator`, `action`, `target`; paging: `limit` and `before`.
 pub async fn list_audit(
     State(state): State<AppState>,
+    operator: Operator,
     Query(query): Query<AuditQuery>,
 ) -> Result<Json<Vec<OperatorAction>>, ApiError> {
-    let filter = query.into_filter()?;
+    let mut filter = query.into_filter()?;
+    filter.org = operator.scope.org_name().map(str::to_owned);
     Ok(Json(state.audit.list(&filter).await?))
 }
 

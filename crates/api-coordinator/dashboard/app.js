@@ -635,7 +635,7 @@ async function showIdentity() {
     const response = await fetch('/dashboard/whoami', { headers: authHeaders() });
     if (!response.ok) return false;
     const me = await response.json();
-    let text = 'Signed in as ' + me.operator + ' (' + me.role + ')';
+    let text = 'Signed in as ' + me.operator + ' (' + me.role + (me.org ? ', ' + me.org : '') + ')';
     if (me.expires_at) {
       text += (signedIn ? '; session ends ' : '; key expires ') + new Date(me.expires_at).toLocaleString();
     }

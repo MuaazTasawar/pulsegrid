@@ -7,6 +7,7 @@ use subtle::{ConditionallySelectable, ConstantTimeEq};
 use uuid::Uuid;
 
 use crate::errors::AppError;
+use crate::org::{is_valid_org, Scope};
 
 /// Default device-token lifetime: 30 days.
 pub const DEFAULT_TOKEN_TTL_HOURS: i64 = 24 * 30;
@@ -240,11 +241,14 @@ impl fmt::Display for OperatorRole {
 pub struct KeyHead<'a> {
     pub name: &'a str,
     pub role: OperatorRole,
+    /// The organisation the operator belongs to; None for an operator of
+    /// the whole deployment.
+    pub org: Option<&'a str>,
     /// The key works until this instant (the end of the `expires` day, UTC).
     pub expires_at: Option<DateTime<Utc>>,
 }
 
-/// Parses `name[;role=R][;expires=YYYY-MM-DD]`. A key without a role is an
+/// Parses `name[;role=R][;org=O][;expires=YYYY-MM-DD]`. A key without a role is an
 /// admin, which is what every key was before roles existed. A misspelt or
 /// unknown attribute is an error, never ignored: a typo must not quietly
 /// hand out more access than meant.
@@ -257,6 +261,7 @@ pub fn parse_key_head(head: &str) -> Result<KeyHead<'_>, AppError> {
         )));
     }
     let mut role = None;
+    let mut org = None;
     let mut expires_at = None;
     for part in parts {
         let bad = |why: &str| {
@@ -278,6 +283,17 @@ pub fn parse_key_head(head: &str) -> Result<KeyHead<'_>, AppError> {
                         .ok_or_else(|| bad("the role must be viewer, dispatcher or admin"))?,
                 );
             }
+            "org" => {
+                if org.is_some() {
+                    return Err(bad("org is given twice"));
+                }
+                if !is_valid_org(value) {
+                    return Err(bad(
+                        "org must be 1 to 32 lower-case letters, digits and '-'",
+                    ));
+                }
+                org = Some(value);
+            }
             "expires" => {
                 if expires_at.is_some() {
                     return Err(bad("expires is given twice"));
@@ -290,12 +306,13 @@ pub fn parse_key_head(head: &str) -> Result<KeyHead<'_>, AppError> {
                     .ok_or_else(|| bad("the date is out of range"))?;
                 expires_at = Some(end.and_utc());
             }
-            _ => return Err(bad("unknown attribute (expected role or expires)")),
+            _ => return Err(bad("unknown attribute (expected role, org or expires)")),
         }
     }
     Ok(KeyHead {
         name,
         role: role.unwrap_or(OperatorRole::Admin),
+        org,
         expires_at,
     })
 }
@@ -304,6 +321,7 @@ pub fn parse_key_head(head: &str) -> Result<KeyHead<'_>, AppError> {
 struct OperatorKey {
     name: String,
     role: OperatorRole,
+    org: Option<String>,
     expires_at: Option<DateTime<Utc>>,
     secret: Vec<u8>,
 }
@@ -313,10 +331,16 @@ struct OperatorKey {
 pub struct KeyMatch<'a> {
     pub name: &'a str,
     pub role: OperatorRole,
+    pub org: Option<&'a str>,
     pub expires_at: Option<DateTime<Utc>>,
 }
 
 impl KeyMatch<'_> {
+    /// What the operator may see and change.
+    pub fn scope(&self) -> Scope {
+        self.org.map_or_else(Scope::everything, Scope::org)
+    }
+
     /// True once the key's expiry has passed.
     pub fn is_expired(&self, now: DateTime<Utc>) -> bool {
         self.expires_at.is_some_and(|at| now >= at)
@@ -328,10 +352,11 @@ impl KeyMatch<'_> {
 /// role that limits what it may do.
 ///
 /// `OPERATOR_API_KEYS` is a comma-separated list of entries:
-/// `name[;role=viewer|dispatcher|admin][;expires=YYYY-MM-DD]:key`. A key
+/// `name[;role=viewer|dispatcher|admin][;org=NAME][;expires=YYYY-MM-DD]:key`. A key
 /// without a name is called `operator-N`, N being its position in the list
 /// (1-based); a key without a role is an admin; a key without an expiry
-/// never expires. So configurations written before roles keep working.
+/// never expires; a key without an organisation is for the whole deployment.
+/// So configurations written before roles and organisations keep working.
 ///
 /// An empty set rejects everything: operator endpoints are closed unless a
 /// key is configured.
@@ -356,12 +381,22 @@ impl ApiKeys {
             position += 1;
             let (head, key) = split_key_entry(raw);
             validate_secret_strength("OPERATOR_API_KEYS entry", key, production)?;
-            let (name, role, expires_at) = match head {
+            let (name, role, org, expires_at) = match head {
                 Some(head) => {
                     let head = parse_key_head(head)?;
-                    (head.name.to_owned(), head.role, head.expires_at)
+                    (
+                        head.name.to_owned(),
+                        head.role,
+                        head.org.map(str::to_owned),
+                        head.expires_at,
+                    )
                 }
-                None => (format!("operator-{position}"), OperatorRole::Admin, None),
+                None => (
+                    format!("operator-{position}"),
+                    OperatorRole::Admin,
+                    None,
+                    None,
+                ),
             };
             if keys.iter().any(|k| k.secret == key.as_bytes()) {
                 return Err(AppError::Config(format!(
@@ -375,9 +410,16 @@ impl ApiKeys {
                     other.role
                 )));
             }
+            if keys.iter().any(|k| k.name == name && k.org != org) {
+                return Err(AppError::Config(format!(
+                    "OPERATOR_API_KEYS gives operator {name:?} two organisations; \
+                     a name belongs to one, or to none"
+                )));
+            }
             keys.push(OperatorKey {
                 name,
                 role,
+                org,
                 expires_at,
                 secret: key.as_bytes().to_vec(),
             });
@@ -456,6 +498,7 @@ impl ApiKeys {
                 Some(KeyMatch {
                     name: key.name.as_str(),
                     role: key.role,
+                    org: key.org.as_deref(),
                     expires_at: key.expires_at,
                 })
             }
@@ -513,6 +556,33 @@ mod tests {
             TokenVerifier::hs256("s").verify(&token),
             Err(AppError::Unauthorized)
         ));
+    }
+
+    #[test]
+    fn a_key_can_belong_to_an_organisation() {
+        let keys = ApiKeys::from_csv(
+            "ann;org=acme;role=dispatcher:k1,ann;role=dispatcher;org=acme:k2,root:k3",
+            false,
+        )
+        .unwrap();
+        for key in ["k1", "k2"] {
+            let found = keys.identify(key).unwrap();
+            assert_eq!(found.scope(), Scope::org("acme"));
+            assert_eq!(found.role, OperatorRole::Dispatcher);
+        }
+        assert_eq!(keys.identify("k3").unwrap().scope(), Scope::everything());
+
+        for (bad, why) in [
+            ("ann;org=:k", "org must be"),
+            ("ann;org=Acme:k", "org must be"),
+            ("ann;org=a;org=b:k", "org is given twice"),
+            ("ann;org=a:k1,ann;org=b:k2", "two organisations"),
+            // Not a second key of the same person with wider access.
+            ("ann;org=a:k1,ann:k2", "two organisations"),
+        ] {
+            let error = ApiKeys::from_csv(bad, false).unwrap_err().to_string();
+            assert!(error.contains(why), "{bad}: {error}");
+        }
     }
 
     #[test]

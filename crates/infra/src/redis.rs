@@ -695,6 +695,10 @@ pub struct DeviceLocationRecord {
     pub lat: f64,
     pub lon: f64,
     pub shard_prefix: String,
+    /// The organisation the device belongs to, so that the worker sends it
+    /// that organisation's alerts and no other's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
 }
 
 impl DeviceLocationRecord {

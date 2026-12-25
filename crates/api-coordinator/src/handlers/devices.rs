@@ -29,6 +29,9 @@ pub struct RegisterDeviceResponse {
     /// How long the token is valid. Renew it before (`POST /devices/token`).
     pub token_expires_in_secs: i64,
     pub shard_prefix: String,
+    /// The organisation the enrolment key put the device in, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
     /// Base WebSocket URL of the fanout-worker instance that currently
     /// owns this device's shard. None if no worker has registered
     /// ownership of that shard yet (e.g. it hasn't started, or nothing
@@ -79,6 +82,7 @@ pub async fn register(
         token,
         token_expires_in_secs: state.device_service.token_lifetime_secs(),
         shard_prefix: device.shard_prefix,
+        org: device.org,
         ws_url,
     })
     .into_response())

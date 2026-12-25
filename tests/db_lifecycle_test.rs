@@ -13,7 +13,7 @@ use std::collections::HashSet;
 
 use chrono::{Duration, Utc};
 use domain::device::Location;
-use domain::{geo, polygon, Alert, AlertSeverity, AppError, Device, DeviceId, Polygons};
+use domain::{geo, polygon, Alert, AlertSeverity, AppError, Device, DeviceId, Polygons, Scope};
 use infra::db::{AlertRepository, DeviceRepository, ShardCounts};
 use sqlx::PgPool;
 use testcontainers::runners::AsyncRunner;
@@ -134,7 +134,7 @@ async fn radius_counts_and_circle_listing_match_the_rust_geometry() {
     assert!(expected_ids.len() < in_shard.len());
 
     let counts = repo
-        .count_in_shard_and_radius(&center_prefix, &center, radius)
+        .count_in_shard_and_radius(&center_prefix, &center, radius, None)
         .await
         .unwrap();
     assert_eq!(counts.in_shard, in_shard.len() as i64);
@@ -150,6 +150,7 @@ async fn radius_counts_and_circle_listing_match_the_rust_geometry() {
             &center,
             radius,
             10_000,
+            &Scope::everything(),
         )
         .await
         .unwrap();
@@ -158,7 +159,7 @@ async fn radius_counts_and_circle_listing_match_the_rust_geometry() {
     assert!(listed.iter().all(|d| d.shard_prefix == center_prefix));
 
     let limited = repo
-        .list_in_circle(&[center_prefix], &center, radius, 5)
+        .list_in_circle(&[center_prefix], &center, radius, 5, &Scope::everything())
         .await
         .unwrap();
     assert_eq!(limited.len(), 5);
@@ -185,14 +186,14 @@ async fn circle_queries_work_across_the_antimeridian() {
         .collect();
 
     let listed = repo
-        .list_in_circle(&prefixes, &center, 5_000.0, 100)
+        .list_in_circle(&prefixes, &center, 5_000.0, 100, &Scope::everything())
         .await
         .unwrap();
     let ids: HashSet<Uuid> = listed.iter().map(|d| d.id).collect();
     assert_eq!(ids, HashSet::from([east.id.0, west.id.0]));
 
     let counts = repo
-        .count_in_shard_and_radius(&west.shard_prefix, &center, 5_000.0)
+        .count_in_shard_and_radius(&west.shard_prefix, &center, 5_000.0, None)
         .await
         .unwrap();
     assert_eq!(counts.in_radius, 1);
@@ -230,14 +231,19 @@ async fn polygon_queries_agree_with_the_workers_test() {
     assert!((50..200).contains(&inside.len()), "{}", inside.len());
 
     let listed = repo
-        .list_in_polygons(&polygon::shard_prefixes(&area).unwrap(), &area, 1000)
+        .list_in_polygons(
+            &polygon::shard_prefixes(&area).unwrap(),
+            &area,
+            1000,
+            &Scope::everything(),
+        )
         .await
         .unwrap();
     assert_eq!(listed.iter().map(|d| d.id).collect::<HashSet<_>>(), inside);
 
     let mut counted = 0;
     for shard in &shards {
-        let counts = repo.count_in_shard_and_polygons(shard, &area).await;
+        let counts = repo.count_in_shard_and_polygons(shard, &area, None).await;
         counted += counts.unwrap().in_radius;
     }
     assert_eq!(counted, inside.len() as i64);
@@ -317,7 +323,10 @@ async fn alert_audit_trail_is_idempotent_and_retention_cascades() {
     ));
 
     // Newest first.
-    let listed = alerts.recent_alerts(10).await.unwrap();
+    let listed = alerts
+        .recent_alerts(10, &Scope::everything())
+        .await
+        .unwrap();
     assert_eq!(listed.len(), 2);
     assert_eq!(listed[0].alert.id, recent.id);
     assert_eq!(listed[1].alert.id, old.id);

@@ -41,7 +41,7 @@ pub const DISPATCHER_KEY: &str = "e2e-dispatcher-key";
 pub const EXPIRED_KEY: &str = "e2e-expired-key";
 /// `OPERATOR_API_KEYS` for both services: alice and bob have no role, so
 /// they are admins, as every key was before roles existed.
-fn operator_keys() -> String {
+pub fn operator_keys() -> String {
     format!(
         "alice:{OPERATOR_KEY},bob:{SECOND_OPERATOR_KEY},\
          vera;role=viewer:{VIEWER_KEY},\
@@ -471,8 +471,14 @@ impl Stack {
 
     /// Opens a Server-Sent Events stream as an operator.
     pub async fn open_stream(&self, path: &str) -> SseStream {
+        self.open_stream_as(OPERATOR_KEY, path).await
+    }
+
+    pub async fn open_stream_as(&self, key: &str, path: &str) -> SseStream {
         let response = self
-            .operator_get(path)
+            .http
+            .get(self.url(path))
+            .header("X-API-Key", key)
             .send()
             .await
             .expect("stream request");

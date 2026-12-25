@@ -47,6 +47,10 @@ pub struct DispatchAlertRequest {
     /// The text in other languages, by tag.
     #[serde(default)]
     pub translations: Translations,
+    /// Only the devices of this organisation get it. An operator of one can
+    /// leave it out; for an operator of the deployment, left out means every
+    /// device.
+    pub org: Option<String>,
 }
 
 impl DispatchAlertRequest {
@@ -112,7 +116,8 @@ pub async fn dispatch_alert(
     if let Some(send_at) = send_at {
         check_send_at(send_at, Utc::now())?;
     }
-    let mut alert = payload.into_alert()?;
+    let org = operator.scope.owner_for(payload.org.as_deref())?;
+    let mut alert = payload.into_alert()?.for_org(org);
     if let Some(send_at) = send_at {
         alert = alert.scheduled_for(send_at);
     }
@@ -244,7 +249,7 @@ pub async fn update_alert(
 ) -> Result<impl IntoResponse, ApiError> {
     let result = state
         .alert_dispatch_service
-        .update(AlertId(id), payload.into_changes()?)
+        .update(AlertId(id), payload.into_changes()?, &operator.scope)
         .await?;
     Ok(finish_change(&state, &operator, AuditAction::AlertUpdate, result).await)
 }
@@ -263,7 +268,7 @@ pub async fn cancel_alert(
         .map_err(|e| AppError::Validation(e.to_string()))?;
     let result = state
         .alert_dispatch_service
-        .cancel(AlertId(id), payload.reason.as_deref())
+        .cancel(AlertId(id), payload.reason.as_deref(), &operator.scope)
         .await?;
     Ok(finish_change(&state, &operator, AuditAction::AlertCancel, result).await)
 }
@@ -281,11 +286,12 @@ pub fn clamp_limit(limit: Option<i64>) -> i64 {
 /// `GET /alerts?limit=N` (operators): newest alerts first.
 pub async fn list_alerts(
     State(state): State<AppState>,
+    operator: Operator,
     Query(query): Query<ListAlertsQuery>,
 ) -> Result<Json<Vec<AlertRecord>>, ApiError> {
     let alerts = state
         .alert_dispatch_service
-        .recent(clamp_limit(query.limit))
+        .recent(clamp_limit(query.limit), &operator.scope)
         .await?;
     Ok(Json(alerts))
 }
@@ -295,10 +301,11 @@ pub async fn list_alerts(
 pub async fn get_alert(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
+    operator: Operator,
 ) -> Result<Json<AlertDetails>, ApiError> {
     let details = state
         .alert_dispatch_service
-        .alert_details(AlertId(id))
+        .alert_details(AlertId(id), &operator.scope)
         .await?;
     Ok(Json(details))
 }

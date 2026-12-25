@@ -12,6 +12,7 @@ How devices and operators are authenticated, and what is deliberately not covere
 | **One-time WebSocket tickets** | A token is never put in a URL. The device trades it over HTTP for a ticket bound to that device, valid for 30 s and usable once; the worker consumes it atomically. A ticket for device A cannot open a socket as device B (`403`). |
 | **Server-side location** | The worker takes the device's shard and position from the coordinator's Redis record, not from the client. A client cannot claim another shard to receive its alerts. |
 | **Operator API keys** | `X-API-Key` on `POST /alerts`, `GET /alerts*`, `/admin/*` (coordinator and the worker's `/admin/presence`) and the dashboard's stream and device list. Each key belongs to a named operator and has a role, **viewer** (read), **dispatcher** (also send alerts) or **admin** (also revoke, delete and read the audit trail), and may have an expiry date ([configuration](configuration.md)). A role too low gets `403`; an expired key gets `401`, the same answer as an unknown key. Every key is compared in constant time and the comparison never stops early, so timing reveals neither whether a key matched nor which one. With no keys configured, every privileged call is refused. |
+| **Organisations** | An operator key with `org=acme` sees and changes only what belongs to that organisation; anything else is answered `404`. Its alerts reach only its devices, live and by replay, which the worker decides from the coordinator's record of the device. See [Several organisations](#several-organisations). |
 | **Dashboard sign-in (SSO)** | With `OIDC_ISSUER_URL` set, people sign in to the dashboard through the organisation's OpenID Connect provider (Keycloak, Entra ID, Okta, Google). The flow is authorization code with PKCE, a one-time state and a nonce. The ID token's signature (asymmetric algorithms only), issuer, audience, expiry and nonce are checked. The role comes from the person's groups (`OIDC_ROLE_MAP`); someone in no mapped group is not let in. The session is an `HttpOnly`, `SameSite=Lax` cookie (`Secure` and `__Host-` over https), kept in Redis only as a hash. A cookie request that changes something must carry `X-PulseGrid-CSRF: 1`. An admin can end every session at once (`POST /admin/sessions/revoke`). See [ADR 0012](adr/0012-dashboard-sign-in-with-openid-connect.md). |
 | **Audit trail** | Alert dispatches, revocations and deletions are recorded with the operator's name and role, the target and the request id (`GET /admin/audit`), and the operator's name is on every log line of the request. Refused requests of known operators (expired key, role too low) are recorded as `access.denied`. |
 | **Key expiry warnings** | At startup each service logs an error for every expired key and a warning for every key that expires within 14 days. The coordinator exports when each operator's last key runs out, and `OperatorKeyExpiringSoon` / `OperatorKeysExpired` fire from it; rotating a key does not set them off, because the newer key counts. |
@@ -24,6 +25,32 @@ How devices and operators are authenticated, and what is deliberately not covere
 | **Input validation** | Range checks, length limits, enum-typed severity. |
 | **Error hygiene** | 5xx responses return a generic message; details go to logs only. |
 | **Shared protocol code** | One implementation in `domain`, so issuer and verifier, and publisher and subscriber, cannot diverge. |
+
+## Several organisations
+
+One deployment can serve several organisations that must not see each other's alerts and devices ([ADR 0021](adr/0021-several-organisations.md)). Upgrade every coordinator and worker first: older workers do not know organisations and would deliver to every device in the area.
+
+1. Give each organisation an admin key in `OPERATOR_API_KEYS`: `ann;org=acme:<key>`. Keep at least one key without `org`, for whoever runs the deployment.
+2. The organisation's admin makes [enrolment keys](api.md#enrolment-keys). The devices that register with them belong to the organisation. Keep `DEVICE_ENROLMENT=key`: a device that registers without a key belongs to no organisation and gets only the alerts that are for everyone.
+
+| | Operator of an organisation | Operator without one |
+|---|---|---|
+| Alerts they send reach | the organisation's devices | every device, or with `"org"` those of one organisation |
+| Alerts, devices and enrolment keys they see and change | the organisation's | all |
+| Live deliveries on the dashboard | of the organisation's alerts | all |
+| Audit trail (admins) | what the organisation's operators did | everything |
+| Ending all sessions, `/admin/presence` | no (`403`) | yes |
+
+An alert for everyone reaches an organisation's devices, but its operators do not see it in their list.
+
+To hand devices that are already registered to an organisation, change them and their enrolment key in the database. A device's next ticket or heartbeat brings the change to the workers, and it applies from the device's next connection:
+
+```sql
+UPDATE enrolment_keys SET org = 'acme' WHERE id = '<key id>';
+UPDATE devices SET org = 'acme' WHERE enrolment_key_id = '<key id>';
+```
+
+What is shared: the servers and their capacity (rate limits are per address, not per organisation), `/metrics`, and the logs. Do not show those two to an organisation's operators. People who [sign in](configuration.md) to the dashboard through the identity provider are operators of the whole deployment.
 
 ## What is not covered
 

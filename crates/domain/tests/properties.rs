@@ -242,6 +242,7 @@ proptest! {
                 alert_id: Uuid::from_u128(replayed as u128),
                 cancelled_at: chrono::Utc::now(),
                 reason: url.clone(),
+                org: Some(prefix.clone()),
             },
         ] {
             let back: ServerMessage = serde_json::from_str(&message.to_json()).expect("parses");

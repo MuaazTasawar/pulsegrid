@@ -26,6 +26,7 @@ Each record explains one decision that shapes the system: the problem, what was 
 | [0018](0018-alerts-in-several-languages.md) | Alerts carry their translations; the worker sends each device the text in its language | Accepted |
 | [0019](0019-areas-of-several-shapes-and-longitude-180.md) | An area can be several polygons and cross longitude 180 | Accepted; extends 0016 |
 | [0020](0020-a-device-client-library.md) | A JavaScript client library for devices, with token renewal and an app-level ping | Accepted |
+| [0021](0021-several-organisations.md) | Several organisations on one deployment, separated by operator key, enrolment key and alert | Accepted |
 
 To add one, copy the shape of an existing record (Context, Decision, Consequences, Alternatives), give it the next number, and add it to this table.
 

@@ -94,7 +94,9 @@ pub async fn metrics(State(state): State<WorkerState>) -> Response {
 }
 
 /// Requires a valid, unexpired operator key in the `X-API-Key` header. The
-/// worker only offers reads, so any role will do.
+/// worker only offers reads, so any role will do. It does not know which
+/// organisation a device it has no socket of belongs to, so it answers only
+/// operators of the whole deployment.
 pub async fn require_operator(
     State(keys): State<ApiKeys>,
     request: Request,
@@ -105,8 +107,18 @@ pub async fn require_operator(
         .get("x-api-key")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if keys.verify(presented) {
-        next.run(request).await
+    let found = keys
+        .identify(presented)
+        .filter(|key| !key.is_expired(chrono::Utc::now()));
+    if let Some(key) = found {
+        match key.scope().require_everything() {
+            Ok(()) => next.run(request).await,
+            Err(e) => (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response(),
+        }
     } else {
         (
             StatusCode::UNAUTHORIZED,

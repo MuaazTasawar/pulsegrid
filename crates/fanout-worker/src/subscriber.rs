@@ -62,14 +62,16 @@ pub fn fanout(
             alert_id,
             cancelled_at,
             reason,
+            org,
         } => {
             let text = ServerMessage::AlertCancelled {
                 alert_id: *alert_id,
                 cancelled_at: *cancelled_at,
                 reason: reason.clone(),
+                org: org.clone(),
             }
             .to_json();
-            registry.send_text_to_shard(shard_prefix, &text)
+            registry.send_text_to_shard(shard_prefix, org.as_deref(), &text)
         }
     };
     Ok(Fanout {
@@ -244,6 +246,7 @@ fn on_alert(state: &WorkerState, prefix: &str, payload: Bytes) -> Option<AlertEv
     let state = state.clone();
     let prefix = prefix.to_string();
     let event = fanout.event;
+    let org = event.org().map(str::to_owned);
     tokio::spawn(async move {
         // The stored numbers are about the alert as first sent. Adding its
         // updates would count the same devices again.
@@ -267,6 +270,7 @@ fn on_alert(state: &WorkerState, prefix: &str, payload: Bytes) -> Option<AlertEv
             alert_id,
             kind,
             shard_prefix: prefix,
+            org,
             delivered: r.delivered,
             dropped: r.dropped,
             filtered_out: r.filtered_out,
@@ -355,6 +359,7 @@ mod tests {
             alert_id: alert.id.0,
             cancelled_at: chrono::Utc::now(),
             reason: Some("false alarm".into()),
+            org: None,
         }
         .to_json();
         let f = fanout(&reg, "tkrt", Bytes::from(text.clone())).unwrap();

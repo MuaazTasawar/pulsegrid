@@ -6,6 +6,7 @@ use crate::device::Location;
 use crate::errors::AppError;
 use crate::geo;
 use crate::language::{self, Translations};
+use crate::org;
 use crate::polygon::{self, Polygon, Polygons};
 use crate::protocol;
 
@@ -127,6 +128,9 @@ pub struct Alert {
     /// When this revision was made; None for the first one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<DateTime<Utc>>,
+    /// The organisation whose devices get it; None: every device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
 }
 
 /// The moment an alert sent or updated at `now` expires, or why the number
@@ -206,6 +210,7 @@ impl Alert {
             expires_at: None,
             revision: first_revision(),
             updated_at: None,
+            org: None,
         })
     }
 
@@ -257,6 +262,18 @@ impl Alert {
     pub fn expiring_in(mut self, seconds: i64) -> Result<Self, AppError> {
         self.expires_at = Some(expiry_after(self.created_at, seconds)?);
         Ok(self)
+    }
+
+    /// The same alert, only for the devices of `org` (every device if None).
+    pub fn for_org(mut self, org: Option<String>) -> Self {
+        self.org = org;
+        self
+    }
+
+    /// Whether the alert is meant for a device of this organisation,
+    /// wherever the device is.
+    pub fn is_for(&self, device_org: Option<&str>) -> bool {
+        org::reaches(self.org.as_deref(), device_org)
     }
 
     /// When this revision was made: what a device acknowledges, and what

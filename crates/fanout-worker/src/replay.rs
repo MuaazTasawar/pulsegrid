@@ -33,6 +33,7 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::connection_registry::Outbound;
+use crate::ws::Authorized;
 use crate::WorkerState;
 
 /// How long a device's cursor is remembered.
@@ -241,11 +242,13 @@ pub fn plan_replay(
                 alert_id,
                 cancelled_at,
                 reason,
+                org,
             } => plan.push(Outbound::Control {
                 text: ServerMessage::AlertCancelled {
                     alert_id,
                     cancelled_at,
                     reason,
+                    org,
                 }
                 .to_json(),
                 close: false,
@@ -308,9 +311,7 @@ where
 pub async fn run_replay(
     state: WorkerState,
     device_id: Uuid,
-    shard_prefix: String,
-    location: Location,
-    language: Option<String>,
+    auth: Authorized,
     connected_at: DateTime<Utc>,
     sender: mpsc::Sender<Outbound>,
 ) {
@@ -326,14 +327,20 @@ pub async fn run_replay(
     let since = cursor.unwrap_or_else(|| connected_at - no_cursor_window());
 
     let stored = read_until_ok(failures, device_id, "stored alerts", &sender, || {
-        infra::nats::replay_alerts(&state.nats, &shard_prefix, since, MAX_STREAM_READ)
+        infra::nats::replay_alerts_where(
+            &state.nats,
+            &auth.shard_prefix,
+            since,
+            MAX_STREAM_READ,
+            |event| event.is_for(auth.org.as_deref()),
+        )
     });
     let Some(stored) = stored.await else { return };
 
     let plan = plan_replay(
         stored,
-        &location,
-        language.as_deref(),
+        &auth.location,
+        auth.language.as_deref(),
         connected_at,
         Utc::now(),
         state.config.replay_max_alerts,
@@ -455,6 +462,7 @@ mod tests {
             alert_id: alert.id.0,
             cancelled_at: alert.created_at + ChronoDuration::seconds(30),
             reason: None,
+            org: None,
         }
     }
 

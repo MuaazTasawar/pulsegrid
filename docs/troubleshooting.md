@@ -17,7 +17,7 @@ Common symptoms, their likely cause and the fix.
 | WebSocket connect returns **421** | This worker does not lease the device's shard, or your `shard_prefix` hint is stale | Use the `ws_url` from a fresh ticket; drop the `shard_prefix` parameter |
 | `POST /alerts` returns **401** | Missing, wrong or expired `X-API-Key` | Send one of the keys in `OPERATOR_API_KEYS`; if that list is empty, every privileged call is refused. The service logs an `ERROR` at startup for each expired key |
 | An operator call returns **403** `this needs the ... role` | The key's role is too low | Use a key with that role, or change the entry's `role=` and restart (viewer < dispatcher < admin) |
-| A service refuses to start: `OPERATOR_API_KEYS entry for ...` | A misspelt role or attribute, or a date not written `YYYY-MM-DD` | Fix the entry; only `role=` and `expires=` are allowed |
+| A service refuses to start: `OPERATOR_API_KEYS entry for ...` | A misspelt role or attribute, or a date not written `YYYY-MM-DD` | Fix the entry; only `role=`, `org=` and `expires=` are allowed, and a name has one role and one organisation |
 | `POST /alerts` returns **207** | NATS unreachable or slow for some shards | Check `failed_shards`, NATS health, and the coordinator logs |
 | `429 Too Many Requests` | Per-IP rate limit | Slow down; for load tests start the coordinator with `RATE_LIMIT_DISABLED=true` |
 | `loadgen` fails to register or connect devices | Rate limits, or no worker for the shard | Disable the coordinator's rate limits for the test; check a worker is running |

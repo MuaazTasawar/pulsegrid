@@ -6,7 +6,7 @@
 
 use base64::Engine;
 use chrono::{DateTime, Duration, Utc};
-use domain::AppError;
+use domain::{AppError, Scope};
 use infra::enrolment::{EnrolmentKey, KeyRevocation, NewEnrolmentKey};
 use infra::EnrolmentKeyRepository;
 use rand::RngCore;
@@ -82,6 +82,7 @@ pub struct KeyRequest<'a> {
     pub expires_in_seconds: Option<i64>,
     pub max_devices: Option<i32>,
     pub created_by: &'a str,
+    pub org: Option<&'a str>,
 }
 
 #[derive(Clone)]
@@ -123,21 +124,27 @@ impl EnrolmentService {
                 created_by: request.created_by,
                 expires_at,
                 max_devices: request.max_devices,
+                org: request.org,
             })
             .await?;
         Ok((stored, key))
     }
 
-    pub async fn list(&self) -> Result<Vec<EnrolmentKey>, AppError> {
-        self.repo.list().await
+    pub async fn list(&self, scope: &Scope) -> Result<Vec<EnrolmentKey>, AppError> {
+        self.repo.list(scope).await
     }
 
     /// Revokes the key, and with `with_devices` marks the devices that
     /// registered with it as revoked in the database. The caller still has
     /// to put those devices on the fast revocation list and tell them.
-    pub async fn revoke(&self, id: Uuid, with_devices: bool) -> Result<KeyRevocation, AppError> {
+    pub async fn revoke(
+        &self,
+        id: Uuid,
+        with_devices: bool,
+        scope: &Scope,
+    ) -> Result<KeyRevocation, AppError> {
         self.repo
-            .revoke(id, with_devices)
+            .revoke(id, with_devices, scope)
             .await?
             .ok_or_else(|| AppError::NotFound(format!("enrolment key {id}")))
     }

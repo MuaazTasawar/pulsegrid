@@ -111,6 +111,7 @@ proptest! {
                 expires_at: None,
                 revision: 1,
                 updated_at: None,
+                org: None,
             })
             .collect();
         // The stream hands alerts over oldest first.

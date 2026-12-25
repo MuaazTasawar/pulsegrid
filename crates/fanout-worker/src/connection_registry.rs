@@ -35,7 +35,8 @@ pub struct BroadcastResult {
     pub delivered: usize,
     /// Sockets skipped because their queue was full (or already closing).
     pub dropped: usize,
-    /// Sockets in the shard that are outside the alert circle.
+    /// Sockets in the shard that are outside the alert circle. Devices of
+    /// other organisations are not counted here or anywhere else.
     pub filtered_out: usize,
 }
 
@@ -45,6 +46,8 @@ struct Connection {
     location: RwLock<Location>,
     /// The language the device asked for when it connected (normalized).
     language: Option<String>,
+    /// The organisation the device belongs to.
+    org: Option<String>,
     sender: mpsc::Sender<Outbound>,
 }
 
@@ -86,17 +89,18 @@ impl ConnectionRegistry {
     /// Registers a connection. If the device already has one, the old one is
     /// told to close and replaced.
     pub fn register(&self, device_id: Uuid, shard_prefix: &str, location: Location) -> Registered {
-        self.register_with_language(device_id, shard_prefix, location, None)
+        self.register_with(device_id, shard_prefix, location, None, None)
     }
 
     /// `register`, for a device that wants alerts in `language` (a tag from
-    /// `domain::language::normalize_tag`).
-    pub fn register_with_language(
+    /// `domain::language::normalize_tag`) and belongs to `org`.
+    pub fn register_with(
         &self,
         device_id: Uuid,
         shard_prefix: &str,
         location: Location,
         language: Option<String>,
+        org: Option<String>,
     ) -> Registered {
         let (sender, receiver) = mpsc::channel(CONNECTION_CHANNEL_CAPACITY);
         let conn = Arc::new(Connection {
@@ -104,6 +108,7 @@ impl ConnectionRegistry {
             shard: shard_prefix.to_string(),
             location: RwLock::new(location),
             language,
+            org,
             sender,
         });
         let conn_id = conn.id;
@@ -142,7 +147,8 @@ impl ConnectionRegistry {
     }
 
     /// Queues `payload` to every connection of `shard_prefix` whose device is
-    /// inside the alert's area. If the alert has translations, a device that
+    /// inside the alert's area and, if the alert belongs to an organisation,
+    /// who belong to it too. If the alert has translations, a device that
     /// asked for a language gets only the text that suits it; each text is
     /// serialized once, however many devices get it. Uses `try_send` on purpose: this runs inside
     /// the shared NATS subscriber loop, so it must never wait for one slow
@@ -162,6 +168,9 @@ impl ConnectionRegistry {
         let mut texts: HashMap<Option<&str>, Bytes> = HashMap::new();
         for entry in shard.iter() {
             let conn = entry.value();
+            if !alert.is_for(conn.org.as_deref()) {
+                continue;
+            }
             if !alert.contains(&conn.location()) {
                 result.filtered_out += 1;
                 continue;
@@ -187,15 +196,24 @@ impl ConnectionRegistry {
         result
     }
 
-    /// Queues a text frame to every connection of `shard_prefix`, wherever
-    /// in the shard its device is. Like an alert, it is skipped for a
+    /// Queues a text frame about something of `org` (None: of everyone) to
+    /// the connections of `shard_prefix` it is meant for, wherever in the
+    /// shard their devices are. Like an alert, it is skipped for a
     /// connection whose queue is full.
-    pub fn send_text_to_shard(&self, shard_prefix: &str, text: &str) -> BroadcastResult {
+    pub fn send_text_to_shard(
+        &self,
+        shard_prefix: &str,
+        org: Option<&str>,
+        text: &str,
+    ) -> BroadcastResult {
         let mut result = BroadcastResult::default();
         let Some(shard) = self.inner.by_shard.get(shard_prefix) else {
             return result;
         };
         for entry in shard.iter() {
+            if !domain::org::reaches(org, entry.value().org.as_deref()) {
+                continue;
+            }
             let message = Outbound::Control {
                 text: text.to_string(),
                 close: false,
@@ -322,14 +340,56 @@ mod tests {
     }
 
     #[test]
+    fn an_organisations_alert_stays_within_it() {
+        let reg = ConnectionRegistry::new();
+        let here = loc(KARACHI.0, KARACHI.1);
+        let connect = |org: Option<&str>| {
+            reg.register_with(Uuid::new_v4(), "tkrt", here, None, org.map(String::from))
+                .receiver
+        };
+        let (mut acme, mut bolt, mut none) =
+            (connect(Some("acme")), connect(Some("bolt")), connect(None));
+
+        let (everyones, payload) = alert(1_000.0);
+        assert_eq!(
+            reg.broadcast_to_shard("tkrt", &everyones, &payload)
+                .delivered,
+            3
+        );
+        let acmes = everyones.for_org(Some("acme".into()));
+        assert_eq!(
+            reg.broadcast_to_shard("tkrt", &acmes, &payload),
+            // The other two are not even mentioned.
+            BroadcastResult {
+                delivered: 1,
+                dropped: 0,
+                filtered_out: 0
+            }
+        );
+        assert_eq!(
+            reg.send_text_to_shard("tkrt", Some("acme"), "x").delivered,
+            1
+        );
+        assert_eq!(reg.send_text_to_shard("tkrt", None, "x").delivered, 3);
+
+        let received = |receiver: &mut mpsc::Receiver<Outbound>| {
+            std::iter::from_fn(|| receiver.try_recv().ok()).count()
+        };
+        assert_eq!(received(&mut acme), 4);
+        assert_eq!(received(&mut bolt), 2);
+        assert_eq!(received(&mut none), 2);
+    }
+
+    #[test]
     fn each_device_gets_the_text_in_its_language() {
         let reg = ConnectionRegistry::new();
         let connect = |language: Option<&str>| {
-            reg.register_with_language(
+            reg.register_with(
                 Uuid::new_v4(),
                 "tkrt",
                 loc(KARACHI.0, KARACHI.1),
                 language.map(String::from),
+                None,
             )
             .receiver
         };

@@ -6,7 +6,7 @@
 //! sees a key.
 
 use chrono::{DateTime, Utc};
-use domain::{AppError, Device};
+use domain::{AppError, Device, Scope};
 use serde::Serialize;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -39,6 +39,9 @@ pub struct EnrolmentKey {
     pub devices_enrolled: i32,
     pub revoked_at: Option<DateTime<Utc>>,
     pub status: EnrolmentKeyStatus,
+    /// The organisation that devices registering with it belong to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
 }
 
 /// What is stored for a new key.
@@ -52,6 +55,7 @@ pub struct NewEnrolmentKey<'a> {
     pub created_by: &'a str,
     pub expires_at: Option<DateTime<Utc>>,
     pub max_devices: Option<i32>,
+    pub org: Option<&'a str>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -65,6 +69,7 @@ struct KeyRow {
     max_devices: Option<i32>,
     devices_enrolled: i32,
     revoked_at: Option<DateTime<Utc>>,
+    org: Option<String>,
 }
 
 impl KeyRow {
@@ -92,12 +97,13 @@ impl KeyRow {
             devices_enrolled: self.devices_enrolled,
             revoked_at: self.revoked_at,
             status,
+            org: self.org,
         }
     }
 }
 
 const KEY_COLUMNS: &str = "id, name, key_prefix, created_by, created_at, expires_at, \
-     max_devices, devices_enrolled, revoked_at";
+     max_devices, devices_enrolled, revoked_at, org";
 
 /// What became of a revocation.
 #[derive(Debug, Clone)]
@@ -106,6 +112,14 @@ pub struct KeyRevocation {
     /// The devices that were revoked with the key, when that was asked for:
     /// those registered with it and not already revoked.
     pub devices_revoked: Vec<Uuid>,
+}
+
+/// What a registration with a key came to.
+#[derive(Debug, Clone)]
+pub struct Enrolled {
+    pub key_id: Uuid,
+    /// The key's organisation, which is now the device's.
+    pub org: Option<String>,
 }
 
 #[derive(Clone)]
@@ -121,8 +135,8 @@ impl EnrolmentKeyRepository {
     pub async fn create(&self, key: &NewEnrolmentKey<'_>) -> Result<EnrolmentKey, AppError> {
         let row: KeyRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "INSERT INTO enrolment_keys \
-                 (id, name, key_hash, key_prefix, created_by, expires_at, max_devices) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7) \
+                 (id, name, key_hash, key_prefix, created_by, expires_at, max_devices, org) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
              RETURNING {KEY_COLUMNS}"
         )))
         .bind(key.id)
@@ -132,17 +146,20 @@ impl EnrolmentKeyRepository {
         .bind(key.created_by)
         .bind(key.expires_at)
         .bind(key.max_devices)
+        .bind(key.org)
         .fetch_one(&self.pool)
         .await
         .map_err(db_err)?;
         Ok(row.into_key(Utc::now()))
     }
 
-    /// Every key, newest first, revoked and expired ones included.
-    pub async fn list(&self) -> Result<Vec<EnrolmentKey>, AppError> {
+    /// Every key in `scope`, newest first, revoked and expired ones included.
+    pub async fn list(&self, scope: &Scope) -> Result<Vec<EnrolmentKey>, AppError> {
         let rows: Vec<KeyRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {KEY_COLUMNS} FROM enrolment_keys ORDER BY created_at DESC, id"
+            "SELECT {KEY_COLUMNS} FROM enrolment_keys \
+             WHERE $1::TEXT IS NULL OR org = $1 ORDER BY created_at DESC, id"
         )))
+        .bind(scope.org_name())
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)?;
@@ -153,18 +170,20 @@ impl EnrolmentKeyRepository {
     /// Revokes a key (again, harmlessly: the first time is kept) and, when
     /// `with_devices` is true, marks every device registered with it as
     /// revoked in the same transaction. Telling Redis and the devices is
-    /// the caller's job. `None` when there is no such key.
+    /// the caller's job. `None` when there is no such key in `scope`.
     pub async fn revoke(
         &self,
         id: Uuid,
         with_devices: bool,
+        scope: &Scope,
     ) -> Result<Option<KeyRevocation>, AppError> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let row: Option<KeyRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "UPDATE enrolment_keys SET revoked_at = COALESCE(revoked_at, now()) \
-             WHERE id = $1 RETURNING {KEY_COLUMNS}"
+             WHERE id = $1 AND ($2::TEXT IS NULL OR org = $2) RETURNING {KEY_COLUMNS}"
         )))
         .bind(id)
+        .bind(scope.org_name())
         .fetch_optional(&mut *tx)
         .await
         .map_err(db_err)?;
@@ -192,34 +211,40 @@ impl EnrolmentKeyRepository {
 
     /// Stores a device that registered with the key whose hash is
     /// `key_hash`, and counts the registration against the key, in one
-    /// transaction. `None` (and nothing stored) when no usable key has that
+    /// transaction. The device belongs to the key's organisation, whatever
+    /// `device` says. `None` (and nothing stored) when no usable key has that
     /// hash: unknown, revoked, expired or used up.
-    pub async fn enrol(&self, device: &Device, key_hash: &str) -> Result<Option<Uuid>, AppError> {
+    pub async fn enrol(
+        &self,
+        device: &Device,
+        key_hash: &str,
+    ) -> Result<Option<Enrolled>, AppError> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         // The row lock this takes is what keeps `max_devices` exact when
         // many devices register with the same key at once.
-        let key_id: Option<Uuid> = sqlx::query_scalar(
+        let enrolled: Option<(Uuid, Option<String>)> = sqlx::query_as(
             r#"
             UPDATE enrolment_keys SET devices_enrolled = devices_enrolled + 1
             WHERE key_hash = $1
               AND revoked_at IS NULL
               AND (expires_at IS NULL OR expires_at > now())
               AND (max_devices IS NULL OR devices_enrolled < max_devices)
-            RETURNING id
+            RETURNING id, org
             "#,
         )
         .bind(key_hash)
         .fetch_optional(&mut *tx)
         .await
         .map_err(db_err)?;
-        let Some(key_id) = key_id else {
+        let Some((key_id, org)) = enrolled else {
             return Ok(None);
         };
         sqlx::query(
             r#"
             INSERT INTO devices
-                (id, lat, lon, geohash, shard_prefix, registered_at, last_seen, enrolment_key_id)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                (id, lat, lon, geohash, shard_prefix, registered_at, last_seen, enrolment_key_id,
+                 org)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
             "#,
         )
         .bind(device.id.0)
@@ -230,11 +255,12 @@ impl EnrolmentKeyRepository {
         .bind(device.registered_at)
         .bind(device.last_seen)
         .bind(key_id)
+        .bind(&org)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
         tx.commit().await.map_err(db_err)?;
-        Ok(Some(key_id))
+        Ok(Some(Enrolled { key_id, org }))
     }
 
     /// Gives back the place a registration took, when the registration
@@ -268,6 +294,7 @@ mod tests {
             max_devices: None,
             devices_enrolled: 0,
             revoked_at: None,
+            org: None,
         }
     }
 

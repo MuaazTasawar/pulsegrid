@@ -22,6 +22,8 @@ export interface Alert {
   expires_at?: string;
   revision?: number;
   updated_at?: string;
+  /** The organisation it is for; absent when it is for every device. */
+  org?: string;
 }
 
 /** Where the device's state is kept between runs. */
