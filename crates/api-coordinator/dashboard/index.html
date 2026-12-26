@@ -108,7 +108,40 @@
       <h2>Recent alerts</h2>
       <p class="muted">Each shard lights up green when it delivered to live sockets, grey when it reached none. Hover a shard for its numbers.</p>
       <p id="log-note" class="muted" role="status"></p>
-      <div id="log"></div>
+      <div id="log" class="list"></div>
+    </section>
+
+    <section id="keys-section" hidden>
+      <h2>Enrolment keys</h2>
+      <p class="muted">A device registers with one of these. Give each batch of devices its own key.</p>
+      <label for="key-name">What the key is for</label>
+      <input id="key-name" type="text" maxlength="64" placeholder="trucks, first batch" autocomplete="off">
+      <label for="key-max">How many devices may use it (optional)</label>
+      <input id="key-max" type="number" min="1" max="10000000" step="1" placeholder="no limit">
+      <label for="key-expires">Stops working</label>
+      <select id="key-expires">
+        <option value="86400">after 1 day</option>
+        <option value="604800">after 7 days</option>
+        <option value="2592000" selected>after 30 days</option>
+        <option value="31536000">after 1 year</option>
+        <option value="">when it is revoked</option>
+      </select>
+      <div id="key-org-controls" hidden>
+        <label for="key-org">Its devices belong to the organisation (optional)</label>
+        <input id="key-org" type="text" maxlength="32" placeholder="none" autocapitalize="off" autocomplete="off" spellcheck="false">
+      </div>
+      <button id="create-key" type="button">Make a key</button>
+      <p id="keys-note" class="muted" role="status"></p>
+
+      <div id="new-key" hidden>
+        <label for="new-key-value">The new key. It is shown only now: copy it before you go on.</label>
+        <input id="new-key-value" type="text" readonly autocomplete="off" spellcheck="false">
+        <button id="copy-key" type="button">Copy</button>
+        <button id="hide-key" type="button" class="quiet">I have it, hide it</button>
+      </div>
+
+      <label class="check"><input id="keys-ended" type="checkbox"> Also show keys that no longer work</label>
+      <div id="keys" class="list"></div>
     </section>
   </aside>
 

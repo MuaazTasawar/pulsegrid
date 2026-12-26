@@ -4,6 +4,10 @@ What changed, grouped by milestone. There are no numbered releases: `main` is al
 
 ## Unreleased
 
+- **Phase 69, enrolment keys in the dashboard:**
+  - Admins can make, list and revoke enrolment keys in the dashboard, which until now took the API. A new key is shown once, with a button to copy it, and stops working after 30 days unless another time is chosen.
+  - Revoking a key can also cut off every device that registered with it. An admin of an organisation sees only its keys; whoever runs the deployment chooses the organisation a key is for.
+
 - **Phase 68, safer sign-in:**
   - **Security fix:** a dashboard sign-in can only be finished in the browser that started it. Until now someone could stop at the last step of their own sign-in and send that link to a colleague, who would then have worked in the sender's account without noticing. Sign-ins under way during the upgrade have to be started again.
   - An admin of an organisation can end the dashboard sessions of that organisation with `POST /admin/sessions/revoke`, which was refused before. Whoever runs the deployment can do so with `?org=acme`. Upgrade every coordinator first: older ones do not notice that one organisation's sessions were ended.

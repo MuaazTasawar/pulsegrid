@@ -56,6 +56,20 @@ const els = {
   devicesNote: $('devices-note'),
   log: $('log'),
   logNote: $('log-note'),
+  keysSection: $('keys-section'),
+  keyName: $('key-name'),
+  keyMax: $('key-max'),
+  keyExpires: $('key-expires'),
+  keyOrgControls: $('key-org-controls'),
+  keyOrg: $('key-org'),
+  createKey: $('create-key'),
+  keysNote: $('keys-note'),
+  newKey: $('new-key'),
+  newKeyValue: $('new-key-value'),
+  copyKey: $('copy-key'),
+  hideKey: $('hide-key'),
+  keysEnded: $('keys-ended'),
+  keys: $('keys'),
 };
 
 // ---------------------------------------------------------------- the map
@@ -323,10 +337,13 @@ function statusOf(record) {
 // Fills in what the stream does not say: titles, and what became of alerts
 // sent before this page was opened.
 async function loadRecent() {
+  const who = shownTo;
   try {
     const response = await fetch('/alerts?limit=' + MAX_ALERTS_SHOWN, { headers: authHeaders() });
     if (!response.ok) return;
-    for (const alert of (await response.json()).reverse()) {
+    const recent = await response.json();
+    if (who !== shownTo) return; // another operator connected meanwhile
+    for (const alert of recent.reverse()) {
       const record = alertRecord(alert.id);
       record.title = alert.title;
       record.org = alert.org || null;
@@ -611,6 +628,182 @@ els.clearDevices.addEventListener('click', () => {
   els.devicesNote.textContent = '';
 });
 
+// --------------------------------------------------------- enrolment keys
+
+let enrolmentKeys = [];
+
+const KEY_STATUS = {
+  active: 'works', expired: 'expired', used_up: 'all places used', revoked: 'revoked',
+};
+
+function hideNewKey() {
+  els.newKeyValue.value = '';
+  els.newKey.hidden = true;
+}
+
+function clearKeys() {
+  enrolmentKeys = [];
+  els.keys.replaceChildren();
+  els.keysNote.textContent = '';
+  els.keyName.value = '';
+  els.keyMax.value = '';
+  els.keyOrg.value = '';
+  hideNewKey();
+}
+
+async function loadKeys() {
+  const who = shownTo;
+  try {
+    const response = await fetch('/admin/enrolment-keys', { headers: authHeaders() });
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+    const keys = await response.json();
+    if (who !== shownTo) return; // another operator connected meanwhile
+    enrolmentKeys = keys;
+    renderKeys();
+  } catch (error) {
+    if (who === shownTo) els.keysNote.textContent = 'Could not load the keys: ' + error.message;
+  }
+}
+
+function renderKeys() {
+  els.keys.replaceChildren();
+  const shown = enrolmentKeys.filter((key) => els.keysEnded.checked || key.status === 'active');
+  if (shown.length === 0) {
+    const none = document.createElement('p');
+    none.className = 'muted';
+    none.textContent = enrolmentKeys.length === 0 ? 'No keys yet.' : 'No key works at the moment.';
+    els.keys.append(none);
+  }
+  for (const key of shown) {
+    const row = document.createElement('div');
+    row.className = 'row';
+
+    const name = document.createElement('div');
+    name.className = 'name';
+    name.textContent = key.name;
+    if (wholeDeployment && key.org) {
+      const org = document.createElement('span');
+      org.className = 'org';
+      org.textContent = key.org;
+      org.title = 'Its devices belong to ' + key.org;
+      name.append(' ', org);
+    }
+
+    const numbers = document.createElement('div');
+    numbers.className = 'numbers';
+    numbers.textContent = key.key_prefix + '\u2026, ' + key.devices_enrolled +
+      (key.max_devices ? ' of ' + key.max_devices : '') + ' devices, made by ' + key.created_by +
+      ' on ' + new Date(key.created_at).toLocaleDateString();
+
+    const state = document.createElement('div');
+    state.className = 'state';
+    const label = document.createElement('span');
+    label.textContent = KEY_STATUS[key.status] || key.status;
+    if (key.status === 'active' && key.expires_at) {
+      label.textContent += ' until ' + new Date(key.expires_at).toLocaleString();
+    }
+    state.append(label);
+
+    const actions = document.createElement('div');
+    if (key.status !== 'revoked') actions.append(revokeButton(key, false));
+    // Also for a key that already stopped: a leak can be found out later.
+    if (key.devices_enrolled > 0) actions.append(revokeButton(key, true));
+    row.append(name, numbers, state, actions);
+    els.keys.append(row);
+  }
+}
+
+function revokeButton(key, withDevices) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'quiet';
+  button.textContent = withDevices ? 'Revoke with its devices' : 'Revoke';
+  button.addEventListener('click', () => revokeKey(key, withDevices, button));
+  return button;
+}
+
+async function revokeKey(key, withDevices, button) {
+  const what = withDevices
+    ? 'Every device that registered with it is cut off and has to register again with another key.'
+    : 'No more devices can register with it. Those that already did keep working.';
+  if (!window.confirm('Revoke "' + key.name + '"? ' + what + ' This cannot be undone.')) return;
+  button.disabled = true;
+  try {
+    const response = await fetch('/admin/enrolment-keys/' + encodeURIComponent(key.id) + '/revoke', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json', 'X-PulseGrid-CSRF': '1' }),
+      body: JSON.stringify({ revoke_devices: withDevices }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      els.keysNote.textContent = 'Refused (HTTP ' + response.status + '): ' + (data.error || 'no details');
+      return;
+    }
+    els.keysNote.textContent = 'Revoked "' + key.name + '"' +
+      (withDevices ? ' and ' + data.devices_revoked + ' devices' : '') + '.';
+    await loadKeys();
+  } catch (error) {
+    els.keysNote.textContent = 'Could not revoke: ' + error.message;
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function createKey() {
+  const name = els.keyName.value.trim();
+  if (!name) { els.keysNote.textContent = 'Say what the key is for.'; return; }
+  // A browser gives '' for a number it cannot read: that is not "no limit".
+  if (!els.keyMax.validity.valid) {
+    els.keysNote.textContent = 'The number of devices must be a whole number, at least 1.';
+    return;
+  }
+  const body = { name };
+  if (els.keyMax.value) body.max_devices = Number(els.keyMax.value);
+  if (els.keyExpires.value) body.expires_in_seconds = Number(els.keyExpires.value);
+  if (wholeDeployment && els.keyOrg.value.trim()) body.org = els.keyOrg.value.trim();
+
+  const who = shownTo;
+  els.createKey.disabled = true;
+  hideNewKey();
+  els.keysNote.textContent = 'Making the key\u2026';
+  try {
+    const response = await fetch('/admin/enrolment-keys', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json', 'X-PulseGrid-CSRF': '1' }),
+      body: JSON.stringify(body),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (who !== shownTo) return;
+    if (!response.ok) {
+      els.keysNote.textContent = 'Refused (HTTP ' + response.status + '): ' + (data.error || 'no details');
+      return;
+    }
+    els.newKeyValue.value = data.key;
+    els.newKey.hidden = false;
+    els.keyName.value = '';
+    els.keysNote.textContent = 'Made "' + data.name + '".';
+    await loadKeys();
+  } catch (error) {
+    els.keysNote.textContent = 'Could not make the key: ' + error.message;
+  } finally {
+    els.createKey.disabled = false;
+  }
+}
+
+els.createKey.addEventListener('click', createKey);
+els.keysEnded.addEventListener('change', renderKeys);
+els.hideKey.addEventListener('click', hideNewKey);
+els.copyKey.addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText(els.newKeyValue.value);
+    els.keysNote.textContent = 'Copied.';
+  } catch (_) {
+    // Without https a page has no clipboard; the text can still be copied.
+    els.newKeyValue.select();
+    els.keysNote.textContent = 'Press Ctrl+C (or Cmd+C) to copy the selected key.';
+  }
+});
+
 // ----------------------------------------------------------------- stream
 
 let streamAbort = null;
@@ -663,6 +856,7 @@ function forgetOthers(who) {
     els.result.textContent = '';
     els.logNote.textContent = '';
     els.org.value = '';
+    clearKeys();
   }
   shownTo = who;
 }
@@ -676,6 +870,7 @@ async function showIdentity() {
   els.send.disabled = false;
   els.orgControls.hidden = true;
   els.orgNote.hidden = true;
+  els.keysSection.hidden = true;
   maySend = false;
   wholeDeployment = false;
   try {
@@ -699,6 +894,11 @@ async function showIdentity() {
       els.send.disabled = true;
     }
     loadRecent();
+    if (me.role === 'admin') {
+      els.keysSection.hidden = false;
+      els.keyOrgControls.hidden = !wholeDeployment;
+      loadKeys();
+    }
     return true;
   } catch (_) {
     // The stream reports connection problems; nothing to add here.
@@ -779,6 +979,8 @@ async function signOut() {
   els.identity.textContent = '';
   els.orgControls.hidden = true;
   els.orgNote.hidden = true;
+  els.keysSection.hidden = true;
+  forgetOthers(null);
   maySend = false;
   wholeDeployment = false;
   renderLog();

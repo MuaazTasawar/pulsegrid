@@ -65,7 +65,7 @@ section:last-child { border-bottom: 0; }
 
 label { display: block; margin: 8px 0 2px; font-weight: 600; }
 
-input[type="text"], input[type="password"], input[type="datetime-local"], select {
+input[type="text"], input[type="password"], input[type="number"], input[type="datetime-local"], select {
   width: 100%;
   box-sizing: border-box;
   padding: 6px 8px;
@@ -97,15 +97,20 @@ button:disabled { opacity: 0.5; cursor: default; }
 
 .muted { color: var(--muted); margin: 4px 0; }
 
-#log .row {
+.list .row {
   padding: 6px 0;
   border-bottom: 1px solid var(--line);
 }
 
-#log .row:last-child { border-bottom: 0; }
-#log .name { font-weight: 600; }
-#log .org { margin-left: 4px; padding: 0 6px; border: 1px solid var(--line); border-radius: 8px; color: var(--muted); font-size: 0.85em; font-weight: 400; }
-#log .numbers { color: var(--muted); }
+.list .row:last-child { border-bottom: 0; }
+.list .name { font-weight: 600; }
+.list .org { margin-left: 4px; padding: 0 6px; border: 1px solid var(--line); border-radius: 8px; color: var(--muted); font-size: 0.85em; font-weight: 400; }
+.list .numbers { color: var(--muted); }
 
-#log .state { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-#log .state button { width: auto; margin: 4px 0 0; padding: 3px 8px; }
+.list .state { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.list .state button { width: auto; margin: 4px 0 0; padding: 3px 8px; }
+
+.check { display: flex; align-items: center; gap: 6px; font-weight: 400; }
+
+#new-key { margin-top: 8px; padding: 8px; border: 1px solid var(--accent); border-radius: 4px; }
+#new-key input { font-family: monospace; }

@@ -271,7 +271,7 @@ Every successful dispatch, update and cancellation of an alert, revoke and delet
 
 ### Enrolment keys
 
-A key is `pgek_` and 43 random characters. Only its SHA-256 hash is stored, so the key is in the answer that makes it and nowhere else: keep it then. See [ADR 0015](adr/0015-enrolment-keys-for-device-registration.md).
+A key is `pgek_` and 43 random characters. Only its SHA-256 hash is stored, so the key is in the answer that makes it and nowhere else: keep it then. The dashboard has a section for these keys, which admins see. See [ADR 0015](adr/0015-enrolment-keys-for-device-registration.md).
 
 ```jsonc
 // POST /admin/enrolment-keys
