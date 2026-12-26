@@ -4,6 +4,11 @@ What changed, grouped by milestone. There are no numbered releases: `main` is al
 
 ## Unreleased
 
+- **Phase 70, 10,000 devices on separate hosts:**
+  - The benchmarks page has results for 10,000 connected devices, measured on seven small cloud machines. All 1,200,000 messages of every run arrived, none twice, at up to about 41,000 deliveries a second. With two workers half of them took under 38 ms and 99% under 78 ms (medians of three runs).
+  - A second worker with a shard of its own cut the delivery time by 35 to 41% compared with one worker with all devices.
+  - The runbook now passes the centre that spreads devices over two shards. Without it, `loadgen conduct` put every device on one worker.
+
 - **Phase 69, enrolment keys in the dashboard:**
   - Admins can make, list and revoke enrolment keys in the dashboard, which until now took the API. A new key is shown once, with a button to copy it, and stops working after 30 days unless another time is chosen.
   - Revoking a key can also cut off every device that registered with it. An admin of an organisation sees only its keys; whoever runs the deployment chooses the organisation a key is for.

@@ -33,5 +33,5 @@ The [README](../README.md) explains what PulseGrid is and how to run it. These p
 | [Security policy](../SECURITY.md) | How to report a vulnerability |
 | [Changelog](../CHANGELOG.md) | What changed, milestone by milestone |
 | [Testing](testing.md) | Unit, integration, end-to-end, property and fuzz tests, and how to run them |
-| [Benchmarks](benchmarks.md) | The load generator, the two-worker benchmark, results and their limits |
+| [Benchmarks](benchmarks.md) | The load generator, 10,000 devices on separate hosts, the two-worker benchmark, results and their limits |
 | [CI and containers](ci-and-containers.md) | The CI jobs, the image scan, the dependency audit, the Dockerfile and the Compose services |

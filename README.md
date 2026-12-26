@@ -296,7 +296,7 @@ docker compose up -d --build
 | [Security](docs/security.md) | Device and operator authentication, and what is not covered |
 | [Operations](docs/operations.md) | Failure behavior, logs, metrics, health, several workers |
 | [Testing](docs/testing.md) | Unit, integration, end-to-end, property and fuzz tests |
-| [Benchmarks](docs/benchmarks.md) | Load generator, two-worker benchmark, results and their limits |
+| [Benchmarks](docs/benchmarks.md) | Load generator, 10,000 devices on separate hosts, two-worker benchmark, results and their limits |
 | [CI and containers](docs/ci-and-containers.md) | CI jobs, image scan, dependency audit, Dockerfile, Compose |
 | [Troubleshooting](docs/troubleshooting.md) | Symptoms, causes and fixes |
 | [Decision records](docs/adr/README.md) | Why the main design choices were made, and what they cost |
@@ -314,7 +314,7 @@ These are listed so no one mistakes the system for something it isn't.
 
 **Measurement and testing**
 
-1. **Benchmarks come from one machine at one load level.** Single runs vary a lot in the tail; `scripts\bench-repeat.ps1` measures that spread ([Run-to-run variance](docs/benchmarks.md#run-to-run-variance)). Quote no number from this repository as a capacity claim.
+1. **The benchmarks do not show a maximum.** The largest runs had [10,000 devices on seven small cloud machines](docs/benchmarks.md#10000-devices-on-separate-hosts), at two rates, inside one data centre and without TLS; larger runs have not been made. The older single-machine runs vary a lot in the tail ([Run-to-run variance](docs/benchmarks.md#run-to-run-variance)). Quote no number from this repository as a capacity claim.
 2. **No automated tests for TLS, real devices or multiple hosts.** Postgres, Redis and NATS outages are tested for a few seconds each ([Reliability & Failure Behavior](docs/operations.md#reliability--failure-behavior)); the nightly [failure runs](docs/benchmarks.md#failures-under-load) kill a worker, Redis and NATS under load. Long outages are not tested.
 3. **The CI workflow, including the Docker build, only proves what it runs.** It is configured in `.github/workflows/ci.yml`; check the Actions tab for the current result.
 
@@ -378,9 +378,7 @@ These are listed so no one mistakes the system for something it isn't.
 - [x] Areas of several shapes in one alert, also across longitude 180
 - [x] Alerts in several languages, each device getting the text in its own
 - [x] Scheduled alerts, sent once at their time by whichever coordinator is up, and changed or called off until then
-
-**Next**
-- [ ] Published benchmark results at 10,000+ devices on separate hosts
+- [x] Published benchmark results at 10,000 devices on separate hosts
 
 ---
 
