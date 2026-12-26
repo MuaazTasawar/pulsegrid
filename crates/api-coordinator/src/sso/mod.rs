@@ -2,10 +2,14 @@
 //!
 //! 1. `GET /dashboard/login` starts a sign-in: a random `state`, `nonce`
 //!    and PKCE verifier are kept in Redis for ten minutes, and the browser
-//!    is sent to the provider.
+//!    is sent to the provider. The browser also gets a cookie that ties the
+//!    sign-in to it.
 //! 2. The provider sends the browser back to `/dashboard/auth/callback`
 //!    with a code. The `state` is taken out of Redis (so a callback works
-//!    once), the code is exchanged, and the ID token is checked.
+//!    once), the browser must be the one that started, the code is
+//!    exchanged, and the ID token is checked. Without the check on the
+//!    browser, a person who follows a link with someone else's code would
+//!    work in that other person's account without noticing.
 //! 3. The person's groups are mapped to a role (`OIDC_ROLE_MAP`), in the
 //!    whole deployment or in one organisation. With a role, a session is
 //!    made: a random cookie value, whose SHA-256 is the key of the session
@@ -34,6 +38,7 @@ use provider::{random_token, Provider, SsoError};
 
 /// How long a started sign-in may take.
 const LOGIN_TTL_SECS: u64 = 600;
+const LOGIN_COOKIE_BYTES: usize = 24;
 
 /// The header a cookie-authenticated request must carry to change anything.
 pub const CSRF_HEADER: &str = "x-pulsegrid-csrf";
@@ -51,6 +56,9 @@ pub struct Session {
     pub subject: String,
     pub expires_at: DateTime<Utc>,
     pub generation: u64,
+    /// The same for the sessions of `org` alone.
+    #[serde(skip)]
+    pub org_generation: u64,
 }
 
 /// A session limited to an organisation, as it is stored. A coordinator of a
@@ -60,6 +68,8 @@ pub struct Session {
 #[derive(Serialize, Deserialize)]
 struct OrgSession {
     org: String,
+    #[serde(default)]
+    org_generation: u64,
     session: Session,
 }
 
@@ -76,6 +86,7 @@ impl Session {
         match &self.org {
             Some(org) => serde_json::to_string(&OrgSession {
                 org: org.clone(),
+                org_generation: self.org_generation,
                 session: self.clone(),
             }),
             None => serde_json::to_string(self),
@@ -83,10 +94,11 @@ impl Session {
     }
 
     fn from_stored(stored: &str) -> Option<Self> {
-        if let Ok(OrgSession { org, session }) = serde_json::from_str(stored) {
+        if let Ok(stored) = serde_json::from_str::<OrgSession>(stored) {
             return Some(Self {
-                org: Some(org),
-                ..session
+                org: Some(stored.org),
+                org_generation: stored.org_generation,
+                ..stored.session
             });
         }
         serde_json::from_str(stored).ok()
@@ -100,6 +112,11 @@ struct PendingLogin {
     /// `org=` of the login link.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     org: Option<String>,
+    /// SHA-256 of the login cookie of the browser that started. Absent in a
+    /// sign-in started by a coordinator from before the check, which is
+    /// refused: starting again takes a second.
+    #[serde(default)]
+    browser: Option<String>,
 }
 
 fn store_err(e: impl std::fmt::Display) -> SsoError {
@@ -163,9 +180,26 @@ impl Sso {
         )
     }
 
+    /// The name of the cookie that ties a started sign-in to its browser.
+    fn login_cookie_name(&self) -> &'static str {
+        if self.config().secure_cookies() {
+            "__Host-pg_login"
+        } else {
+            "pg_login"
+        }
+    }
+
     /// The session cookie's value in a `Cookie` header, if there is one.
     pub fn cookie_value<'a>(&self, cookie_header: &'a str) -> Option<&'a str> {
-        let name = self.cookie_name();
+        Self::find_cookie(cookie_header, self.cookie_name())
+    }
+
+    /// The same for the login cookie.
+    pub fn login_cookie_value<'a>(&self, cookie_header: &'a str) -> Option<&'a str> {
+        Self::find_cookie(cookie_header, self.login_cookie_name())
+    }
+
+    fn find_cookie<'a>(cookie_header: &'a str, name: &str) -> Option<&'a str> {
         cookie_header
             .split(';')
             .filter_map(|c| c.trim().split_once('='))
@@ -178,14 +212,26 @@ impl Sso {
         hex(&Sha256::digest(cookie.as_bytes()))
     }
 
-    /// Step 1: returns the URL to send the browser to. `org` is what the
-    /// person asks to sign in to, already checked with [`Wanted::parse`].
-    pub async fn start_login(&self, org: Option<String>) -> Result<String, SsoError> {
+    /// Step 1: returns the URL to send the browser to, and the `Set-Cookie`
+    /// value that ties the sign-in to it. `org` is what the person asks to
+    /// sign in to, already checked with [`Wanted::parse`]. `browser` is the
+    /// login cookie it already has: kept, so that sign-ins started in two
+    /// tabs can both be finished.
+    pub async fn start_login(
+        &self,
+        org: Option<String>,
+        browser: Option<&str>,
+    ) -> Result<(String, String), SsoError> {
         let started = self.provider.start().await?;
+        let browser = match browser {
+            Some(value) if is_login_cookie(value) => value.to_owned(),
+            _ => random_token(LOGIN_COOKIE_BYTES),
+        };
         let pending = serde_json::to_string(&PendingLogin {
             nonce: started.nonce,
             verifier: started.verifier,
             org,
+            browser: Some(Self::key(&browser)),
         })
         .map_err(store_err)?;
         if !self
@@ -198,14 +244,21 @@ impl Sso {
                 "a sign-in state was generated twice".into(),
             ));
         }
-        Ok(started.url)
+        let cookie = format!(
+            "{}={browser}; Max-Age={LOGIN_TTL_SECS}; {}",
+            self.login_cookie_name(),
+            self.cookie_attributes()
+        );
+        Ok((started.url, cookie))
     }
 
     /// Steps 2 and 3: returns the new session and its cookie value.
+    /// `browser` is the login cookie that came with the callback.
     pub async fn finish_login(
         &self,
         state: &str,
         code: &str,
+        browser: Option<&str>,
     ) -> Result<(Session, String), SsoError> {
         let pending = self
             .store
@@ -214,6 +267,9 @@ impl Sso {
             .map_err(store_err)?
             .ok_or(SsoError::UnknownState)?;
         let pending: PendingLogin = serde_json::from_str(&pending).map_err(store_err)?;
+        if pending.browser.is_none() || pending.browser != browser.map(Self::key) {
+            return Err(SsoError::OtherBrowser);
+        }
         let identity = self
             .provider
             .finish(code, &pending.nonce, &pending.verifier)
@@ -225,13 +281,18 @@ impl Sso {
             Resolved::Choose(choices) => return Err(SsoError::Choose(choices)),
             Resolved::Nothing => return Err(SsoError::NoRole(identity.display)),
         };
+        let org_generation = match &access.org {
+            Some(org) => self.generation(Some(org)).await?,
+            None => 0,
+        };
         let session = Session {
             name: identity.display,
             role: access.role,
             org: access.org,
+            org_generation,
             subject: identity.subject,
             expires_at: Utc::now() + ChronoDuration::seconds(self.config().session_ttl_secs as i64),
-            generation: self.store.generation().await.map_err(store_err)?,
+            generation: self.generation(None).await?,
         };
         let cookie = random_token(32);
         let value = session.to_stored().map_err(store_err)?;
@@ -258,8 +319,19 @@ impl Sso {
         if session.expires_at <= Utc::now() {
             return Ok(None);
         }
-        let generation = self.store.generation().await.map_err(store_err)?;
-        Ok((session.generation >= generation).then_some(session))
+        if session.generation < self.generation(None).await? {
+            return Ok(None);
+        }
+        if let Some(org) = &session.org {
+            if session.org_generation < self.generation(Some(org)).await? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(session))
+    }
+
+    async fn generation(&self, org: Option<&str>) -> Result<u64, SsoError> {
+        self.store.generation(org).await.map_err(store_err)
     }
 
     /// Ends one session.
@@ -270,15 +342,28 @@ impl Sso {
             .map_err(store_err)
     }
 
-    /// Ends every session (an admin action).
-    pub async fn sign_out_everyone(&self) -> Result<u64, SsoError> {
-        self.store.next_generation().await.map_err(store_err)
+    /// Ends every session within `scope` (an admin action): all of them, or
+    /// those limited to one organisation.
+    pub async fn sign_out_everyone(&self, scope: &Scope) -> Result<u64, SsoError> {
+        self.store
+            .next_generation(scope.org_name())
+            .await
+            .map_err(store_err)
     }
 
     /// The provider's own sign-out page, if it has one.
     pub async fn provider_logout_url(&self) -> Option<String> {
         self.provider.logout_url().await
     }
+}
+
+/// Whether a login cookie is one that [`Sso::start_login`] made.
+fn is_login_cookie(value: &str) -> bool {
+    // Base64 without padding: four characters for each three bytes.
+    value.len() == LOGIN_COOKIE_BYTES / 3 * 4
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -353,6 +438,7 @@ mod tests {
             subject: "u-1".into(),
             expires_at: Utc::now(),
             generation: 3,
+            org_generation: 0,
         };
         let stored = everywhere.to_stored().unwrap();
         assert_eq!(Session::from_stored(&stored).unwrap(), everywhere);
@@ -360,6 +446,7 @@ mod tests {
 
         let acme = Session {
             org: Some("acme".into()),
+            org_generation: 5,
             ..everywhere
         };
         let stored = acme.to_stored().unwrap();
@@ -369,6 +456,20 @@ mod tests {
         // rather than as an admin of the whole deployment.
         assert!(serde_json::from_str::<Session>(&stored).is_err());
         assert_eq!(Session::from_stored("{}"), None);
+    }
+
+    #[test]
+    fn the_login_cookie_is_its_own_and_only_ours_is_kept() {
+        let s = sso("https://api.example.com/dashboard/auth/callback");
+        let header = "__Host-pg_session=abc; __Host-pg_login=xyz";
+        assert_eq!(s.login_cookie_value(header), Some("xyz"));
+        assert_eq!(s.cookie_value(header), Some("abc"));
+        assert_eq!(s.login_cookie_value("pg_login=xyz"), None);
+
+        assert!(is_login_cookie(&random_token(LOGIN_COOKIE_BYTES)));
+        for bad in ["", "xyz", &"a".repeat(33), &format!("{};", "a".repeat(31))] {
+            assert!(!is_login_cookie(bad), "{bad}");
+        }
     }
 
     #[test]

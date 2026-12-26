@@ -272,6 +272,49 @@ async fn wrong_tokens_states_and_people_are_refused() {
     }
     provider.tamper(Tamper::None);
 
+    // A sign-in someone else started: the link they send logs nobody in to
+    // their account, also in a browser that has started one of its own, and
+    // the provider is not asked.
+    let stranger = browser();
+    for victim_started in [false, true] {
+        let start = stranger
+            .get(format!("{base}/dashboard/login"))
+            .send()
+            .await
+            .unwrap();
+        let link = location(&stranger.get(location(&start)).send().await.unwrap());
+        let victim = browser();
+        if victim_started {
+            let login = victim.get(format!("{base}/dashboard/login"));
+            assert_eq!(login.send().await.unwrap().status(), 303);
+        }
+        let asked = provider.token_requests();
+        let response = victim.get(&link).send().await.unwrap();
+        assert_eq!(response.status(), 400);
+        assert!(response.headers().get("set-cookie").is_none());
+        assert_eq!(provider.token_requests(), asked);
+    }
+
+    // Two tabs of one browser: both sign-ins can be finished.
+    let client = browser();
+    let mut links = Vec::new();
+    for _ in 0..2 {
+        let start = client
+            .get(format!("{base}/dashboard/login"))
+            .send()
+            .await
+            .unwrap();
+        let cookie = start.headers()["set-cookie"].to_str().unwrap();
+        assert!(cookie.starts_with("pg_login="), "{cookie}");
+        assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Lax"));
+        links.push(location(
+            &client.get(location(&start)).send().await.unwrap(),
+        ));
+    }
+    for link in &links {
+        assert_eq!(client.get(link).send().await.unwrap().status(), 303);
+    }
+
     // A callback works once: the same link again is refused, and the
     // provider is not even asked.
     let client = browser();
@@ -283,7 +326,7 @@ async fn wrong_tokens_states_and_people_are_refused() {
     let back = location(&client.get(location(&start)).send().await.unwrap());
     assert_eq!(client.get(&back).send().await.unwrap().status(), 303);
     let asked = provider.token_requests();
-    let replay = browser().get(&back).send().await.unwrap();
+    let replay = client.get(&back).send().await.unwrap();
     assert_eq!(replay.status(), 400);
     assert_eq!(
         provider.token_requests(),

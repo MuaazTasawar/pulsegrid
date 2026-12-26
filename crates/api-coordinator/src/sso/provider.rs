@@ -31,6 +31,8 @@ pub enum SsoError {
     InvalidToken(String),
     #[error("the sign-in request is unknown or expired")]
     UnknownState,
+    #[error("the sign-in was started in another browser")]
+    OtherBrowser,
     #[error("{0} has no PulseGrid role")]
     NoRole(String),
     #[error("the person has a role in several organisations and has to choose")]

@@ -42,7 +42,7 @@ All JSON errors from the coordinator have the shape `{"error": "<message>"}`. "O
 | `GET /dashboard/stream` | operator (viewer) | Server-Sent Events of delivery reports |
 | `GET /dashboard/devices` | operator (viewer) | Registered devices inside a circle or polygon |
 | `GET /dashboard/sso` | none | `{"sso":true}` when sign-in is on; the page then shows a Sign in button |
-| `GET /dashboard/login` | none | `303` to the identity provider, with a fresh state, nonce and PKCE challenge. `?org=acme` signs in to that [organisation](security.md#several-organisations) and `?org=*` to the whole deployment, for people with a role in several; without it they are asked. `404` when sign-in is off |
+| `GET /dashboard/login` | none | `303` to the identity provider, with a fresh state, nonce and PKCE challenge, and a cookie without which the sign-in cannot be finished. `?org=acme` signs in to that [organisation](security.md#several-organisations) and `?org=*` to the whole deployment, for people with a role in several; without it they are asked. `404` when sign-in is off |
 | `GET /dashboard/auth/callback` | none | Where the provider sends the browser back. On success: the session cookie and `303` to `/dashboard`. A plain-text page otherwise: `400` (expired, reused or incomplete link), `401` (token not valid), `403` (no group with a role), `503` (provider unreachable) |
 | `POST /dashboard/logout` | operator (viewer) | Ends this session and clears its cookie; `{"logout_url":"..."}` is the provider's own sign-out page, or `null` |
 | `GET /dashboard/whoami` | operator (viewer) | The key's operator, role and expiry |
@@ -257,7 +257,7 @@ Operator only. Each alert has its newest content, a `status` (`scheduled`, `acti
 |---|---|
 | `POST /admin/devices/{id}/revoke` | The device's token stops working **at once** (`ws-ticket` answers `401`), and any open socket is sent `{"type":"revoked"}` and closed. The device record stays. `204` on success. |
 | `DELETE /admin/devices/{id}` | Deregisters the device. `204` on success, `404` if unknown. |
-| `POST /admin/sessions/revoke` | Ends every dashboard sign-in session at once (operator keys are not affected). `{"revoked":true,"generation":3}`; `404` when sign-in is off. |
+| `POST /admin/sessions/revoke` | Ends every dashboard sign-in session at once (operator keys are not affected). With `?org=acme`, or for an admin of an organisation, only the sessions limited to that organisation. `{"revoked":true,"org":null,"generation":3}`; `404` when sign-in is off. |
 | `GET /admin/audit` | The audit trail, newest first. Optional filters `operator` (a key's name, or `sso:<name>` for a signed-in person), `action` (`alert.dispatch`, `alert.update`, `alert.cancel`, `device.revoke`, `device.delete`, `access.denied`, `session.start`, `session.end`, `sessions.revoke`, `enrolment_key.create`, `enrolment_key.revoke`) and `target` (an alert or device id); `limit` (default 50, at most 200) and `before` (the smallest `id` of the previous page) for paging. An unknown action or an invalid operator name is a `400`. |
 
 Every successful dispatch, update and cancellation of an alert, revoke and delete, and every enrolment key made or revoked, is recorded with the name and role of the operator whose key was used. So is every request of a known operator that was refused, as `access.denied` with the method and path as the target and `expired` or `forbidden` as the outcome. A request with an unknown key names no one and is not recorded.

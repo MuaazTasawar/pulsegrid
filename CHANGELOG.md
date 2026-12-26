@@ -4,6 +4,11 @@ What changed, grouped by milestone. There are no numbered releases: `main` is al
 
 ## Unreleased
 
+- **Phase 68, safer sign-in:**
+  - **Security fix:** a dashboard sign-in can only be finished in the browser that started it. Until now someone could stop at the last step of their own sign-in and send that link to a colleague, who would then have worked in the sender's account without noticing. Sign-ins under way during the upgrade have to be started again.
+  - An admin of an organisation can end the dashboard sessions of that organisation with `POST /admin/sessions/revoke`, which was refused before. Whoever runs the deployment can do so with `?org=acme`. Upgrade every coordinator first: older ones do not notice that one organisation's sessions were ended.
+  - `pulsegrid_sso_sign_ins_total` has the outcome `other_browser`. See [ADR 0012](docs/adr/0012-dashboard-sign-in-with-openid-connect.md).
+
 - **Phase 67, sign-in for each organisation:**
   - `OIDC_ROLE_MAP` takes `group=role@organisation`, so people who sign in to the dashboard work in the organisation of their group. A role without `@` is for the whole deployment, as before. Someone with a role in several is asked where they want to work; `/dashboard/login?org=acme` goes there directly.
   - The dashboard shows whoever runs the deployment which organisation an alert is for, and lets them send one to a single organisation and show only its devices on the map (`GET /dashboard/devices?org=`). Operators of an organisation are told that only its devices get their alerts. Connecting with another operator's key clears what the page showed the one before.

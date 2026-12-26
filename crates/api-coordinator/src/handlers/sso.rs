@@ -71,6 +71,10 @@ fn choice_page(choices: &[Access]) -> Response {
         .into_response()
 }
 
+fn cookies(headers: &HeaderMap) -> Option<&str> {
+    headers.get(COOKIE).and_then(|v| v.to_str().ok())
+}
+
 fn not_configured() -> Response {
     page(
         StatusCode::NOT_FOUND,
@@ -91,7 +95,11 @@ pub struct Login {
 
 /// `GET /dashboard/login` (open): sends the browser to the provider. With
 /// `?org=`, to sign in to that organisation.
-pub async fn login(State(state): State<AppState>, Query(query): Query<Login>) -> Response {
+pub async fn login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<Login>,
+) -> Response {
     let Some(sso) = &state.sso else {
         return not_configured();
     };
@@ -102,10 +110,15 @@ pub async fn login(State(state): State<AppState>, Query(query): Query<Login>) ->
     {
         return page(StatusCode::BAD_REQUEST, "This sign-in link is not valid.");
     }
-    match sso.start_login(query.org).await {
-        Ok(url) => (
+    let browser = cookies(&headers).and_then(|h| sso.login_cookie_value(h));
+    match sso.start_login(query.org, browser).await {
+        Ok((url, cookie)) => (
             StatusCode::SEE_OTHER,
-            [(LOCATION, url.as_str()), (CACHE_CONTROL, "no-store")],
+            [
+                (LOCATION, url.as_str()),
+                (SET_COOKIE, cookie.as_str()),
+                (CACHE_CONTROL, "no-store"),
+            ],
         )
             .into_response(),
         Err(e) => {
@@ -158,7 +171,8 @@ pub async fn callback(
         metrics.inc("bad_request");
         return page(StatusCode::BAD_REQUEST, "This sign-in link is not valid.");
     }
-    match sso.finish_login(login_state, code).await {
+    let browser = cookies(&headers).and_then(|h| sso.login_cookie_value(h));
+    match sso.finish_login(login_state, code, browser).await {
         Ok((session, cookie)) => {
             metrics.inc("ok");
             let operator = Operator {
@@ -205,6 +219,15 @@ pub async fn callback(
                 "This sign-in link expired or was already used. Sign in again.",
             )
         }
+        Err(SsoError::OtherBrowser) => {
+            tracing::warn!("a sign-in was finished in another browser than it was started in");
+            metrics.inc("other_browser");
+            page(
+                StatusCode::BAD_REQUEST,
+                "This sign-in was not started in this browser. If someone sent you the link, \
+                 do not use it. Otherwise make sure cookies are allowed and sign in again.",
+            )
+        }
         Err(e @ (SsoError::InvalidToken(_) | SsoError::Refused(_))) => {
             tracing::warn!(error = %e, "a sign-in was refused");
             metrics.inc("refused");
@@ -234,12 +257,8 @@ pub async fn logout(
     let Some(sso) = &state.sso else {
         return Json(json!({ "logout_url": null })).into_response();
     };
-    let cookie = headers
-        .get(COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|h| sso.cookie_value(h).map(str::to_owned));
-    if let Some(cookie) = cookie {
-        if let Err(e) = sso.sign_out(&cookie).await {
+    if let Some(cookie) = cookies(&headers).and_then(|h| sso.cookie_value(h)) {
+        if let Err(e) = sso.sign_out(cookie).await {
             tracing::warn!(error = %e, "could not delete a session; it expires on its own");
         }
         state
@@ -254,11 +273,23 @@ pub async fn logout(
         .into_response()
 }
 
-/// `POST /admin/sessions/revoke` (admins): ends every dashboard session.
-pub async fn revoke_sessions(State(state): State<AppState>, operator: Operator) -> Response {
-    if let Err(e) = operator.scope.require_everything() {
-        return ApiError(e).into_response();
-    }
+#[derive(Debug, Deserialize)]
+pub struct RevokeSessions {
+    org: Option<String>,
+}
+
+/// `POST /admin/sessions/revoke` (admins): ends every dashboard session, or
+/// with `?org=` those of one organisation. An admin of an organisation ends
+/// those of their own.
+pub async fn revoke_sessions(
+    State(state): State<AppState>,
+    operator: Operator,
+    Query(query): Query<RevokeSessions>,
+) -> Response {
+    let scope = match operator.scope.within(query.org.as_deref()) {
+        Ok(scope) => scope,
+        Err(e) => return ApiError(e).into_response(),
+    };
     let Some(sso) = &state.sso else {
         return (
             StatusCode::NOT_FOUND,
@@ -266,13 +297,22 @@ pub async fn revoke_sessions(State(state): State<AppState>, operator: Operator) 
         )
             .into_response();
     };
-    match sso.sign_out_everyone().await {
+    let target = match scope.org_name() {
+        Some(org) => format!("dashboard:{org}"),
+        None => "dashboard".to_owned(),
+    };
+    match sso.sign_out_everyone(&scope).await {
         Ok(generation) => {
             state
                 .audit
-                .record(&operator, AuditAction::SessionsRevoke, "dashboard", "ok")
+                .record(&operator, AuditAction::SessionsRevoke, &target, "ok")
                 .await;
-            Json(json!({ "revoked": true, "generation": generation })).into_response()
+            Json(json!({
+                "revoked": true,
+                "org": scope.org_name(),
+                "generation": generation,
+            }))
+            .into_response()
         }
         Err(e) => {
             tracing::error!(error = %e, "could not end the sessions");

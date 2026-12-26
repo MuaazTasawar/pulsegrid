@@ -536,18 +536,28 @@ impl SsoStore {
             .map_err(redis_err)
     }
 
+    fn generation_key(org: Option<&str>) -> String {
+        match org {
+            Some(org) => format!("sso-generation:{org}"),
+            None => "sso-generation".to_owned(),
+        }
+    }
+
     /// Sessions carry the generation they were made in; one from an older
-    /// generation is no longer valid.
-    pub async fn generation(&self) -> Result<u64, AppError> {
+    /// generation is no longer valid. Each organisation also has its own.
+    pub async fn generation(&self, org: Option<&str>) -> Result<u64, AppError> {
         let mut c = conn(&self.pool).await?;
-        let g: Option<u64> = c.get("sso-generation").await.map_err(redis_err)?;
+        let g: Option<u64> = c.get(Self::generation_key(org)).await.map_err(redis_err)?;
         Ok(g.unwrap_or(0))
     }
 
-    /// Ends every session at once. Returns the new generation.
-    pub async fn next_generation(&self) -> Result<u64, AppError> {
+    /// Ends every session at once, or every session of one organisation.
+    /// Returns the new generation.
+    pub async fn next_generation(&self, org: Option<&str>) -> Result<u64, AppError> {
         let mut c = conn(&self.pool).await?;
-        c.incr("sso-generation", 1u64).await.map_err(redis_err)
+        c.incr(Self::generation_key(org), 1u64)
+            .await
+            .map_err(redis_err)
     }
 }
 

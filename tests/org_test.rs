@@ -292,8 +292,9 @@ async fn an_operator_sees_and_changes_nothing_of_another_organisation() {
     let (_, anns) = send_as(&stack, BOLT, Method::GET, "/admin/audit?operator=ann", None).await;
     assert_eq!(anns, json!([]));
 
-    // What concerns the whole deployment is not his.
-    let (status, _) = send_as(&stack, BOLT, Method::POST, "/admin/sessions/revoke", None).await;
+    // What concerns another organisation or the whole deployment is not his.
+    let sessions = "/admin/sessions/revoke?org=acme";
+    let (status, _) = send_as(&stack, BOLT, Method::POST, sessions, None).await;
     assert_eq!(status, 403);
     let worker = stack
         .worker
@@ -384,10 +385,7 @@ async fn people_sign_in_to_the_organisation_of_their_group() {
     assert_eq!((status, &sent["devices_in_radius"]), (200, &json!(1)));
     assert_eq!(title(&mut acme_socket, SOON).await.unwrap(), "from aisha");
     assert!(title(&mut bolt_socket, QUIET).await.is_none());
-    // An admin, but not of everyone's sessions. The entries are acme's.
-    let everyone = "/admin/sessions/revoke";
-    let (status, _) = browse(&aisha, &stack, Method::POST, everyone, None).await;
-    assert_eq!(status, 403);
+    // The entries are acme's.
     let (_, trail) = send_as(&stack, ACME, Method::GET, "/admin/audit", None).await;
     let entries = trail.as_array().unwrap();
     assert!(entries
@@ -425,6 +423,40 @@ async fn people_sign_in_to_the_organisation_of_their_group() {
         .await
         .unwrap();
     assert_eq!(bad.status(), 400);
+
+    // Ending sessions: an admin of an organisation ends those of its own,
+    // and whoever runs the deployment those of one or of all.
+    let signed_in = |person: reqwest::Client| {
+        let whoami = stack.url("/dashboard/whoami");
+        async move { person.get(whoami).send().await.unwrap().status() == 200 }
+    };
+    let revoke = "/admin/sessions/revoke";
+    provider.sign_in_as("u-3", "bilal", &["bolt-ops"]);
+    let bilal = browser();
+    assert_eq!(sign_in(&bilal, &base).await.status(), 303);
+    provider.sign_in_as("u-4", "wasim", &["watch"]);
+    let wasim = browser();
+    assert_eq!(sign_in(&wasim, &base).await.status(), 303);
+
+    let (status, ended) = browse(&aisha, &stack, Method::POST, revoke, None).await;
+    assert_eq!((status, &ended["org"]), (200, &json!("acme")));
+    assert!(!signed_in(aisha.clone()).await, "her own is one of them");
+    assert!(!signed_in(omar.clone()).await, "omar had chosen acme");
+    assert!(signed_in(bilal.clone()).await && signed_in(wasim.clone()).await);
+    provider.sign_in_as("u-1", "aisha", &["acme-admins"]);
+    assert_eq!(sign_in(&aisha, &base).await.status(), 303);
+    assert!(signed_in(aisha.clone()).await, "she can sign in again");
+
+    let of_bolt = format!("{revoke}?org=bolt");
+    let (status, _) = browse(&aisha, &stack, Method::POST, &of_bolt, None).await;
+    assert_eq!(status, 403);
+    let (status, _) = stack.operator_send(Method::POST, &of_bolt, None).await;
+    assert_eq!(status, 200);
+    assert!(!signed_in(bilal).await);
+    assert!(signed_in(aisha.clone()).await && signed_in(wasim.clone()).await);
+    let (_, ended) = stack.operator_send(Method::POST, revoke, None).await;
+    assert_eq!(ended["org"], Value::Null);
+    assert!(!signed_in(aisha).await && !signed_in(wasim).await);
 
     // The map shows whoever runs the deployment the devices of the
     // organisation they are about to warn, and others only their own.

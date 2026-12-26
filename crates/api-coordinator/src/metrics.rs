@@ -151,7 +151,7 @@ impl Metrics {
             ),
             sso_sign_ins: registry.counter_vec(
                 "pulsegrid_sso_sign_ins_total",
-                "Dashboard sign-ins through the identity provider, by outcome (ok, choose_org, no_role, refused, unknown_state, bad_request, provider_error).",
+                "Dashboard sign-ins through the identity provider, by outcome (ok, choose_org, no_role, refused, unknown_state, other_browser, bad_request, provider_error).",
                 "outcome",
             ),
             audit_entries_written: registry.counter(
