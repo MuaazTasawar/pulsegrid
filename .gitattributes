@@ -2,4 +2,6 @@
 *.ps1 text eol=lf
 *.png binary
 *.jpg binary
+*.gif binary
+*.mp4 binary
 fuzz/seeds/** binary

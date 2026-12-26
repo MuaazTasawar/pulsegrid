@@ -312,7 +312,7 @@ pulsegrid/
 ├── SECURITY.md                   # how to report a vulnerability
 ├── CHANGELOG.md                  # what changed, milestone by milestone
 ├── LICENSE                       # MIT
-├── docs/                         # these pages; docs/adr/ holds the architecture decision records
+├── docs/                         # these pages; docs/adr/ holds the architecture decision records, docs/media/ the pictures and the demo video
 ├── Cargo.toml                    # workspace root, shared [workspace.dependencies]
 ├── Cargo.lock
 ├── rust-toolchain.toml           # pins the Rust version (1.97) for local builds, CI and Docker

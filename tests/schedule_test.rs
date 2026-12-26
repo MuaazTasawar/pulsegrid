@@ -120,7 +120,16 @@ async fn a_scheduled_alert_goes_out_at_its_time_and_not_before() {
         "devices see the send time"
     );
 
-    let sent = details(&stack, &id).await;
+    // The device can have the alert before the coordinator has stored what it
+    // sent, so give the record a moment.
+    let mut sent = details(&stack, &id).await;
+    for _ in 0..50 {
+        if sent["deliveries"] != json!([]) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        sent = details(&stack, &id).await;
+    }
     assert_eq!(sent["alert"]["status"], "active", "{sent}");
     assert!(time(&sent["alert"]["sent_at"]) >= created, "{sent}");
     assert_eq!(sent["deliveries"][0]["shard_prefix"], "tkrt", "{sent}");

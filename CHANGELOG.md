@@ -4,6 +4,10 @@ What changed, grouped by milestone. There are no numbered releases: `main` is al
 
 ## Unreleased
 
+- **Phase 71, a new README with a video:**
+  - The README opens with a recording of a real alert, and has screenshots, a benchmark summary and short sections on the API, configuration, security and production. The recording and the pictures are in `docs/media`.
+  - The scheduled-alert test waits until the delivery record is stored. It could look a moment too early and fail in CI, although the alert had arrived.
+
 - **Phase 70, 10,000 devices on separate hosts:**
   - The benchmarks page has results for 10,000 connected devices, measured on seven small cloud machines. All 1,200,000 messages of every run arrived, none twice, at up to about 41,000 deliveries a second. With two workers half of them took under 38 ms and 99% under 78 ms (medians of three runs).
   - A second worker with a shard of its own cut the delivery time by 35 to 41% compared with one worker with all devices.
