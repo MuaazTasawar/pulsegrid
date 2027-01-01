@@ -19,7 +19,7 @@ and a device that was offline gets it when it comes back.
 
 [Getting started](#getting-started) · [Screenshots](#screenshots) · [How it works](#how-it-works) · [Benchmarks](#benchmarks) · [API](#api) · [Production](#running-in-production) · [Documentation](#documentation)
 
-<a href="docs/media/pulsegrid-demo.mp4"><img src="docs/media/pulsegrid-demo.gif" alt="An operator picks an area on the dashboard map and sends a flood warning. Two of three devices show it at once, one of them in Urdu. The third is offline and gets it when it reconnects." width="900"></a>
+<a href="https://cdn.jsdelivr.net/gh/MuaazTasawar/pulsegrid@aa4cf3424caeb764f377efd88a9552a1852ba0e6/docs/media/pulsegrid-demo.mp4"><img src="docs/media/pulsegrid-demo.gif" alt="An operator picks an area on the dashboard map and sends a flood warning. Two of three devices show it at once, one of them in Urdu. The third is offline and gets it when it reconnects." width="900"></a>
 
 <sub>Click the picture for the full video (70 seconds, no sound).</sub>
 
